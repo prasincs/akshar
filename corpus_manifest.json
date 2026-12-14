@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "description": "Public-domain Nepali legal, constitutional, regulatory, and administrative stress-test PDF corpus manifest for akshar.",
+  "documents": [
+    {
+      "id": "constitution-of-nepal-2072",
+      "title": "Constitution of Nepal, 2072 (नेपालको संविधान, २०७२)",
+      "domain_tag": "rajpatra",
+      "source_url": "https://lawcommission.gov.np/content/13437/nepal-s-constitution/",
+      "pdf_url": "https://lawcommission.gov.np/wp-content/uploads/2021/01/Constitution-of-Nepal.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": true,
+      "notes": "Gold-truth Devanagari + official English parallel text used for Arena honey-pot verification."
+    },
+    {
+      "id": "nkp-supreme-court-precedent-sample",
+      "title": "Nepal Kanoon Patrika — Supreme Court Precedent Sample",
+      "domain_tag": "supreme_court_nkp",
+      "source_url": "https://nkp.gov.np/",
+      "pdf_url": "https://nkp.gov.np/full_detail/9990",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Heavy judicial conjuncts (उत्प्रेषणयुक्त परमादेश) interleaved with inline English Writ No. citations."
+    },
+    {
+      "id": "nepal-rajpatra-gazette-notice",
+      "title": "Nepal Rajpatra — Legacy Gazette Notice Sample",
+      "domain_tag": "rajpatra",
+      "source_url": "https://rajpatra.dop.gov.np/",
+      "pdf_url": "https://rajpatra.dop.gov.np/welcome/book/?ref=25000",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Two-column Gazette layouts, schedules, and PUA-shifted Preeti/Fontasy_Himali_TT CMaps."
+    },
+    {
+      "id": "muluki-dewani-samhita-2074",
+      "title": "Muluki Dewani Samhita, 2074 (मुलुकी देवानी संहिता, २०७४)",
+      "domain_tag": "civil_code",
+      "source_url": "https://lawcommission.gov.np/",
+      "pdf_url": "https://lawcommission.gov.np/wp-content/uploads/2021/01/Muluki-Dewani-Samhita-2074.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Nested परिच्छेद / दफा / उपदफा statutory numbering."
+    },
+    {
+      "id": "nrb-unified-directives-excerpt",
+      "title": "Nepal Rastra Bank — Unified Directives Excerpt",
+      "domain_tag": "nrb_directive",
+      "source_url": "https://www.nrb.org.np/category/unified-directives/",
+      "pdf_url": "https://www.nrb.org.np/contents/uploads/2023/12/Unified-Directive-2080.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Mixed Nepali + English banking acronyms (CAR, NFRS 9), percentages, and regulatory tables."
+    },
+    {
+      "id": "dolma-model-deed-templates",
+      "title": "DoLMA Model Deed Templates (मालपोत नमुना लिखत)",
+      "domain_tag": "malpot_template",
+      "source_url": "https://dolma.gov.np/",
+      "pdf_url": "https://dolma.gov.np/office/dolma/content/model-deeds",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Malpot land area units (रोपनी-आना-पैसा-दाम), form blanks, and scan/OCR artifacts."
+    }
+  ]
+}

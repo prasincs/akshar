@@ -1,0 +1,3075 @@
+use crate::api;
+use crate::webmcp;
+use akshar_transcode::{FuzzyMatchKind, fuzzy_match_block, romanized_to_devanagari, transcode};
+use akshar_types::{
+    AppConfigDto, ArenaCandidateChoice, ArenaVoteRequest, BlockDto, BlockStyle, DocumentDetail,
+    DomainTag, FailureTag, LegacyFont, RevisionDto, TextAlign, UpdateBlockRequest,
+    UpdateDocumentMetaRequest, VerificationState,
+};
+use leptos::ev;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::components::A;
+use leptos_router::hooks::{use_params_map, use_query_map};
+use serde_json::json;
+use wasm_bindgen::JsCast;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    Romanized,
+    Unicode,
+}
+
+impl InputMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Romanized => "romanized",
+            Self::Unicode => "unicode",
+        }
+    }
+}
+
+fn load_input_mode() -> InputMode {
+    if let Some(win) = web_sys::window()
+        && let Ok(Some(storage)) = win.local_storage()
+        && let Ok(Some(val)) = storage.get_item("akshar_input_mode")
+        && val == "unicode"
+    {
+        return InputMode::Unicode;
+    }
+    InputMode::Romanized
+}
+
+fn save_input_mode(mode: InputMode) {
+    if let Some(win) = web_sys::window()
+        && let Ok(Some(storage)) = win.local_storage()
+    {
+        let _ = storage.set_item("akshar_input_mode", mode.as_str());
+    }
+}
+
+fn is_block_modified(b: &BlockDto) -> bool {
+    b.current_unicode_text.trim() != b.transcoded_text.trim()
+}
+
+/// Active text highlight inside a specific block with exact UTF-8 byte offsets.
+#[derive(Clone, PartialEq, Eq)]
+struct HighlightSelection {
+    block_id: String,
+    selected_text: String,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+/// Returns true if `c` is a Devanagari combining mark (matra, halant, chandrabindu, anusvara, visarga, nukta).
+fn is_devanagari_combining(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{200C}'
+            | '\u{200D}'
+    )
+}
+
+/// Convert a UTF-16 code-unit offset (from DOM `Range`) into a safe UTF-8 byte offset inside `s`.
+fn utf16_offset_to_utf8_byte(s: &str, utf16_target: usize) -> usize {
+    let mut u16_acc = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_acc >= utf16_target {
+            return byte_idx;
+        }
+        u16_acc += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// Snap `(start_byte, end_byte)` outward so we never split a Devanagari combining sequence.
+fn snap_byte_range_for_devanagari(s: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    start = start.min(s.len());
+    end = end.min(s.len()).max(start);
+    while start > 0 {
+        let Some(ch) = s[start..].chars().next() else {
+            break;
+        };
+        if is_devanagari_combining(ch) {
+            if let Some((prev_idx, _)) = s[..start].char_indices().next_back() {
+                start = prev_idx;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    while end < s.len() {
+        let Some(ch) = s[end..].chars().next() else {
+            break;
+        };
+        if is_devanagari_combining(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+/// Compute exact `(start_byte, end_byte)` for a DOM `Selection` inside `container`.
+fn selection_byte_range_in_container(
+    sel: &web_sys::Selection,
+    container: &web_sys::Node,
+    full_text: &str,
+) -> Option<(usize, usize)> {
+    if sel.range_count() == 0 {
+        return None;
+    }
+    let range = sel.get_range_at(0).ok()?;
+    let doc = web_sys::window()?.document()?;
+    let pre = doc.create_range().ok()?;
+    pre.select_node_contents(container).ok()?;
+    pre.set_end(&range.start_container().ok()?, range.start_offset().ok()?)
+        .ok()?;
+    let start_utf16 = pre
+        .to_string()
+        .as_string()
+        .map(|s| s.encode_utf16().count())
+        .unwrap_or(0);
+    let sel_utf16 = range
+        .to_string()
+        .as_string()
+        .map(|s| s.encode_utf16().count())
+        .unwrap_or(0);
+    if sel_utf16 == 0 {
+        return None;
+    }
+    let raw_start = utf16_offset_to_utf8_byte(full_text, start_utf16);
+    let raw_end = utf16_offset_to_utf8_byte(full_text, start_utf16 + sel_utf16);
+    if raw_end <= raw_start {
+        return None;
+    }
+    Some(snap_byte_range_for_devanagari(full_text, raw_start, raw_end))
+}
+
+#[derive(Clone, PartialEq)]
+struct DocSearchHit {
+    page_number: usize,
+    block_id: String,
+    snippet: String,
+    score: f32,
+    kind: FuzzyMatchKind,
+}
+
+#[component]
+pub fn WorkbenchPage(
+    app_config: RwSignal<AppConfigDto>,
+    toast: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let params = use_params_map();
+    let query = use_query_map();
+    let doc_id = move || params.read().get("id").unwrap_or_default();
+
+    let detail = RwSignal::new(Option::<DocumentDetail>::None);
+    let loading = RwSignal::new(true);
+    let current_page = RwSignal::new(1usize);
+    let page_jump_input = RwSignal::new("1".to_string());
+    let page_jump_ref = NodeRef::<leptos::html::Input>::new();
+    let active_block_id = RwSignal::new(Option::<String>::None);
+    let editing_block_id = RwSignal::new(Option::<String>::None);
+    let highlight_sel = RwSignal::new(Option::<HighlightSelection>::None);
+    let input_mode = RwSignal::new(load_input_mode());
+    let block_cmd = RwSignal::new(Option::<(u64, String, &'static str)>::None);
+    let cmd_seq = StoredValue::new_local(0u64);
+    let pending_g = StoredValue::new_local(false);
+    let g_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
+
+    let zoom_pct = RwSignal::new(100u32);
+    let page_img_src = RwSignal::new(String::new());
+    let page_img_loading = RwSignal::new(false);
+    let exporting = RwSignal::new(false);
+    let show_english = RwSignal::new(false);
+    let show_details = RwSignal::new(false);
+    let show_export_menu = RwSignal::new(false);
+    let show_search = RwSignal::new(false);
+    let doc_search_query = RwSignal::new(String::new());
+    let doc_search_idx = RwSignal::new(0usize);
+    let doc_search_ref = NodeRef::<leptos::html::Input>::new();
+    let focus_search_pending = RwSignal::new(false);
+
+    // Inline-editable document metadata signals
+    let doc_title = RwSignal::new(String::new());
+    let editing_title = RwSignal::new(false);
+    let doc_domain = RwSignal::new("private".to_string());
+    let doc_status = RwSignal::new("ingested".to_string());
+    let doc_tags = RwSignal::new(Vec::<String>::new());
+    let new_tag = RwSignal::new(String::new());
+    let doc_notes = RwSignal::new(String::new());
+    let last_saved_notes = RwSignal::new(String::new());
+
+    let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
+
+    // Sync jump-to-page input whenever current_page changes
+    Effect::new(move |_| {
+        page_jump_input.set(current_page.get().to_string());
+    });
+
+    // Focus the in-document fuzzy search input when opened via `/` or button (no loop!)
+    Effect::new(move |_| {
+        if show_search.get()
+            && focus_search_pending.get()
+            && let Some(el) = doc_search_ref.get()
+        {
+            let _ = el.focus();
+            el.select();
+            focus_search_pending.set(false);
+        }
+    });
+
+    // Live client-side Wasm fuzzy search across ALL pages of the open document
+    let doc_search_hits = Memo::new(move |_| {
+        let q = doc_search_query.get();
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            return Vec::<DocSearchHit>::new();
+        }
+        let mut hits: Vec<DocSearchHit> = detail.with(|maybe| {
+            let Some(doc) = maybe.as_ref() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for p in &doc.pages {
+                for b in &p.blocks {
+                    let combined = match &b.english_text {
+                        Some(en) if !en.trim().is_empty() => {
+                            format!("{} {}", b.current_unicode_text, en)
+                        }
+                        _ => b.current_unicode_text.clone(),
+                    };
+                    if let Some(m) = fuzzy_match_block(trimmed, &combined) {
+                        out.push(DocSearchHit {
+                            page_number: p.page.page_number,
+                            block_id: b.id.clone(),
+                            snippet: b.current_unicode_text.clone(),
+                            score: m.score,
+                            kind: m.kind,
+                        });
+                    }
+                }
+            }
+            out
+        });
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.page_number.cmp(&b.page_number))
+        });
+        hits
+    });
+
+    let matched_block_ids = Memo::new(move |_| {
+        doc_search_hits
+            .get()
+            .into_iter()
+            .map(|h| h.block_id)
+            .collect::<std::collections::HashSet<String>>()
+    });
+
+    // Prominent Modified-Blocks tracking across the entire document
+    let show_modified_highlights = RwSignal::new(true);
+
+    let modified_blocks = Memo::new(move |_| {
+        detail.with(|d| {
+            let mut out: Vec<(usize, String, String, String)> = Vec::new();
+            let Some(doc) = d.as_ref() else {
+                return out;
+            };
+            for p in &doc.pages {
+                for b in &p.blocks {
+                    if is_block_modified(b) {
+                        out.push((
+                            p.page.page_number,
+                            b.id.clone(),
+                            b.transcoded_text.clone(),
+                            b.current_unicode_text.clone(),
+                        ));
+                    }
+                }
+            }
+            out
+        })
+    });
+
+    let modified_block_ids = Memo::new(move |_| {
+        modified_blocks
+            .get()
+            .into_iter()
+            .map(|(_, id, _, _)| id)
+            .collect::<std::collections::HashSet<String>>()
+    });
+
+    let modified_by_page = Memo::new(move |_| {
+        let mut counts: Vec<(usize, usize)> = Vec::new();
+        for (pnum, _, _, _) in modified_blocks.get() {
+            if let Some(last) = counts.last_mut()
+                && last.0 == pnum
+            {
+                last.1 += 1;
+            } else {
+                counts.push((pnum, 1));
+            }
+        }
+        counts
+    });
+
+    let jump_to_modified_target = move |page_num: usize, block_id: String, open_editor: bool| {
+        highlight_sel.set(None);
+        current_page.set(page_num);
+        active_block_id.set(Some(block_id.clone()));
+        if open_editor {
+            editing_block_id.set(Some(block_id.clone()));
+        } else {
+            editing_block_id.set(None);
+        }
+        let bid = block_id;
+        let _ = set_timeout_with_handle(
+            move || {
+                if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                    && let Ok(Some(el)) =
+                        doc_dom.query_selector(&format!("[data-block-id=\"{bid}\"]"))
+                {
+                    el.scroll_into_view();
+                }
+            },
+            std::time::Duration::from_millis(45),
+        );
+    };
+
+    let step_modified_block = move |delta: isize| {
+        let mods = modified_blocks.get_untracked();
+        if mods.is_empty() {
+            toast.set(Some("No modified blocks in this document yet".to_string()));
+            return;
+        }
+        let cur_id = active_block_id.get_untracked();
+        let cur_idx = cur_id
+            .as_deref()
+            .and_then(|cid| mods.iter().position(|(_, id, _, _)| id == cid));
+        let len = mods.len() as isize;
+        let next_idx = match cur_idx {
+            Some(i) => (i as isize + delta).rem_euclid(len) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    mods.len() - 1
+                }
+            }
+        };
+        let (pnum, bid, _, _) = mods[next_idx].clone();
+        jump_to_modified_target(pnum, bid, false);
+    };
+
+    let jump_to_search_hit = move |idx: usize| {
+        let hits = doc_search_hits.get_untracked();
+        if hits.is_empty() {
+            return;
+        }
+        let wrapped = idx % hits.len();
+        doc_search_idx.set(wrapped);
+        let target = &hits[wrapped];
+        highlight_sel.set(None);
+        editing_block_id.set(None);
+        current_page.set(target.page_number);
+        active_block_id.set(Some(target.block_id.clone()));
+        let bid = target.block_id.clone();
+        // Scroll matching block into view after page renders
+        let _ = set_timeout_with_handle(
+            move || {
+                if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                    && let Ok(Some(el)) =
+                        doc_dom.query_selector(&format!("[data-block-id=\"{bid}\"]"))
+                {
+                    el.scroll_into_view();
+                }
+            },
+            std::time::Duration::from_millis(40),
+        );
+    };
+
+    // Helper to navigate to a page cleanly
+    let go_to_page = move |target: usize| {
+        let max_pages = detail
+            .with_untracked(|d| d.as_ref().map(|doc| doc.document.page_count.max(1)))
+            .unwrap_or(1);
+        let clamped = target.clamp(1, max_pages);
+        highlight_sel.set(None);
+        editing_block_id.set(None);
+        current_page.set(clamped);
+        let first_block = detail.with_untracked(|d| {
+            d.as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == clamped))
+                .and_then(|p| p.blocks.first())
+                .map(|b| b.id.clone())
+        });
+        active_block_id.set(first_block);
+    };
+
+    let load_doc = move |id: String, initial_page: Option<usize>, initial_block: Option<String>| {
+        if id.is_empty() {
+            return;
+        }
+        // Reset per-document transient UI state so switching /doc/A -> /doc/B never leaks state
+        loading.set(true);
+        detail.set(None);
+        highlight_sel.set(None);
+        editing_block_id.set(None);
+        editing_title.set(false);
+        show_export_menu.set(false);
+        current_page.set(1);
+        active_block_id.set(None);
+
+        spawn_local(async move {
+            match api::fetch_document(&id).await {
+                Ok(d) => {
+                    let max_pages = d.document.page_count.max(1);
+                    let target_page = initial_page.unwrap_or(1).clamp(1, max_pages);
+                    doc_title.set(d.document.filename.clone());
+                    doc_domain.set(d.document.domain_tag.as_str().to_string());
+                    doc_status.set(d.document.status.clone());
+                    doc_tags.set(d.document.tags.clone());
+                    doc_notes.set(d.document.notes.clone());
+                    last_saved_notes.set(d.document.notes.clone());
+                    current_page.set(target_page);
+
+                    let resolved_block = initial_block.or_else(|| {
+                        d.pages
+                            .iter()
+                            .find(|p| p.page.page_number == target_page)
+                            .and_then(|p| p.blocks.first())
+                            .map(|b| b.id.clone())
+                    });
+                    active_block_id.set(resolved_block);
+                    detail.set(Some(d));
+                }
+                Err(e) => toast.set(Some(format!("Failed to load document: {e}"))),
+            }
+            loading.set(false);
+        });
+    };
+
+    Effect::new(move |_| {
+        let id = doc_id();
+        let q = query.read_untracked();
+        let q_page = q.get("page").and_then(|v| v.parse::<usize>().ok());
+        let q_block = q.get("block");
+        load_doc(id, q_page, q_block);
+    });
+
+    let dispatch_block_cmd = move |block_id: String, action: &'static str| {
+        let next_seq = cmd_seq.get_value().wrapping_add(1);
+        cmd_seq.set_value(next_seq);
+        block_cmd.set(Some((next_seq, block_id, action)));
+    };
+
+    let scroll_block_into_view = move |id: &str| {
+        if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+            && let Ok(Some(el)) = doc_dom.query_selector(&format!("[data-block-id=\"{id}\"]"))
+        {
+            el.scroll_into_view();
+        }
+    };
+
+    let step_block = move |delta: isize| {
+        let pnum = current_page.get_untracked();
+        let ids: Vec<String> = detail.with_untracked(|d| {
+            d.as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                .map(|p| p.blocks.iter().map(|b| b.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        if ids.is_empty() {
+            return;
+        }
+        let cur_idx = active_block_id
+            .get_untracked()
+            .and_then(|cid| ids.iter().position(|x| x == &cid));
+        let next_idx = match cur_idx {
+            Some(i) => (i as isize + delta).clamp(0, (ids.len() - 1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    ids.len() - 1
+                }
+            }
+        };
+        let target_id = ids[next_idx].clone();
+        highlight_sel.set(None);
+        active_block_id.set(Some(target_id.clone()));
+        scroll_block_into_view(&target_id);
+    };
+
+    // Full Vim Normal-Mode keyboard shortcuts for rapid page & block review:
+    //   j/k/↓/↑ = next/prev block | gg/G = first/last block
+    //   h/l/←/→/[/]/PgUp/PgDn = prev/next page | H/L = first/last page | : = jump to page
+    //   i/e/Enter = edit block | a = edit + Romanized bar | v/Space = verify & advance
+    //   V = toggle approve page | r/o/t/f = AI fix / Vision OCR / Translate / Raw font
+    //   y/Y = yank block / page | m = Romanized↔Unicode | E = English | +/-/z = zoom
+    let key_handle = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" {
+            if show_search.get_untracked() {
+                show_search.set(false);
+                doc_search_query.set(String::new());
+            }
+            if show_export_menu.get_untracked() {
+                show_export_menu.set(false);
+            }
+            if highlight_sel.get_untracked().is_some() {
+                highlight_sel.set(None);
+            }
+            if editing_block_id.get_untracked().is_some() {
+                editing_block_id.set(None);
+            }
+            if editing_title.get_untracked() {
+                editing_title.set(false);
+            }
+            return;
+        }
+        if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+            return;
+        }
+        if let Some(target) = ev.target()
+            && let Ok(el) = target.dyn_into::<web_sys::HtmlElement>()
+        {
+            let tag = el.tag_name().to_ascii_uppercase();
+            if tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || el.is_content_editable() {
+                return;
+            }
+        }
+
+        let key = ev.key();
+
+        // Handle `gg` chord -> jump to first block on page (let `gl`/`ga`/`gs` fall through to GlobalVimChords)
+        if pending_g.get_value() {
+            pending_g.set_value(false);
+            if let Some(t) = g_timer.get_value() {
+                t.clear();
+                g_timer.set_value(None);
+            }
+            if key == "g" {
+                ev.prevent_default();
+                let pnum = current_page.get_untracked();
+                if let Some(first_id) = detail.with_untracked(|d| {
+                    d.as_ref()
+                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                        .and_then(|p| p.blocks.first())
+                        .map(|b| b.id.clone())
+                }) {
+                    active_block_id.set(Some(first_id.clone()));
+                    scroll_block_into_view(&first_id);
+                }
+                return;
+            }
+            if matches!(key.as_str(), "l" | "a" | "s") {
+                return;
+            }
+        }
+
+        if key == "g" {
+            pending_g.set_value(true);
+            if let Some(t) = g_timer.get_value() {
+                t.clear();
+            }
+            if let Ok(h) = set_timeout_with_handle(
+                move || pending_g.set_value(false),
+                std::time::Duration::from_millis(600),
+            ) {
+                g_timer.set_value(Some(h));
+            }
+            return;
+        }
+
+        let max_p = detail
+            .with_untracked(|d| d.as_ref().map(|doc| doc.document.page_count.max(1)))
+            .unwrap_or(1);
+
+        match key.as_str() {
+            // Block movement
+            "j" | "ArrowDown" => {
+                ev.prevent_default();
+                step_block(1);
+            }
+            "k" | "ArrowUp" => {
+                ev.prevent_default();
+                step_block(-1);
+            }
+            "G" => {
+                ev.prevent_default();
+                let pnum = current_page.get_untracked();
+                if let Some(last_id) = detail.with_untracked(|d| {
+                    d.as_ref()
+                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                        .and_then(|p| p.blocks.last())
+                        .map(|b| b.id.clone())
+                }) {
+                    active_block_id.set(Some(last_id.clone()));
+                    scroll_block_into_view(&last_id);
+                }
+            }
+            // Page movement
+            "h" | "ArrowLeft" | "PageUp" | "[" => {
+                let cur = current_page.get_untracked();
+                if cur > 1 {
+                    ev.prevent_default();
+                    go_to_page(cur - 1);
+                }
+            }
+            "l" | "ArrowRight" | "PageDown" | "]" => {
+                let cur = current_page.get_untracked();
+                if cur < max_p {
+                    ev.prevent_default();
+                    go_to_page(cur + 1);
+                }
+            }
+            "H" => {
+                ev.prevent_default();
+                go_to_page(1);
+            }
+            "L" => {
+                ev.prevent_default();
+                go_to_page(max_p);
+            }
+            ":" => {
+                ev.prevent_default();
+                if let Some(inp) = page_jump_ref.get() {
+                    let _ = inp.focus();
+                    inp.select();
+                }
+            }
+            // Vim `/` opens & focuses in-document Romanized/Devanagari fuzzy search; `n`/`N` step hits
+            "/" => {
+                ev.prevent_default();
+                show_search.set(true);
+                focus_search_pending.set(true);
+            }
+            "n" => {
+                let len = doc_search_hits.get_untracked().len();
+                if len > 0 {
+                    ev.prevent_default();
+                    let next = (doc_search_idx.get_untracked() + 1) % len;
+                    jump_to_search_hit(next);
+                }
+            }
+            "N" => {
+                let len = doc_search_hits.get_untracked().len();
+                if len > 0 {
+                    ev.prevent_default();
+                    let cur = doc_search_idx.get_untracked();
+                    let prev = if cur == 0 { len - 1 } else { cur - 1 };
+                    jump_to_search_hit(prev);
+                }
+            }
+            // Edit active block
+            "i" | "e" | "Enter" => {
+                if let Some(bid) = active_block_id.get_untracked() {
+                    ev.prevent_default();
+                    highlight_sel.set(None);
+                    editing_block_id.set(Some(bid.clone()));
+                    dispatch_block_cmd(bid, "focus_textarea");
+                }
+            }
+            "a" => {
+                if let Some(bid) = active_block_id.get_untracked() {
+                    ev.prevent_default();
+                    highlight_sel.set(None);
+                    input_mode.set(InputMode::Romanized);
+                    save_input_mode(InputMode::Romanized);
+                    editing_block_id.set(Some(bid.clone()));
+                    dispatch_block_cmd(bid, "focus_romanized");
+                }
+            }
+            // Rapid verify active block & advance to next block
+            "v" | " " => {
+                if let Some(bid) = active_block_id.get_untracked() {
+                    ev.prevent_default();
+                    dispatch_block_cmd(bid, "verify");
+                    step_block(1);
+                }
+            }
+            // Approve / unapprove current page
+            "V" => {
+                if can_edit()
+                    && let Some(id) = detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.id.clone()))
+                {
+                    ev.prevent_default();
+                    let pnum = current_page.get_untracked();
+                    let cur_app = detail.with_untracked(|d| {
+                        d.as_ref()
+                            .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                            .map(|p| p.page.approved)
+                            .unwrap_or(false)
+                    });
+                    let next_val = !cur_app;
+                    spawn_local(async move {
+                        match api::update_page_approved(&id, pnum, next_val).await {
+                            Ok(updated_page) => {
+                                detail.update(|maybe| {
+                                    if let Some(d) = maybe
+                                        && let Some(p) = d.pages.iter_mut().find(|p| p.page.page_number == pnum)
+                                    {
+                                        p.page = updated_page;
+                                    }
+                                });
+                                toast.set(Some(if next_val {
+                                    format!("Page {pnum} approved ✓")
+                                } else {
+                                    format!("Page {pnum} approval cleared")
+                                }));
+                            }
+                            Err(e) => toast.set(Some(format!("Page update failed: {e}"))),
+                        }
+                    });
+                }
+            }
+            // AI & inspection shortcuts on active block
+            "r" => {
+                if can_edit()
+                    && let Some(bid) = active_block_id.get_untracked()
+                {
+                    ev.prevent_default();
+                    dispatch_block_cmd(bid, "clean-typos");
+                }
+            }
+            "o" => {
+                if can_edit()
+                    && let Some(bid) = active_block_id.get_untracked()
+                {
+                    ev.prevent_default();
+                    dispatch_block_cmd(bid, "vision-ocr");
+                }
+            }
+            "t" => {
+                if can_edit()
+                    && let Some(bid) = active_block_id.get_untracked()
+                {
+                    ev.prevent_default();
+                    dispatch_block_cmd(bid, "translate");
+                }
+            }
+            "f" => {
+                if let Some(bid) = active_block_id.get_untracked() {
+                    ev.prevent_default();
+                    highlight_sel.set(None);
+                    editing_block_id.set(Some(bid.clone()));
+                    dispatch_block_cmd(bid, "inspect_font");
+                }
+            }
+            // Yank block / page
+            "y" => {
+                if let Some(bid) = active_block_id.get_untracked()
+                    && let Some(txt) = detail.with_untracked(|d| {
+                        d.as_ref().and_then(|doc| {
+                            doc.pages
+                                .iter()
+                                .flat_map(|p| &p.blocks)
+                                .find(|b| b.id == bid)
+                                .map(|b| b.current_unicode_text.clone())
+                        })
+                    })
+                {
+                    ev.prevent_default();
+                    api::copy_to_clipboard(&txt);
+                    toast.set(Some("Yanked active block Unicode".to_string()));
+                }
+            }
+            "Y" => {
+                let pnum = current_page.get_untracked();
+                if let Some(all) = detail.with_untracked(|d| {
+                    d.as_ref()
+                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                        .map(|p| {
+                            p.blocks
+                                .iter()
+                                .map(|b| b.current_unicode_text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                }) {
+                    ev.prevent_default();
+                    api::copy_to_clipboard(&all);
+                    toast.set(Some(format!("Yanked full page {pnum} Unicode")));
+                }
+            }
+            // Toggles & Zoom
+            "m" => {
+                ev.prevent_default();
+                let next = match input_mode.get_untracked() {
+                    InputMode::Romanized => InputMode::Unicode,
+                    InputMode::Unicode => InputMode::Romanized,
+                };
+                input_mode.set(next);
+                save_input_mode(next);
+                toast.set(Some(format!("Input mode: {}", next.as_str())));
+            }
+            "E" => {
+                ev.prevent_default();
+                show_english.update(|v| *v = !*v);
+            }
+            "+" | "=" => {
+                ev.prevent_default();
+                zoom_pct.update(|z| *z = (*z + 25).min(225));
+            }
+            "-" => {
+                ev.prevent_default();
+                zoom_pct.update(|z| *z = z.saturating_sub(25).max(50));
+            }
+            "z" => {
+                ev.prevent_default();
+                zoom_pct.set(100);
+            }
+            _ => {}
+        }
+    });
+    on_cleanup(move || key_handle.remove());
+
+    // Close Export dropdown on outside click
+    let click_handle = window_event_listener(ev::click, move |_| {
+        if show_export_menu.get_untracked() {
+            show_export_menu.set(false);
+        }
+    });
+    on_cleanup(move || click_handle.remove());
+
+    // Register WebMCP Workbench tools for E2E automation & AI agents
+    webmcp::register_sync_tool(
+        "akshar_workbench_get_state",
+        "Get current workbench document ID, page number, page count, input mode, active block, and current page block previews.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            let pnum = current_page.get_untracked();
+            let snapshot = detail.with_untracked(|d| {
+                d.as_ref().map(|doc| {
+                    let blocks: Vec<_> = doc
+                        .pages
+                        .iter()
+                        .find(|p| p.page.page_number == pnum)
+                        .map(|p| {
+                            p.blocks
+                                .iter()
+                                .map(|b| {
+                                    json!({
+                                        "id": b.id,
+                                        "text": b.current_unicode_text,
+                                        "verification_state": b.verification_state,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "document_id": doc.document.id,
+                        "filename": doc_title.get_untracked(),
+                        "current_page": pnum,
+                        "page_count": doc.document.page_count,
+                        "input_mode": input_mode.get_untracked().as_str(),
+                        "active_block_id": active_block_id.get_untracked(),
+                        "editing_block_id": editing_block_id.get_untracked(),
+                        "highlight": highlight_sel.get_untracked().map(|h| json!({
+                            "block_id": h.block_id,
+                            "selected_text": h.selected_text,
+                            "start_byte": h.start_byte,
+                            "end_byte": h.end_byte,
+                        })),
+                        "block_count": blocks.len(),
+                        "blocks": blocks,
+                    })
+                })
+            });
+            Ok(snapshot.unwrap_or_else(|| json!({ "loaded": false })))
+        },
+    );
+
+    webmcp::register_sync_tool(
+        "akshar_workbench_go_to_page",
+        "Navigate the workbench viewer to a specific 1-based page number.",
+        json!({
+            "type": "object",
+            "properties": { "page": { "type": "integer", "minimum": 1 } },
+            "required": ["page"]
+        }),
+        move |args| {
+            let target = args
+                .get("page")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "Missing integer `page`".to_string())? as usize;
+            go_to_page(target);
+            Ok(json!({ "current_page": current_page.get_untracked() }))
+        },
+    );
+
+    webmcp::register_sync_tool(
+        "akshar_workbench_set_input_mode",
+        "Switch workbench keyboard input mode between `romanized` and `unicode`.",
+        json!({
+            "type": "object",
+            "properties": { "mode": { "type": "string", "enum": ["romanized", "unicode"] } },
+            "required": ["mode"]
+        }),
+        move |args| {
+            let m = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("") {
+                "unicode" => InputMode::Unicode,
+                "romanized" => InputMode::Romanized,
+                other => return Err(format!("Unsupported mode: {other}")),
+            };
+            input_mode.set(m);
+            save_input_mode(m);
+            Ok(json!({ "input_mode": m.as_str() }))
+        },
+    );
+
+    webmcp::register_sync_tool(
+        "akshar_workbench_select_highlight",
+        "Programmatically highlight a substring within a block on the active page to open the highlight-and-replace bar.",
+        json!({
+            "type": "object",
+            "properties": {
+                "block_id": { "type": "string" },
+                "substring": { "type": "string" }
+            },
+            "required": ["block_id", "substring"]
+        }),
+        move |args| {
+            let bid = args
+                .get("block_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing `block_id`".to_string())?;
+            let sub = args
+                .get("substring")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing `substring`".to_string())?;
+            let found = detail.with_untracked(|d| {
+                d.as_ref().and_then(|doc| {
+                    doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).and_then(|b| {
+                        let start = b.current_unicode_text.find(sub)?;
+                        let end = start + sub.len();
+                        Some((start, end))
+                    })
+                })
+            });
+            let (start_byte, end_byte) =
+                found.ok_or_else(|| format!("Substring `{sub}` not found in block `{bid}`"))?;
+            active_block_id.set(Some(bid.to_string()));
+            editing_block_id.set(None);
+            highlight_sel.set(Some(HighlightSelection {
+                block_id: bid.to_string(),
+                selected_text: sub.to_string(),
+                start_byte,
+                end_byte,
+            }));
+            Ok(json!({
+                "highlighted": true,
+                "block_id": bid,
+                "start_byte": start_byte,
+                "end_byte": end_byte,
+            }))
+        },
+    );
+
+    on_cleanup(|| {
+        webmcp::unregister_tool("akshar_workbench_get_state");
+        webmcp::unregister_tool("akshar_workbench_go_to_page");
+        webmcp::unregister_tool("akshar_workbench_set_input_mode");
+        webmcp::unregister_tool("akshar_workbench_select_highlight");
+    });
+
+    // Stable shell memo so block/metadata edits NEVER unmount the toolbar, PDF <img>, or sibling blocks
+    let doc_shell = Memo::new(move |_| {
+        detail.with(|d| {
+            d.as_ref()
+                .map(|doc| (doc.document.id.clone(), doc.document.page_count.max(1)))
+        })
+    });
+
+    // Resolve active page image src (direct `/api/...` in server mode, cached hayro Blob URL in static-wasm)
+    Effect::new(move |_| {
+        let shell = doc_shell.get();
+        let pnum = current_page.get();
+        let Some((d_id, _)) = shell else {
+            page_img_src.set(String::new());
+            page_img_loading.set(false);
+            return;
+        };
+        if !api::IS_STATIC_WASM {
+            page_img_src.set(format!("/api/documents/{d_id}/pages/{pnum}/image"));
+            page_img_loading.set(false);
+            return;
+        }
+        page_img_loading.set(true);
+        spawn_local(async move {
+            match api::load_page_image_src(&d_id, pnum).await {
+                Ok(src) => {
+                    let still_same = doc_shell
+                        .get_untracked()
+                        .is_some_and(|(cur_id, _)| cur_id == d_id)
+                        && current_page.get_untracked() == pnum;
+                    if still_same {
+                        page_img_src.set(src);
+                    }
+                }
+                Err(e) => {
+                    toast.set(Some(format!("Page render failed: {e}")));
+                }
+            }
+            page_img_loading.set(false);
+        });
+    });
+
+    // Stable list of block IDs for the current page (only recomputes on page switch or doc load)
+    let page_block_ids = Memo::new(move |_| {
+        let pnum = current_page.get();
+        detail.with(|d| {
+            d.as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                .map(|p| p.blocks.iter().map(|b| b.id.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+
+    let active_page_approved = Memo::new(move |_| {
+        let pnum = current_page.get();
+        detail.with(|d| {
+            d.as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                .map(|p| p.page.approved)
+                .unwrap_or(false)
+        })
+    });
+
+    let patch_doc_meta = move |req: UpdateDocumentMetaRequest, ok_msg: &'static str| {
+        let Some(id) = detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.id.clone()))
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match api::update_document_meta(&id, &req).await {
+                Ok(updated) => {
+                    last_saved_notes.set(updated.notes.clone());
+                    detail.update(|maybe| {
+                        if let Some(d) = maybe {
+                            d.document = updated;
+                        }
+                    });
+                    toast.set(Some(ok_msg.to_string()));
+                }
+                Err(e) => toast.set(Some(format!("Update failed: {e}"))),
+            }
+        });
+    };
+
+    let commit_title = move || {
+        editing_title.set(false);
+        let trimmed = doc_title.get_untracked().trim().to_string();
+        if trimmed.is_empty() {
+            if let Some(orig) =
+                detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.filename.clone()))
+            {
+                doc_title.set(orig);
+            }
+            return;
+        }
+        doc_title.set(trimmed.clone());
+        patch_doc_meta(
+            UpdateDocumentMetaRequest {
+                filename: Some(trimmed),
+                status: None,
+                domain_tag: None,
+                tags: None,
+                notes: None,
+            },
+            "Document title saved",
+        );
+    };
+
+    let add_tag = move || {
+        let t = new_tag.get_untracked().trim().to_string();
+        new_tag.set(String::new());
+        if t.is_empty() {
+            return;
+        }
+        let mut next = doc_tags.get_untracked();
+        if !next.contains(&t) {
+            next.push(t);
+            doc_tags.set(next.clone());
+            patch_doc_meta(
+                UpdateDocumentMetaRequest {
+                    filename: None,
+                    status: None,
+                    domain_tag: None,
+                    tags: Some(next),
+                    notes: None,
+                },
+                "Tag added",
+            );
+        }
+    };
+
+    let remove_tag = move |target: String| {
+        let mut next = doc_tags.get_untracked();
+        next.retain(|x| x != &target);
+        doc_tags.set(next.clone());
+        patch_doc_meta(
+            UpdateDocumentMetaRequest {
+                filename: None,
+                status: None,
+                domain_tag: None,
+                tags: Some(next),
+                notes: None,
+            },
+            "Tag removed",
+        );
+    };
+
+    let commit_notes = move || {
+        let notes = doc_notes.get_untracked();
+        if notes == last_saved_notes.get_untracked() {
+            return;
+        }
+        patch_doc_meta(
+            UpdateDocumentMetaRequest {
+                filename: None,
+                status: None,
+                domain_tag: None,
+                tags: None,
+                notes: Some(notes),
+            },
+            "Notes saved",
+        );
+    };
+
+    view! {
+        <div class="container">
+            <Show
+                when=move || !loading.get()
+                fallback=|| view! { <div class="card" data-testid="workbench-loading">"Loading document..."</div> }
+            >
+                {move || match doc_shell.get() {
+                    None => view! {
+                        <div class="card" data-testid="workbench-not-found">
+                            <p>"Document not found."</p>
+                            <A href=api::app_route("/") attr:class="btn">"← Back to Library"</A>
+                        </div>
+                    }.into_any(),
+                    Some((d_id, page_count)) => {
+                        let d_id_sv = StoredValue::new(d_id.clone());
+                        let export_base = format!("/api/documents/{d_id}/export");
+
+                        view! {
+                            // Calm Top Toolbar (never unmounts during edits)
+                            <div class="card" style="margin-bottom: 0.9rem; padding: 0.7rem 1rem;" data-testid="workbench-toolbar">
+                                <div class="row" style="justify-content: space-between;">
+                                    <div class="row">
+                                        <A href=api::app_route("/") attr:class="btn btn-sm">"← Library"</A>
+
+                                        // Click-to-rename Document Title
+                                        <Show
+                                            when=move || editing_title.get()
+                                            fallback=move || view! {
+                                                <button
+                                                    type="button"
+                                                    class="inline-edit-trigger"
+                                                    data-testid="doc-title-btn"
+                                                    style="font-size: 1.05rem; font-weight: 700;"
+                                                    title="Click to rename document"
+                                                    disabled=move || !can_edit()
+                                                    on:click=move |_| {
+                                                        if can_edit() {
+                                                            editing_title.set(true);
+                                                        }
+                                                    }
+                                                >
+                                                    <span>{move || doc_title.get()}</span>
+                                                    <Show when=can_edit>
+                                                        <span class="inline-edit-icon">"✎"</span>
+                                                    </Show>
+                                                </button>
+                                            }
+                                        >
+                                            <div class="row" style="gap: 0.35rem;">
+                                                <input
+                                                    type="text"
+                                                    class="input"
+                                                    data-testid="doc-title-input"
+                                                    style="width: 260px; padding: 0.25rem 0.5rem; font-size: 0.95rem; font-weight: 600;"
+                                                    prop:value=move || doc_title.get()
+                                                    on:input=move |ev| doc_title.set(api::event_target_value(&ev))
+                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                        if ev.key() == "Enter" {
+                                                            ev.prevent_default();
+                                                            commit_title();
+                                                        } else if ev.key() == "Escape" {
+                                                            if let Some(orig) = detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.filename.clone())) {
+                                                                doc_title.set(orig);
+                                                            }
+                                                            editing_title.set(false);
+                                                        }
+                                                    }
+                                                />
+                                                <button type="button" class="btn btn-sm btn-primary" data-testid="doc-title-save" on:click=move |_| commit_title()>"Save"</button>
+                                                <button type="button" class="btn btn-sm" on:click=move |_| editing_title.set(false)>"✕"</button>
+                                            </div>
+                                        </Show>
+
+                                        // Page Switcher (FIXED: closure comparisons wrapped in `{...}` so RSTML never truncates `<button>`)
+                                        <div class="row" style="gap: 0.25rem; margin-left: 0.25rem;" data-testid="page-switcher">
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm"
+                                                data-testid="page-prev-btn"
+                                                title="Previous page (Left Arrow)"
+                                                disabled={move || current_page.get() <= 1}
+                                                on:click=move |_| {
+                                                    let cur = current_page.get_untracked();
+                                                    if cur > 1 {
+                                                        go_to_page(cur - 1);
+                                                    }
+                                                }
+                                            >
+                                                "◀"
+                                            </button>
+                                            <span
+                                                data-testid="page-indicator"
+                                                style="font-size: 0.82rem; font-weight: 600; padding: 0 0.2rem;"
+                                            >
+                                                {move || format!("p. {}/{}", current_page.get(), page_count)}
+                                            </span>
+                                            <input
+                                                node_ref=page_jump_ref
+                                                type="number"
+                                                min="1"
+                                                max=page_count.to_string()
+                                                class="input"
+                                                data-testid="page-jump-input"
+                                                aria-label="Jump to page"
+                                                title="Jump to page number (Vim: :)"
+                                                style="width: 56px; padding: 0.16rem 0.35rem; font-size: 0.78rem; text-align: center;"
+                                                prop:value=move || page_jump_input.get()
+                                                on:input=move |ev| page_jump_input.set(api::event_target_value(&ev))
+                                                on:change=move |_| {
+                                                    if let Ok(n) = page_jump_input.get_untracked().trim().parse::<usize>() {
+                                                        go_to_page(n);
+                                                    } else {
+                                                        page_jump_input.set(current_page.get_untracked().to_string());
+                                                    }
+                                                }
+                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                    if ev.key() == "Enter" {
+                                                        ev.prevent_default();
+                                                        if let Ok(n) = page_jump_input.get_untracked().trim().parse::<usize>() {
+                                                            go_to_page(n);
+                                                        }
+                                                        if let Some(el) = page_jump_ref.get() {
+                                                            let _ = el.blur();
+                                                        }
+                                                    } else if ev.key() == "Escape" {
+                                                        page_jump_input.set(current_page.get_untracked().to_string());
+                                                        if let Some(el) = page_jump_ref.get() {
+                                                            let _ = el.blur();
+                                                        }
+                                                    }
+                                                }
+                                            />
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm"
+                                                data-testid="page-next-btn"
+                                                title="Next page (Right Arrow)"
+                                                disabled={move || current_page.get() >= page_count}
+                                                on:click=move |_| {
+                                                    let cur = current_page.get_untracked();
+                                                    if cur < page_count {
+                                                        go_to_page(cur + 1);
+                                                    }
+                                                }
+                                            >
+                                                "▶"
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    // Center/Right: Input Mode Segmented Toggle + Minimal Actions
+                                    <div class="row">
+                                        <div class="segmented" title="Choose how you type when editing highlighted text">
+                                            <button
+                                                type="button"
+                                                data-testid="mode-romanized-btn"
+                                                class=move || if input_mode.get() == InputMode::Romanized { "active" } else { "" }
+                                                on:click=move |_| {
+                                                    input_mode.set(InputMode::Romanized);
+                                                    save_input_mode(InputMode::Romanized);
+                                                }
+                                            >
+                                                "Romanized (a → अ)"
+                                            </button>
+                                            <button
+                                                type="button"
+                                                data-testid="mode-unicode-btn"
+                                                class=move || if input_mode.get() == InputMode::Unicode { "active" } else { "" }
+                                                on:click=move |_| {
+                                                    input_mode.set(InputMode::Unicode);
+                                                    save_input_mode(InputMode::Unicode);
+                                                }
+                                            >
+                                                "Unicode (ने)"
+                                            </button>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            class=move || if show_search.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                                            data-testid="toggle-doc-search-btn"
+                                            title="Fuzzy search in document (/)"
+                                            on:click=move |_| {
+                                                let next = !show_search.get_untracked();
+                                                show_search.set(next);
+                                                if next {
+                                                    focus_search_pending.set(true);
+                                                } else {
+                                                    doc_search_query.set(String::new());
+                                                }
+                                            }
+                                        >
+                                            "⌕ Find (/)"
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            data-testid="toggle-english-btn"
+                                            on:click=move |_| show_english.update(|v| *v = !*v)
+                                        >
+                                            {move || if show_english.get() { "Hide EN" } else { "English" }}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            data-testid="toggle-details-btn"
+                                            on:click=move |_| show_details.update(|v| *v = !*v)
+                                        >
+                                            {move || if show_details.get() { "Details ▴" } else { "Details ▾" }}
+                                        </button>
+
+                                        <div
+                                            class="dropdown-wrap"
+                                            on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                        >
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-primary"
+                                                data-testid="export-menu-btn"
+                                                on:click=move |_| show_export_menu.update(|v| *v = !*v)
+                                            >
+                                                "Export ▾"
+                                            </button>
+                                            <Show when=move || show_export_menu.get()>
+                                                <div
+                                                    class="dropdown-menu"
+                                                    data-testid="export-menu"
+                                                    on:click=move |_| show_export_menu.set(false)
+                                                >
+                                                    {if api::IS_STATIC_WASM {
+                                                        let items: [(&'static str, &'static str); 7] = [
+                                                            ("original-ttf-pdf", "Original-TTF Exact Layout PDF (.pdf)"),
+                                                            ("pdf", "Unicode TTF Layout PDF (.pdf)"),
+                                                            ("bilingual-pdf", "Bilingual PDF (.pdf)"),
+                                                            ("md", "Markdown (.md)"),
+                                                            ("txt", "Plain Text (.txt)"),
+                                                            ("preeti-txt", "Preeti Legacy Text (.txt)"),
+                                                            ("json", "Structured JSON (.json)"),
+                                                        ];
+                                                        items
+                                                            .into_iter()
+                                                            .map(|(fmt, label)| {
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        data-testid=format!("export-{fmt}-btn")
+                                                                        data-export-format=fmt
+                                                                        disabled=move || exporting.get()
+                                                                        on:click=move |_| {
+                                                                            let id = d_id_sv.get_value();
+                                                                            exporting.set(true);
+                                                                            if fmt.ends_with("pdf") {
+                                                                                toast.set(Some("Generating PDF locally in browser...".to_string()));
+                                                                            }
+                                                                            spawn_local(async move {
+                                                                                match api::export_document(&id, fmt).await {
+                                                                                    Ok(fname) => {
+                                                                                        toast.set(Some(format!("Downloaded {fname}")));
+                                                                                    }
+                                                                                    Err(e) => {
+                                                                                        toast.set(Some(format!("Export failed: {e}")));
+                                                                                    }
+                                                                                }
+                                                                                exporting.set(false);
+                                                                            });
+                                                                        }
+                                                                    >
+                                                                        {label}
+                                                                    </button>
+                                                                }
+                                                            })
+                                                            .collect_view()
+                                                            .into_any()
+                                                    } else {
+                                                        view! {
+                                                            <a href=format!("{export_base}?format=original-ttf-pdf") target="_blank">"Original-TTF Exact Layout PDF (.pdf)"</a>
+                                                            <a href=format!("{export_base}?format=pdf") target="_blank">"Unicode TTF Layout PDF (.pdf)"</a>
+                                                            <a href=format!("{export_base}?format=bilingual-pdf") target="_blank">"Bilingual PDF (.pdf)"</a>
+                                                            <a href=format!("{export_base}?format=md") target="_blank">"Markdown (.md)"</a>
+                                                            <a href=format!("{export_base}?format=txt") target="_blank">"Plain Text (.txt)"</a>
+                                                            <a href=format!("{export_base}?format=preeti-txt") target="_blank">"Preeti Legacy Text (.txt)"</a>
+                                                            <a href=format!("{export_base}?format=json") target="_blank">"Structured JSON (.json)"</a>
+                                                        }.into_any()
+                                                    }}
+                                                </div>
+                                            </Show>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                // Collapsible In-Document Fuzzy Search Bar (Romanized + Devanagari + English)
+                                <Show when=move || show_search.get()>
+                                    <div class="doc-search-bar" data-testid="workbench-search-bar">
+                                        <div class="row" style="gap: 0.45rem;">
+                                            <input
+                                                node_ref=doc_search_ref
+                                                type="text"
+                                                class="input"
+                                                style="flex: 1; min-width: 240px; padding: 0.35rem 0.6rem; font-size: 0.9rem;"
+                                                data-testid="workbench-search-input"
+                                                placeholder="Fuzzy find across all pages — Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता)..."
+                                                prop:value=move || doc_search_query.get()
+                                                on:input=move |ev| {
+                                                    doc_search_query.set(api::event_target_value(&ev));
+                                                    doc_search_idx.set(0);
+                                                }
+                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                    if ev.key() == "Enter" {
+                                                        ev.prevent_default();
+                                                        let len = doc_search_hits.get_untracked().len();
+                                                        if len > 0 {
+                                                            let cur = doc_search_idx.get_untracked();
+                                                            let target = if ev.shift_key() {
+                                                                if cur == 0 { len - 1 } else { cur - 1 }
+                                                            } else {
+                                                                cur % len
+                                                            };
+                                                            jump_to_search_hit(target);
+                                                            doc_search_idx.set((target + 1) % len);
+                                                        }
+                                                    } else if ev.key() == "Escape" {
+                                                        show_search.set(false);
+                                                        doc_search_query.set(String::new());
+                                                    }
+                                                }
+                                            />
+                                            <Show when=move || !doc_search_query.get().trim().is_empty()>
+                                                <span class="badge badge-warn" data-testid="workbench-search-count">
+                                                    {move || {
+                                                        let n = doc_search_hits.get().len();
+                                                        if n == 0 {
+                                                            "0 matches".to_string()
+                                                        } else {
+                                                            let cur = (doc_search_idx.get() % n) + 1;
+                                                            format!("{cur} / {n} match(es)")
+                                                        }
+                                                    }}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    title="Previous match (N)"
+                                                    disabled=move || doc_search_hits.get().is_empty()
+                                                    on:click=move |_| {
+                                                        let len = doc_search_hits.get_untracked().len();
+                                                        if len > 0 {
+                                                            let cur = doc_search_idx.get_untracked();
+                                                            let prev = if cur == 0 { len - 1 } else { cur - 1 };
+                                                            jump_to_search_hit(prev);
+                                                        }
+                                                    }
+                                                >
+                                                    "◀"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    title="Next match (n)"
+                                                    disabled=move || doc_search_hits.get().is_empty()
+                                                    on:click=move |_| {
+                                                        let len = doc_search_hits.get_untracked().len();
+                                                        if len > 0 {
+                                                            let next = (doc_search_idx.get_untracked() + 1) % len;
+                                                            jump_to_search_hit(next);
+                                                        }
+                                                    }
+                                                >
+                                                    "▶"
+                                                </button>
+                                            </Show>
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm"
+                                                on:click=move |_| {
+                                                    show_search.set(false);
+                                                    doc_search_query.set(String::new());
+                                                }
+                                            >
+                                                "✕"
+                                            </button>
+                                        </div>
+
+                                        // Live Romanized preview hint when user types ASCII
+                                        <Show when=move || {
+                                            let q = doc_search_query.get();
+                                            !q.trim().is_empty() && q.chars().any(|c| c.is_ascii_alphabetic())
+                                        }>
+                                            <div style="margin-top: 0.35rem; font-size: 0.78rem; color: var(--ink-muted);">
+                                                "Matching Devanagari (phonetic/fuzzy) · Romanized preview: "
+                                                <span class="dev-text" style="font-size: 0.88rem; color: var(--emerald); font-weight: 600;">
+                                                    {move || romanized_to_devanagari(&doc_search_query.get())}
+                                                </span>
+                                            </div>
+                                        </Show>
+
+                                        // Clickable cross-page match list
+                                        <Show when=move || !doc_search_hits.get().is_empty()>
+                                            <div class="doc-search-hits" data-testid="workbench-search-hits">
+                                                {move || {
+                                                    let cur_active = active_block_id.get();
+                                                    doc_search_hits
+                                                        .get()
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .take(35)
+                                                        .map(|(idx, hit)| {
+                                                            let is_cur = cur_active.as_deref() == Some(hit.block_id.as_str());
+                                                            view! {
+                                                                <div
+                                                                    data-testid="workbench-search-hit"
+                                                                    class=if is_cur { "doc-search-hit current" } else { "doc-search-hit" }
+                                                                    on:click=move |_| jump_to_search_hit(idx)
+                                                                >
+                                                                    <span class="badge">{format!("p.{}", hit.page_number)}</span>
+                                                                    <span class="badge badge-blue">{hit.kind.label()}</span>
+                                                                    <span class="dev-text" style="font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                                                        {hit.snippet}
+                                                                    </span>
+                                                                </div>
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                }}
+                                            </div>
+                                        </Show>
+                                    </div>
+                                </Show>
+
+                                // Collapsible Details Drawer
+                                <Show when=move || show_details.get()>
+                                    <div class="meta-strip">
+                                        <Show when=can_edit>
+                                            <select
+                                                class="inline-select"
+                                                prop:value=move || doc_domain.get()
+                                                on:change=move |ev| {
+                                                    let d = api::event_target_value(&ev);
+                                                    doc_domain.set(d.clone());
+                                                    patch_doc_meta(
+                                                        UpdateDocumentMetaRequest {
+                                                            filename: None,
+                                                            status: None,
+                                                            domain_tag: Some(DomainTag::from_str_lossy(&d)),
+                                                            tags: None,
+                                                            notes: None,
+                                                        },
+                                                        "Domain updated",
+                                                    );
+                                                }
+                                            >
+                                                <option value="private">"Domain: Private"</option>
+                                                <option value="rajpatra">"Domain: Rajpatra"</option>
+                                                <option value="supreme_court_nkp">"Domain: Supreme Court"</option>
+                                                <option value="civil_code">"Domain: Civil Code"</option>
+                                                <option value="nrb_directive">"Domain: NRB Directive"</option>
+                                                <option value="malpot_template">"Domain: Malpot"</option>
+                                            </select>
+
+                                            <select
+                                                class="inline-select"
+                                                prop:value=move || doc_status.get()
+                                                on:change=move |ev| {
+                                                    let st = api::event_target_value(&ev);
+                                                    doc_status.set(st.clone());
+                                                    patch_doc_meta(
+                                                        UpdateDocumentMetaRequest {
+                                                            filename: None,
+                                                            status: Some(st),
+                                                            domain_tag: None,
+                                                            tags: None,
+                                                            notes: None,
+                                                        },
+                                                        "Status updated",
+                                                    );
+                                                }
+                                            >
+                                                <option value="ingested">"Status: Ingested"</option>
+                                                <option value="in_review">"Status: In Review"</option>
+                                                <option value="verified">"Status: Verified"</option>
+                                            </select>
+
+                                            <button
+                                                type="button"
+                                                class=move || if active_page_approved.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                on:click=move |_| {
+                                                    let id = d_id_sv.get_value();
+                                                    let pnum = current_page.get_untracked();
+                                                    let next_val = !active_page_approved.get_untracked();
+                                                    spawn_local(async move {
+                                                        match api::update_page_approved(&id, pnum, next_val).await {
+                                                            Ok(updated_page) => {
+                                                                detail.update(|maybe| {
+                                                                    if let Some(d) = maybe
+                                                                        && let Some(p) = d.pages.iter_mut().find(|p| p.page.page_number == pnum)
+                                                                    {
+                                                                        p.page = updated_page;
+                                                                    }
+                                                                });
+                                                                toast.set(Some(if next_val {
+                                                                    "Page approved".to_string()
+                                                                } else {
+                                                                    "Page approval cleared".to_string()
+                                                                }));
+                                                            }
+                                                            Err(e) => toast.set(Some(format!("Page update failed: {e}"))),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || if active_page_approved.get() { "✓ Page Approved" } else { "Approve Page" }}
+                                            </button>
+                                        </Show>
+
+                                        <div class="row" style="gap: 0.3rem;">
+                                            <For
+                                                each=move || doc_tags.get()
+                                                key=|t| t.clone()
+                                                children=move |tag| {
+                                                    let tag_rm = StoredValue::new(tag.clone());
+                                                    view! {
+                                                        <span class="tag-chip">
+                                                            {tag}
+                                                            <Show when=can_edit>
+                                                                <button type="button" on:click=move |_| remove_tag(tag_rm.get_value())>"×"</button>
+                                                            </Show>
+                                                        </span>
+                                                    }
+                                                }
+                                            />
+                                            <Show when=can_edit>
+                                                <input
+                                                    type="text"
+                                                    class="input"
+                                                    style="width: 110px; padding: 0.16rem 0.45rem; font-size: 0.78rem;"
+                                                    placeholder="+ tag (Enter)"
+                                                    prop:value=move || new_tag.get()
+                                                    on:input=move |ev| new_tag.set(api::event_target_value(&ev))
+                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                        if ev.key() == "Enter" {
+                                                            ev.prevent_default();
+                                                            add_tag();
+                                                        }
+                                                    }
+                                                />
+                                            </Show>
+                                        </div>
+
+                                        <Show when=can_edit>
+                                            <input
+                                                type="text"
+                                                class="input"
+                                                style="flex: 1; min-width: 180px; padding: 0.2rem 0.5rem; font-size: 0.82rem;"
+                                                placeholder="Document notes (Enter to save)..."
+                                                prop:value=move || doc_notes.get()
+                                                on:input=move |ev| doc_notes.set(api::event_target_value(&ev))
+                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                    if ev.key() == "Enter" {
+                                                        ev.prevent_default();
+                                                        commit_notes();
+                                                    }
+                                                }
+                                                on:blur=move |_| commit_notes()
+                                            />
+                                        </Show>
+                                    </div>
+                                </Show>
+                            </div>
+
+                            // Split-Pane Workspace
+                            <div class="workbench-grid">
+                                // LEFT PANE: PDF Preview with Prominent Modified-Block Highlights & Navigator
+                                <div class="viewer-pane">
+                                    <div class="row" style="justify-content: space-between; margin-bottom: 0.45rem; color: #e2e8f0; gap: 0.4rem;">
+                                        <div class="row" style="gap: 0.45rem;">
+                                            <span style="font-size: 0.82rem; font-weight: 700;">"Original PDF"</span>
+                                            <span
+                                                class=move || {
+                                                    if modified_blocks.get().is_empty() {
+                                                        "pdf-mod-pill empty"
+                                                    } else {
+                                                        "pdf-mod-pill"
+                                                    }
+                                                }
+                                                data-testid="pdf-modified-total"
+                                                title="Total modified blocks across all pages"
+                                            >
+                                                {move || {
+                                                    let n = modified_blocks.get().len();
+                                                    if n == 0 {
+                                                        "0 Modified".to_string()
+                                                    } else {
+                                                        format!("✎ {n} Modified")
+                                                    }
+                                                }}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                class=move || if show_modified_highlights.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                data-testid="pdf-toggle-edits-btn"
+                                                title="Toggle prominent highlights on modified regions in the PDF view"
+                                                on:click=move |_| show_modified_highlights.update(|v| *v = !*v)
+                                            >
+                                                {move || if show_modified_highlights.get() { "Highlights ON" } else { "Highlights OFF" }}
+                                            </button>
+                                        </div>
+                                        <div class="row" style="gap: 0.3rem;">
+                                            <button type="button" class="btn btn-sm" on:click=move |_| zoom_pct.update(|z| *z = z.saturating_sub(25).max(50))>"−"</button>
+                                            <span style="font-size: 0.78rem;">{move || format!("{}%", zoom_pct.get())}</span>
+                                            <button type="button" class="btn btn-sm" on:click=move |_| zoom_pct.update(|z| *z = (*z + 25).min(225))>"+"</button>
+                                        </div>
+                                    </div>
+
+                                    // High-level Modified Parts Navigator Strip (shows edited pages at a glance + Prev/Next Edit jump)
+                                    <Show when=move || !modified_blocks.get().is_empty()>
+                                        <div class="pdf-mod-strip" data-testid="pdf-modified-strip">
+                                            <div class="row" style="gap: 0.3rem; flex-wrap: wrap;">
+                                                <span class="pdf-mod-strip-label">"Edited pages:"</span>
+                                                <For
+                                                    each=move || modified_by_page.get()
+                                                    key=|(pn, cnt)| (*pn, *cnt)
+                                                    children=move |(pn, cnt)| {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || if current_page.get() == pn { "pdf-mod-page-chip active" } else { "pdf-mod-page-chip" }
+                                                                data-testid=format!("pdf-mod-page-{pn}")
+                                                                title=format!("Jump to {cnt} modified block(s) on page {pn}")
+                                                                on:click=move |_| {
+                                                                    if let Some((_, bid, _, _)) = modified_blocks.get_untracked().into_iter().find(|(p, _, _, _)| *p == pn) {
+                                                                        jump_to_modified_target(pn, bid, false);
+                                                                    } else {
+                                                                        go_to_page(pn);
+                                                                    }
+                                                                }
+                                                            >
+                                                                {format!("p.{pn} ({cnt})")}
+                                                            </button>
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+                                            <div class="row" style="gap: 0.25rem;">
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    data-testid="pdf-prev-edit-btn"
+                                                    title="Jump to previous modified block"
+                                                    on:click=move |_| step_modified_block(-1)
+                                                >
+                                                    "◀ Prev Edit"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm btn-emerald"
+                                                    data-testid="pdf-next-edit-btn"
+                                                    title="Jump to next modified block"
+                                                    on:click=move |_| step_modified_block(1)
+                                                >
+                                                    "Next Edit ▶"
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </Show>
+
+                                    <div
+                                        class="page-canvas-wrap"
+                                        style=move || format!("width: {}%;", zoom_pct.get())
+                                    >
+                                        <Show
+                                            when=move || !page_img_src.get().is_empty()
+                                            fallback=move || view! {
+                                                <div style="padding: 3rem 1.5rem; text-align: center; color: #64748b; font-size: 0.88rem; min-height: 420px; display: flex; align-items: center; justify-content: center;">
+                                                    {move || if page_img_loading.get() {
+                                                        "Rendering PDF page in browser (Wasm)..."
+                                                    } else {
+                                                        "Loading PDF preview..."
+                                                    }}
+                                                </div>
+                                            }
+                                        >
+                                            <img
+                                                data-testid="pdf-page-img"
+                                                src=move || page_img_src.get()
+                                                alt=move || format!("PDF page {}", current_page.get())
+                                            />
+                                        </Show>
+                                        <svg
+                                            class="bbox-overlay"
+                                            viewBox="0 0 1000 1000"
+                                            preserveAspectRatio="none"
+                                        >
+                                            <For
+                                                each=move || page_block_ids.get()
+                                                key=|id| id.clone()
+                                                children=move |bid| {
+                                                    let bid_sv = StoredValue::new(bid.clone());
+                                                    let block_bbox = detail.with_untracked(|d| {
+                                                        d.as_ref().and_then(|doc| {
+                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).map(|b| b.bbox)
+                                                        })
+                                                    });
+                                                    let Some(bbox) = block_bbox else {
+                                                        return view! { <g /> }.into_any();
+                                                    };
+                                                    let x = (bbox.x0 * 1000.0).clamp(0.0, 1000.0);
+                                                    let y = (bbox.y0 * 1000.0).clamp(0.0, 1000.0);
+                                                    let w = ((bbox.x1 - bbox.x0) * 1000.0).max(8.0);
+                                                    let h = ((bbox.y1 - bbox.y0) * 1000.0).max(8.0);
+                                                    let bar_x = (x - 10.0).max(2.0);
+                                                    let is_mod = move || modified_block_ids.get().contains(&bid_sv.get_value());
+                                                    let is_active = move || active_block_id.get().as_deref() == Some(bid_sv.get_value().as_str());
+                                                    let is_search_hit = move || matched_block_ids.get().contains(&bid_sv.get_value());
+                                                    view! {
+                                                        <g>
+                                                            <rect
+                                                                class=move || {
+                                                                    if is_mod() && show_modified_highlights.get() {
+                                                                        "bbox-rect bbox-modified"
+                                                                    } else {
+                                                                        "bbox-rect"
+                                                                    }
+                                                                }
+                                                                data-modified=move || if is_mod() { "true" } else { "false" }
+                                                                x=format!("{x:.1}")
+                                                                y=format!("{y:.1}")
+                                                                width=format!("{w:.1}")
+                                                                height=format!("{h:.1}")
+                                                                fill=move || {
+                                                                    if is_active() {
+                                                                        "rgba(185, 28, 28, 0.22)"
+                                                                    } else if is_search_hit() {
+                                                                        "rgba(234, 179, 8, 0.28)"
+                                                                    } else if is_mod() && show_modified_highlights.get() {
+                                                                        "rgba(16, 185, 129, 0.24)"
+                                                                    } else {
+                                                                        "rgba(148, 163, 184, 0.03)"
+                                                                    }
+                                                                }
+                                                                stroke=move || {
+                                                                    if is_active() {
+                                                                        "#b91c1c"
+                                                                    } else if is_search_hit() {
+                                                                        "#ca8a04"
+                                                                    } else if is_mod() && show_modified_highlights.get() {
+                                                                        "#059669"
+                                                                    } else {
+                                                                        "rgba(148, 163, 184, 0.24)"
+                                                                    }
+                                                                }
+                                                                stroke-width=move || {
+                                                                    if is_active() {
+                                                                        "3.0"
+                                                                    } else if is_mod() && show_modified_highlights.get() {
+                                                                        "2.6"
+                                                                    } else if is_search_hit() {
+                                                                        "2.4"
+                                                                    } else {
+                                                                        "0.8"
+                                                                    }
+                                                                }
+                                                                on:click=move |_| {
+                                                                    let id = bid_sv.get_value();
+                                                                    active_block_id.set(Some(id.clone()));
+                                                                    editing_block_id.set(Some(id.clone()));
+                                                                    highlight_sel.set(None);
+                                                                    if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                                                                        && let Ok(Some(el)) = doc_dom.query_selector(&format!("[data-block-id=\"{id}\"]"))
+                                                                    {
+                                                                        el.scroll_into_view();
+                                                                    }
+                                                                }
+                                                            />
+                                                            // Bold left margin indicator bar on modified blocks for instant high-level scanning
+                                                            <Show when=move || is_mod() && show_modified_highlights.get()>
+                                                                <rect
+                                                                    x=format!("{bar_x:.1}")
+                                                                    y=format!("{y:.1}")
+                                                                    width="7.0"
+                                                                    height=format!("{h:.1}")
+                                                                    rx="2"
+                                                                    fill=move || if is_active() { "#b91c1c" } else { "#059669" }
+                                                                    style="pointer-events: none;"
+                                                                />
+                                                            </Show>
+                                                        </g>
+                                                    }.into_any()
+                                                }
+                                            />
+                                        </svg>
+
+                                        // Non-stretched HTML `✎ EDITED` pin badges floating cleanly over modified regions
+                                        <Show when=move || show_modified_highlights.get()>
+                                            <div class="pdf-pins-overlay">
+                                                <For
+                                                    each=move || {
+                                                        let pnum = current_page.get();
+                                                        detail.with(|d| {
+                                                            d.as_ref()
+                                                                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                                                                .map(|p| {
+                                                                    p.blocks
+                                                                        .iter()
+                                                                        .filter(|b| is_block_modified(b))
+                                                                        .map(|b| {
+                                                                            (
+                                                                                b.id.clone(),
+                                                                                b.bbox,
+                                                                                b.transcoded_text.clone(),
+                                                                                b.current_unicode_text.clone(),
+                                                                            )
+                                                                        })
+                                                                        .collect::<Vec<_>>()
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }
+                                                    key=|(id, _, _, cur)| (id.clone(), cur.clone())
+                                                    children=move |(bid, bbox, orig_txt, cur_txt)| {
+                                                        let bid_sv = StoredValue::new(bid.clone());
+                                                        let mid_y_pct = (((bbox.y0 + bbox.y1) * 0.5) * 100.0).clamp(1.0, 98.0);
+                                                        let left_pct = (bbox.x0 * 100.0).clamp(6.0, 90.0);
+                                                        let tooltip = format!(
+                                                            "MODIFIED — click to edit\n\nCurrent:\n{}\n\nOriginal:\n{}",
+                                                            cur_txt, orig_txt
+                                                        );
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || {
+                                                                    if active_block_id.get().as_deref() == Some(bid_sv.get_value().as_str()) {
+                                                                        "pdf-edited-pin active"
+                                                                    } else {
+                                                                        "pdf-edited-pin"
+                                                                    }
+                                                                }
+                                                                data-testid="pdf-edited-pin"
+                                                                style=format!("top: {mid_y_pct:.2}%; left: {left_pct:.2}%;")
+                                                                title=tooltip
+                                                                on:click=move |ev: web_sys::MouseEvent| {
+                                                                    ev.stop_propagation();
+                                                                    let id = bid_sv.get_value();
+                                                                    active_block_id.set(Some(id.clone()));
+                                                                    editing_block_id.set(Some(id.clone()));
+                                                                    highlight_sel.set(None);
+                                                                    if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                                                                        && let Ok(Some(el)) = doc_dom.query_selector(&format!("[data-block-id=\"{id}\"]"))
+                                                                    {
+                                                                        el.scroll_into_view();
+                                                                    }
+                                                                }
+                                                            >
+                                                                "✎"
+                                                            </button>
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+                                        </Show>
+                                    </div>
+                                </div>
+
+                                // RIGHT PANE: Clean Highlight-and-Edit Document Sheet
+                                <div class="doc-sheet" data-testid="doc-sheet">
+                                    <div class="doc-sheet-hint">
+                                        <span>
+                                            <span
+                                                data-testid="vim-mode-pill"
+                                                class="badge badge-gold"
+                                                style="margin-right: 0.45rem;"
+                                            >
+                                                {move || if editing_block_id.get().is_some() || highlight_sel.get().is_some() {
+                                                    "INSERT"
+                                                } else {
+                                                    "VIM NORMAL"
+                                                }}
+                                            </span>
+                                            "Highlight any phrase or use "
+                                            <span class="kbd">"j/k"</span>" block · "
+                                            <span class="kbd">"h/l"</span>" page · "
+                                            <span class="kbd">"i"</span>" edit · "
+                                            <span class="kbd">"v"</span>" verify · "
+                                            <span class="kbd">"?"</span>" keys"
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            on:click=move |_| {
+                                                let pnum = current_page.get_untracked();
+                                                let maybe_all = detail.with_untracked(|d| {
+                                                    d.as_ref()
+                                                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                                                        .map(|p| {
+                                                            p.blocks
+                                                                .iter()
+                                                                .map(|b| b.current_unicode_text.as_str())
+                                                                .collect::<Vec<_>>()
+                                                                .join("\n")
+                                                        })
+                                                });
+                                                if let Some(all) = maybe_all {
+                                                    api::copy_to_clipboard(&all);
+                                                    toast.set(Some("Copied full page Unicode to clipboard".to_string()));
+                                                }
+                                            }
+                                        >
+                                            "Copy Page"
+                                        </button>
+                                    </div>
+
+                                    <Show
+                                        when=move || !page_block_ids.get().is_empty()
+                                        fallback=|| view! { <p style="color: var(--ink-muted);">"No text blocks on this page."</p> }
+                                    >
+                                        <div>
+                                            <For
+                                                each=move || page_block_ids.get()
+                                                key=|id| id.clone()
+                                                children=move |bid| {
+                                                    let initial_block = detail.with_untracked(|d| {
+                                                        d.as_ref().and_then(|doc| {
+                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).cloned()
+                                                        })
+                                                    });
+                                                    match initial_block {
+                                                        Some(block) => view! {
+                                                            <ProseBlockItem
+                                                                block=block
+                                                                detail=detail
+                                                                active_block_id=active_block_id
+                                                                editing_block_id=editing_block_id
+                                                                highlight_sel=highlight_sel
+                                                                input_mode=input_mode
+                                                                show_english=show_english
+                                                                block_cmd=block_cmd
+                                                                matched_block_ids=matched_block_ids
+                                                                app_config=app_config
+                                                                toast=toast
+                                                            />
+                                                        }.into_any(),
+                                                        None => view! { <div /> }.into_any(),
+                                                    }
+                                                }
+                                            />
+                                        </div>
+                                    </Show>
+                                </div>
+                            </div>
+                        }.into_any()
+                    }
+                }}
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ProseBlockItem(
+    block: BlockDto,
+    detail: RwSignal<Option<DocumentDetail>>,
+    active_block_id: RwSignal<Option<String>>,
+    editing_block_id: RwSignal<Option<String>>,
+    highlight_sel: RwSignal<Option<HighlightSelection>>,
+    input_mode: RwSignal<InputMode>,
+    show_english: RwSignal<bool>,
+    block_cmd: RwSignal<Option<(u64, String, &'static str)>>,
+    matched_block_ids: Memo<std::collections::HashSet<String>>,
+    app_config: RwSignal<AppConfigDto>,
+    toast: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let block_id_sv = StoredValue::new(block.id.clone());
+    let raw_text_sv = StoredValue::new(block.raw_text.clone());
+    let orig_transcoded_sv = StoredValue::new(block.transcoded_text.clone());
+    let font_name_sig = RwSignal::new(block.font_name.clone());
+    let font_fp_sv = StoredValue::new(block.font_fingerprint.clone());
+
+    let unicode_val = RwSignal::new(block.current_unicode_text.clone());
+    let is_modified = move || unicode_val.get().trim() != orig_transcoded_sv.get_value().trim();
+    let english_val = RwSignal::new(block.english_text.clone().unwrap_or_default());
+    let ver_state_sig = RwSignal::new(block.verification_state);
+    let style_sig = RwSignal::new(block.style.clone());
+
+    // Highlight replacement input + editor NodeRefs for instant Vim focus
+    let replace_input = RwSignal::new(String::new());
+    let replace_input_ref = NodeRef::<leptos::html::Input>::new();
+    let editor_textarea_ref = NodeRef::<leptos::html::Textarea>::new();
+    let romanized_input_ref = NodeRef::<leptos::html::Input>::new();
+    let prose_div_ref = NodeRef::<leptos::html::Div>::new();
+
+    // Full-line Romanized helper bar
+    let romanized_line_buf = RwSignal::new(String::new());
+    let saving = RwSignal::new(false);
+    let show_more_tools = RwSignal::new(false);
+    let show_inspect = RwSignal::new(false);
+    let show_revisions = RwSignal::new(false);
+    let revisions = RwSignal::new(Vec::<RevisionDto>::new());
+    let preview_font = RwSignal::new("Preeti".to_string());
+
+    let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
+
+    let is_highlighted_here = move || {
+        highlight_sel
+            .get()
+            .is_some_and(|h| h.block_id == block_id_sv.get_value())
+    };
+    let is_full_editing = move || {
+        editing_block_id.get().as_deref() == Some(block_id_sv.get_value().as_str())
+    };
+
+    // Programmatically focus the highlight replacement input whenever this block's highlight bar mounts
+    Effect::new(move |_| {
+        if is_highlighted_here()
+            && let Some(input_el) = replace_input_ref.get()
+        {
+            let _ = input_el.focus();
+        }
+    });
+
+    let resolved_replacement = move || {
+        let raw = replace_input.get();
+        match input_mode.get() {
+            InputMode::Romanized => romanized_to_devanagari(&raw),
+            InputMode::Unicode => raw,
+        }
+    };
+
+    let apply_updated_block = move |updated: BlockDto| {
+        unicode_val.set(updated.current_unicode_text.clone());
+        english_val.set(updated.english_text.clone().unwrap_or_default());
+        font_name_sig.set(updated.font_name.clone());
+        ver_state_sig.set(updated.verification_state);
+        style_sig.set(updated.style.clone());
+        detail.update(|maybe_doc| {
+            if let Some(doc) = maybe_doc {
+                for p in &mut doc.pages {
+                    for b in &mut p.blocks {
+                        if b.id == updated.id {
+                            *b = updated.clone();
+                        }
+                    }
+                }
+            }
+        });
+    };
+
+    let persist_text = move |new_unicode: String,
+                             mark_verified: bool,
+                             font_override: Option<String>,
+                             close_editors: bool| {
+        let id = block_id_sv.get_value();
+        let en = english_val.get_untracked();
+        saving.set(true);
+        if can_edit() {
+            spawn_local(async move {
+                let payload = UpdateBlockRequest {
+                    current_unicode_text: new_unicode,
+                    english_text: if en.trim().is_empty() { None } else { Some(en) },
+                    font_override,
+                    reason: Some("inline_highlight_edit".to_string()),
+                    mark_verified: Some(mark_verified),
+                    style: Some(style_sig.get_untracked()),
+                };
+                match api::update_block(&id, &payload).await {
+                    Ok(updated) => {
+                        apply_updated_block(updated);
+                        if close_editors {
+                            highlight_sel.set(None);
+                            editing_block_id.set(None);
+                        }
+                        toast.set(Some(if mark_verified {
+                            "Verified & saved".to_string()
+                        } else {
+                            "Saved".to_string()
+                        }));
+                    }
+                    Err(e) => toast.set(Some(e)),
+                }
+                saving.set(false);
+            });
+        } else {
+            spawn_local(async move {
+                let req = ArenaVoteRequest {
+                    block_id: id,
+                    session_token: api::get_or_create_arena_session_token(),
+                    candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                    proposed_text: new_unicode.clone(),
+                    font_override,
+                    failure_tags: vec![FailureTag::OcrTypo],
+                };
+                match api::submit_arena_vote(&req).await {
+                    Ok(resp) => {
+                        if resp.promoted_to_gold {
+                            unicode_val.set(new_unicode);
+                            ver_state_sig.set(VerificationState::VerifiedGold);
+                        }
+                        if close_editors {
+                            highlight_sel.set(None);
+                            editing_block_id.set(None);
+                        }
+                        toast.set(Some(if resp.promoted_to_gold {
+                            "Improvement promoted to verified_gold!".to_string()
+                        } else {
+                            "Improvement submitted for crowd verification!".to_string()
+                        }));
+                    }
+                    Err(e) => toast.set(Some(e)),
+                }
+                saving.set(false);
+            });
+        }
+    };
+
+    let apply_highlight_replace = move || {
+        let Some(sel) = highlight_sel.get_untracked() else {
+            return;
+        };
+        if sel.block_id != block_id_sv.get_value() {
+            return;
+        }
+        let replacement = match input_mode.get_untracked() {
+            InputMode::Romanized => romanized_to_devanagari(&replace_input.get_untracked()),
+            InputMode::Unicode => replace_input.get_untracked(),
+        };
+        let replacement_trimmed = replacement.trim();
+        if replacement_trimmed.is_empty() {
+            return;
+        }
+        let current = unicode_val.get_untracked();
+        // Exact byte-slice replacement (never replaces the wrong duplicate occurrence!)
+        let updated = if sel.start_byte <= sel.end_byte
+            && sel.end_byte <= current.len()
+            && current.is_char_boundary(sel.start_byte)
+            && current.is_char_boundary(sel.end_byte)
+        {
+            let mut next = String::with_capacity(current.len() + replacement_trimmed.len());
+            next.push_str(&current[..sel.start_byte]);
+            next.push_str(replacement_trimmed);
+            next.push_str(&current[sel.end_byte..]);
+            next
+        } else {
+            current.replacen(&sel.selected_text, replacement_trimmed, 1)
+        };
+        unicode_val.set(updated.clone());
+        replace_input.set(String::new());
+        persist_text(updated, false, None, true);
+    };
+
+    // Detect browser text selection inside this prose block on mouseup with exact DOM Range offsets
+    let on_prose_mouseup = move |_| {
+        active_block_id.set(Some(block_id_sv.get_value()));
+        if let Some(win) = web_sys::window()
+            && let Ok(Some(sel)) = win.get_selection()
+        {
+            let full = unicode_val.get_untracked();
+            let maybe_range = prose_div_ref
+                .get()
+                .and_then(|div| selection_byte_range_in_container(&sel, div.as_ref(), &full));
+
+            if let Some((start_byte, end_byte)) = maybe_range {
+                let raw_slice = &full[start_byte..end_byte];
+                let trimmed = raw_slice.trim();
+                if !trimmed.is_empty() {
+                    let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
+                    let trail_ws = raw_slice.len() - raw_slice.trim_end().len();
+                    let adj_start = start_byte + lead_ws;
+                    let adj_end = end_byte.saturating_sub(trail_ws).max(adj_start);
+                    let final_text = full[adj_start..adj_end].to_string();
+                    if !final_text.is_empty() {
+                        replace_input.set(match input_mode.get_untracked() {
+                            InputMode::Romanized => String::new(),
+                            InputMode::Unicode => final_text.clone(),
+                        });
+                        editing_block_id.set(None);
+                        highlight_sel.set(Some(HighlightSelection {
+                            block_id: block_id_sv.get_value(),
+                            selected_text: final_text,
+                            start_byte: adj_start,
+                            end_byte: adj_end,
+                        }));
+                    }
+                }
+            } else {
+                // Fallback if Range container differed
+                let text = sel
+                    .to_string()
+                    .as_string()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !text.is_empty()
+                    && let Some(start_byte) = full.find(&text)
+                {
+                    let end_byte = start_byte + text.len();
+                    replace_input.set(match input_mode.get_untracked() {
+                        InputMode::Romanized => String::new(),
+                        InputMode::Unicode => text.clone(),
+                    });
+                    editing_block_id.set(None);
+                    highlight_sel.set(Some(HighlightSelection {
+                        block_id: block_id_sv.get_value(),
+                        selected_text: text,
+                        start_byte,
+                        end_byte,
+                    }));
+                }
+            }
+        }
+    };
+
+    let wasm_preview = move || {
+        let f = LegacyFont::from_label(&preview_font.get()).unwrap_or(LegacyFont::Preeti);
+        transcode(&raw_text_sv.get_value(), f)
+    };
+
+    let load_revisions = move |_| {
+        let next = !show_revisions.get_untracked();
+        show_revisions.set(next);
+        if next {
+            let id = block_id_sv.get_value();
+            spawn_local(async move {
+                match api::fetch_revisions(&id).await {
+                    Ok(list) => revisions.set(list),
+                    Err(e) => toast.set(Some(format!("Revisions failed: {e}"))),
+                }
+            });
+        }
+    };
+
+    let run_ai_improve = move |action: &'static str| {
+        let id = block_id_sv.get_value();
+        saving.set(true);
+        spawn_local(async move {
+            match api::run_llm_action(&id, action).await {
+                Ok(res) => {
+                    if res.used_llm && !res.text.is_empty() {
+                        if action == "translate" {
+                            english_val.set(res.text);
+                            show_english.set(true);
+                            toast.set(Some("English translation updated".to_string()));
+                        } else {
+                            unicode_val.set(res.text.clone());
+                            editing_block_id.set(Some(id));
+                            highlight_sel.set(None);
+                            toast.set(Some("Improved text loaded — review & Save".to_string()));
+                        }
+                    } else {
+                        toast.set(res.note.or(Some("LLM not configured (offline mode)".to_string())));
+                    }
+                }
+                Err(e) => toast.set(Some(e)),
+            }
+            saving.set(false);
+        });
+    };
+
+    // React to Vim normal-mode commands dispatched to this active block
+    let pending_focus = RwSignal::new(Option::<&'static str>::None);
+    Effect::new(move |_| {
+        if let Some((_seq, target_id, action)) = block_cmd.get()
+            && target_id == block_id_sv.get_value()
+        {
+            match action {
+                "verify" => persist_text(unicode_val.get_untracked(), true, None, true),
+                "clean-typos" => run_ai_improve("clean-typos"),
+                "vision-ocr" => run_ai_improve("vision-ocr"),
+                "translate" => run_ai_improve("translate"),
+                "inspect_font" => {
+                    show_more_tools.set(true);
+                    show_inspect.set(true);
+                }
+                "focus_textarea" => pending_focus.set(Some("textarea")),
+                "focus_romanized" => pending_focus.set(Some("romanized")),
+                _ => {}
+            }
+        }
+    });
+
+    // Focus the inline textarea or Romanized input once mounted (never re-trigger on None!)
+    Effect::new(move |_| {
+        if is_full_editing() {
+            match pending_focus.get() {
+                Some("romanized") => {
+                    if let Some(el) = romanized_input_ref.get() {
+                        let _ = el.focus();
+                        pending_focus.set(None);
+                    }
+                }
+                Some("textarea") => {
+                    if let Some(ta) = editor_textarea_ref.get() {
+                        let _ = ta.focus();
+                        pending_focus.set(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    view! {
+        <div
+            data-block-id=block.id.clone()
+            data-testid="prose-block"
+            class=move || {
+                let mut cls = String::from("prose-line");
+                let bid = block_id_sv.get_value();
+                if active_block_id.get().as_deref() == Some(bid.as_str()) {
+                    cls.push_str(" active");
+                } else if matched_block_ids.get().contains(&bid) {
+                    cls.push_str(" search-match");
+                } else if is_modified() {
+                    cls.push_str(" is-modified");
+                } else {
+                    match ver_state_sig.get() {
+                        VerificationState::VerifiedGold => cls.push_str(" gold"),
+                        VerificationState::NeedsArena => cls.push_str(" needs-review"),
+                        _ => {}
+                    }
+                }
+                cls
+            }
+        >
+            <Show when=is_modified>
+                <span
+                    class="prose-modified-pill"
+                    data-testid="prose-modified-pill"
+                    title=move || format!("Original text: {}", orig_transcoded_sv.get_value())
+                >
+                    "✎ Edited"
+                </span>
+            </Show>
+            // Subtle hover actions (invisible until hover/active)
+            <div class="prose-hover-actions">
+                <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="Edit full line"
+                    on:click=move |_| {
+                        let id = block_id_sv.get_value();
+                        active_block_id.set(Some(id.clone()));
+                        highlight_sel.set(None);
+                        if editing_block_id.get_untracked().as_deref() == Some(id.as_str()) {
+                            editing_block_id.set(None);
+                        } else {
+                            editing_block_id.set(Some(id));
+                        }
+                    }
+                >
+                    "✎ Edit"
+                </button>
+                <Show when=move || can_edit() && ver_state_sig.get() != VerificationState::VerifiedGold>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-emerald"
+                        title="Mark line verified"
+                        on:click=move |_| persist_text(unicode_val.get_untracked(), true, None, true)
+                    >
+                        "✓"
+                    </button>
+                </Show>
+            </div>
+
+            // Formatted Selectable Devanagari Prose (retains original alignment, weight, size, indentation & dual-column signatures!)
+            <div
+                node_ref=prose_div_ref
+                class="prose-text"
+                data-testid="prose-text"
+                lang="ne"
+                style=move || {
+                    let st = style_sig.get();
+                    let font_rem = ((st.font_size_pt / 10.5) * 1.08).clamp(0.84, 1.65);
+                    let pad_left_px = if st.align == TextAlign::Left {
+                        (st.indent_pt * 0.95).clamp(0.0, 200.0)
+                    } else {
+                        0.0
+                    };
+                    format!(
+                        "text-align: {}; font-size: {:.2}rem; font-weight: {}; font-style: {}; text-decoration: {}; padding-left: {:.0}px; line-height: {:.2};",
+                        st.align.as_str(),
+                        font_rem,
+                        if st.bold { "700" } else { "400" },
+                        if st.italic { "italic" } else { "normal" },
+                        if st.underline { "underline" } else { "none" },
+                        pad_left_px,
+                        st.line_spacing.clamp(1.2, 2.2),
+                    )
+                }
+                on:mouseup=on_prose_mouseup
+            >
+                {move || {
+                    let txt = unicode_val.get();
+                    if let Some(idx) = txt.find("      ") {
+                        let left = txt[..idx].trim().to_string();
+                        let right = txt[idx..].trim().to_string();
+                        if !left.is_empty() && !right.is_empty() {
+                            return view! {
+                                <div class="prose-dual-col">
+                                    <span>{left}</span>
+                                    <span>{right}</span>
+                                </div>
+                            }.into_any();
+                        }
+                    }
+                    view! { <span>{txt}</span> }.into_any()
+                }}
+            </div>
+
+            <Show when=move || show_english.get() && !english_val.get().trim().is_empty()>
+                <div class="prose-en">{move || english_val.get()}</div>
+            </Show>
+
+            // FLOATING HIGHLIGHT-AND-IMPROVE POPOVER (appears immediately on text highlight!)
+            <Show when=is_highlighted_here>
+                <div class="highlight-bar" data-testid="highlight-bar">
+                    <div class="row" style="justify-content: space-between; margin-bottom: 0.5rem;">
+                        <div class="row" style="gap: 0.45rem;">
+                            <span style="font-size: 0.8rem; font-weight: 700; color: var(--ink-muted);">"Highlighted:"</span>
+                            <span class="selected-quote" data-testid="highlight-quote">
+                                {move || highlight_sel.get().map(|h| h.selected_text).unwrap_or_default()}
+                            </span>
+                        </div>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            on:click=move |_| highlight_sel.set(None)
+                        >
+                            "✕"
+                        </button>
+                    </div>
+
+                    <div class="row" style="gap: 0.5rem; margin-bottom: 0.5rem;">
+                        <input
+                            node_ref=replace_input_ref
+                            type="text"
+                            class="input"
+                            data-testid="highlight-replace-input"
+                            style="flex: 1; min-width: 200px;"
+                            placeholder=move || match input_mode.get() {
+                                InputMode::Romanized => "Type Romanized (e.g. kaaryaalaya, nepaal) or paste Unicode...",
+                                InputMode::Unicode => "Type or paste Unicode Devanagari replacement...",
+                            }
+                            prop:value=move || replace_input.get()
+                            on:input=move |ev| replace_input.set(api::event_target_value(&ev))
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if ev.key() == "Enter" {
+                                    ev.prevent_default();
+                                    apply_highlight_replace();
+                                } else if ev.key() == "Escape" {
+                                    highlight_sel.set(None);
+                                }
+                            }
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            data-testid="highlight-replace-submit"
+                            disabled=move || saving.get() || replace_input.get().trim().is_empty()
+                            on:click=move |_| apply_highlight_replace()
+                        >
+                            "Replace (Enter)"
+                        </button>
+                    </div>
+
+                    // Live Devanagari preview pill when in Romanized mode
+                    <Show when=move || input_mode.get() == InputMode::Romanized>
+                        <div class="row" style="justify-content: space-between; margin-bottom: 0.55rem;">
+                            <Show
+                                when=move || !replace_input.get().trim().is_empty()
+                                fallback=|| view! {
+                                    <span style="font-size: 0.76rem; color: var(--ink-muted);">
+                                        "Romanized: nepaal → नेपाल · kaaryaalaya → कार्यालय · sharta → शर्त · `English` in backticks"
+                                    </span>
+                                }
+                            >
+                                <span class="romanized-preview" data-testid="romanized-preview">
+                                    <span style="font-size: 0.75rem; color: var(--emerald);">"Preview →"</span>
+                                    <span>{resolved_replacement}</span>
+                                </span>
+                            </Show>
+                        </div>
+                    </Show>
+
+                    // Quick 1-click Improve Actions right inside the highlight bar
+                    <div class="row" style="gap: 0.35rem; padding-top: 0.45rem; border-top: 1px solid var(--border);">
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            on:click=move |_| {
+                                let id = block_id_sv.get_value();
+                                highlight_sel.set(None);
+                                editing_block_id.set(Some(id));
+                            }
+                        >
+                            "Edit Full Line"
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            on:click=move |_| {
+                                let id = block_id_sv.get_value();
+                                highlight_sel.set(None);
+                                editing_block_id.set(Some(id));
+                                show_more_tools.set(true);
+                                show_inspect.set(true);
+                            }
+                        >
+                            "⇄ Fix Font (Preeti/Kantipur)"
+                        </button>
+                        <Show when=can_edit>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                disabled=move || saving.get()
+                                on:click=move |_| run_ai_improve("clean-typos")
+                            >
+                                "✨ AI Fix Typos"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                disabled=move || saving.get()
+                                on:click=move |_| run_ai_improve("vision-ocr")
+                            >
+                                "👁 Vision OCR"
+                            </button>
+                        </Show>
+                    </div>
+                </div>
+            </Show>
+
+            // CLEAN INLINE FULL-LINE EDITOR WITH LIVE FORMATTING TOOLBAR
+            <Show when=is_full_editing>
+                <div class="inline-editor-box" data-testid="inline-editor-box">
+                    // Live Formatting Toolbar (Bold / Italic / Underline / Align / Size / Indent)
+                    <Show when=can_edit>
+                        <div class="format-toolbar" data-testid="block-format-toolbar">
+                            <button
+                                type="button"
+                                class=move || if style_sig.get().bold { "fmt-btn active" } else { "fmt-btn" }
+                                data-testid="fmt-bold-btn"
+                                title="Bold"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.bold = !s.bold);
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                <strong>"B"</strong>
+                            </button>
+                            <button
+                                type="button"
+                                class=move || if style_sig.get().italic { "fmt-btn active" } else { "fmt-btn" }
+                                data-testid="fmt-italic-btn"
+                                title="Italic"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.italic = !s.italic);
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                <em>"I"</em>
+                            </button>
+                            <button
+                                type="button"
+                                class=move || if style_sig.get().underline { "fmt-btn active" } else { "fmt-btn" }
+                                data-testid="fmt-underline-btn"
+                                title="Underline"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.underline = !s.underline);
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                <span style="text-decoration: underline;">"U"</span>
+                            </button>
+
+                            <span class="fmt-sep"></span>
+
+                            {[
+                                (TextAlign::Left, "⫷", "Align Left"),
+                                (TextAlign::Center, "≡", "Align Center"),
+                                (TextAlign::Right, "⫸", "Align Right"),
+                                (TextAlign::Justify, "☰", "Justify"),
+                            ].into_iter().map(|(al, icon, tip)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || if style_sig.get().align == al { "fmt-btn active" } else { "fmt-btn" }
+                                        title=tip
+                                        on:click=move |_| {
+                                            style_sig.update(|s| s.align = al);
+                                            persist_text(unicode_val.get_untracked(), false, None, false);
+                                        }
+                                    >
+                                        {icon}
+                                    </button>
+                                }
+                            }).collect_view()}
+
+                            <span class="fmt-sep"></span>
+
+                            <button
+                                type="button"
+                                class="fmt-btn"
+                                title="Decrease font size"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.font_size_pt = (s.font_size_pt - 0.5).max(8.0));
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                "A−"
+                            </button>
+                            <span class="mono" style="font-size: 0.74rem; padding: 0 0.25rem; color: var(--ink-muted);">
+                                {move || format!("{:.1}pt", style_sig.get().font_size_pt)}
+                            </span>
+                            <button
+                                type="button"
+                                class="fmt-btn"
+                                title="Increase font size"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.font_size_pt = (s.font_size_pt + 0.5).min(22.0));
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                "A+"
+                            </button>
+
+                            <span class="fmt-sep"></span>
+
+                            <button
+                                type="button"
+                                class="fmt-btn"
+                                title="Outdent (-12pt)"
+                                on:click=move |_| {
+                                    style_sig.update(|s| s.indent_pt = (s.indent_pt - 12.0).max(0.0));
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                "⇤"
+                            </button>
+                            <button
+                                type="button"
+                                class="fmt-btn"
+                                title="Indent (+12pt)"
+                                on:click=move |_| {
+                                    style_sig.update(|s| {
+                                        s.align = TextAlign::Left;
+                                        s.indent_pt = (s.indent_pt + 12.0).min(180.0);
+                                    });
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                "⇥"
+                            </button>
+                            <button
+                                type="button"
+                                class="fmt-btn"
+                                title="Reset formatting to default body"
+                                on:click=move |_| {
+                                    style_sig.set(BlockStyle::default());
+                                    persist_text(unicode_val.get_untracked(), false, None, false);
+                                }
+                            >
+                                "↺"
+                            </button>
+                        </div>
+                    </Show>
+
+                    <Show when=move || input_mode.get() == InputMode::Romanized>
+                        <div class="row" style="margin-bottom: 0.5rem; gap: 0.45rem;">
+                            <input
+                                node_ref=romanized_input_ref
+                                type="text"
+                                class="input"
+                                data-testid="inline-romanized-input"
+                                style="flex: 1; padding: 0.35rem 0.55rem; font-size: 0.88rem;"
+                                placeholder="Type Romanized Nepali here (Enter appends to line below, Esc exits)..."
+                                prop:value=move || romanized_line_buf.get()
+                                on:input=move |ev| romanized_line_buf.set(api::event_target_value(&ev))
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    if ev.key() == "Enter" {
+                                        ev.prevent_default();
+                                        let dev = romanized_to_devanagari(&romanized_line_buf.get_untracked());
+                                        if !dev.trim().is_empty() {
+                                            unicode_val.update(|u| {
+                                                if !u.is_empty() && !u.ends_with(' ') {
+                                                    u.push(' ');
+                                                }
+                                                u.push_str(dev.trim());
+                                            });
+                                            romanized_line_buf.set(String::new());
+                                        }
+                                    } else if ev.key() == "Escape" {
+                                        editing_block_id.set(None);
+                                    }
+                                }
+                            />
+                            <Show when=move || !romanized_line_buf.get().trim().is_empty()>
+                                <span class="romanized-preview">
+                                    {move || romanized_to_devanagari(&romanized_line_buf.get())}
+                                </span>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm btn-primary"
+                                    on:click=move |_| {
+                                        let dev = romanized_to_devanagari(&romanized_line_buf.get_untracked());
+                                        if !dev.trim().is_empty() {
+                                            unicode_val.set(dev.trim().to_string());
+                                            romanized_line_buf.set(String::new());
+                                        }
+                                    }
+                                >
+                                    "Replace Line"
+                                </button>
+                            </Show>
+                        </div>
+                    </Show>
+
+                    <div class=move || if show_english.get() { "grid-2" } else { "" }>
+                        <textarea
+                            node_ref=editor_textarea_ref
+                            class="textarea dev-text"
+                            data-testid="inline-editor-textarea"
+                            lang="ne"
+                            prop:value=move || unicode_val.get()
+                            on:input=move |ev| unicode_val.set(api::event_target_value(&ev))
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if (ev.meta_key() || ev.ctrl_key()) && ev.key() == "Enter" {
+                                    ev.prevent_default();
+                                    persist_text(unicode_val.get_untracked(), false, None, true);
+                                } else if ev.key() == "Escape" {
+                                    editing_block_id.set(None);
+                                }
+                            }
+                        />
+                        <Show when=move || show_english.get()>
+                            <textarea
+                                class="textarea"
+                                placeholder="English translation..."
+                                prop:value=move || english_val.get()
+                                on:input=move |ev| english_val.set(api::event_target_value(&ev))
+                            />
+                        </Show>
+                    </div>
+
+                    <div class="row" style="justify-content: space-between; margin-top: 0.5rem;">
+                        <div class="row" style="gap: 0.35rem;">
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-primary"
+                                disabled=move || saving.get()
+                                on:click=move |_| persist_text(unicode_val.get_untracked(), false, None, true)
+                            >
+                                {move || if can_edit() { "Save (⌘↵)" } else { "Submit Improvement" }}
+                            </button>
+                            <Show when=can_edit>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm btn-emerald"
+                                    disabled=move || saving.get()
+                                    on:click=move |_| persist_text(unicode_val.get_untracked(), true, None, true)
+                                >
+                                    "✓ Save & Verify"
+                                </button>
+                            </Show>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                on:click=move |_| editing_block_id.set(None)
+                            >
+                                "Done"
+                            </button>
+                        </div>
+
+                        <div class="row" style="gap: 0.35rem;">
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                on:click=move |_| {
+                                    api::copy_to_clipboard(&unicode_val.get_untracked());
+                                    toast.set(Some("Copied line".to_string()));
+                                }
+                            >
+                                "Copy"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                on:click=move |_| show_more_tools.update(|v| *v = !*v)
+                            >
+                                {move || if show_more_tools.get() { "Tools ▴" } else { "⋯ Tools" }}
+                            </button>
+                        </div>
+                    </div>
+
+                    <Show when=move || show_more_tools.get()>
+                        <div class="row" style="margin-top: 0.55rem; padding-top: 0.55rem; border-top: 1px solid var(--border); gap: 0.35rem;">
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                on:click=move |_| show_inspect.update(|v| *v = !*v)
+                            >
+                                "⇄ Raw Font Preview"
+                            </button>
+                            <button type="button" class="btn btn-sm" on:click=load_revisions>
+                                "Revisions"
+                            </button>
+                            <Show when=can_edit>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    on:click=move |_| run_ai_improve("clean-typos")
+                                >
+                                    "✨ AI Fix Typos"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    on:click=move |_| run_ai_improve("vision-ocr")
+                                >
+                                    "👁 Vision OCR"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    on:click=move |_| run_ai_improve("translate")
+                                >
+                                    "Translate EN"
+                                </button>
+                            </Show>
+                        </div>
+
+                        <Show when=move || show_inspect.get()>
+                            <div class="popover-panel">
+                                <div class="mono" style="margin-bottom: 0.35rem;">
+                                    {move || {
+                                        let fp = font_fp_sv.get_value();
+                                        let short_fp = if fp.is_empty() {
+                                            "(none)".to_string()
+                                        } else {
+                                            fp.chars().take(16).collect()
+                                        };
+                                        format!("Font: {} · Fingerprint: {}", font_name_sig.get(), short_fp)
+                                    }}
+                                </div>
+                                <div class="mono" style="background: #fff; padding: 0.4rem; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.45rem; word-break: break-all;">
+                                    {move || raw_text_sv.get_value()}
+                                </div>
+                                <div class="row" style="margin-bottom: 0.4rem;">
+                                    <select
+                                        class="select"
+                                        style="width: auto; padding: 0.22rem 0.5rem;"
+                                        prop:value=move || preview_font.get()
+                                        on:change=move |ev| preview_font.set(api::event_target_value(&ev))
+                                    >
+                                        {LegacyFont::selectable_legacy_fonts().iter().map(|f| view! {
+                                            <option value=f.as_str()>{f.as_str()}</option>
+                                        }).collect_view()}
+                                    </select>
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm btn-primary"
+                                        on:click=move |_| {
+                                            let converted = wasm_preview();
+                                            unicode_val.set(converted.clone());
+                                            persist_text(converted, false, Some(preview_font.get_untracked()), false);
+                                        }
+                                    >
+                                        "Apply Mapping"
+                                    </button>
+                                </div>
+                                <div class="dev-text" style="background: #fff; padding: 0.45rem; border-radius: 6px; border: 1px solid var(--border);">
+                                    {wasm_preview}
+                                </div>
+                            </div>
+                        </Show>
+
+                        <Show when=move || show_revisions.get()>
+                            <div class="popover-panel">
+                                <Show
+                                    when=move || !revisions.get().is_empty()
+                                    fallback=|| view! { <div style="color: var(--ink-muted);">"No edits recorded yet."</div> }
+                                >
+                                    <For
+                                        each=move || revisions.get()
+                                        key=|r| r.id.clone()
+                                        children=move |rev| {
+                                            let rid_sv = StoredValue::new(rev.id.clone());
+                                            view! {
+                                                <div style="padding: 0.35rem 0; border-bottom: 1px solid var(--border);">
+                                                    <div class="row" style="justify-content: space-between;">
+                                                        <span class="mono">{format!("{} · {}", rev.created_at, rev.reason)}</span>
+                                                        <Show when=can_edit>
+                                                            <button
+                                                                type="button"
+                                                                class="btn btn-sm"
+                                                                on:click=move |_| {
+                                                                    let b = block_id_sv.get_value();
+                                                                    let r = rid_sv.get_value();
+                                                                    spawn_local(async move {
+                                                                        match api::rollback_revision(&b, &r).await {
+                                                                            Ok(updated) => {
+                                                                                apply_updated_block(updated);
+                                                                                toast.set(Some("Rolled back revision".to_string()));
+                                                                            }
+                                                                            Err(e) => toast.set(Some(e)),
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >
+                                                                "Rollback"
+                                                            </button>
+                                                        </Show>
+                                                    </div>
+                                                    <div class="dev-text" style="font-size: 0.9rem;">{rev.new_text.clone()}</div>
+                                                </div>
+                                            }
+                                        }
+                                    />
+                                </Show>
+                            </div>
+                        </Show>
+                    </Show>
+                </div>
+            </Show>
+        </div>
+    }
+}

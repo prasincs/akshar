@@ -1,0 +1,11 @@
+# Third-Party Notices & Attributions
+
+## 1. `npttf2utf` Rule Table (`crates/akshar-transcode/src/map.json`)
+- Source: `casualsnek/npttf2utf` (derived in part from `globalpolicy/UnicodeToPreeti` MIT-licensed tables).
+- Used for legacy Nepali TTF (`Preeti`, `Kantipur`, `FONTASY_HIMALI_TT`, `Sagarmatha`, `PCS NEPALI`) character mapping and post-rules.
+- Attribution: Copyright (c) 2017 Global Policy / npttf2utf contributors (MIT License for mapping tables).
+
+## 2. Noto Fonts (`assets/fonts/`)
+- `NotoSansDevanagari-Regular.ttf`, `NotoSansDevanagari-Bold.ttf`
+- `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`
+- License: SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).

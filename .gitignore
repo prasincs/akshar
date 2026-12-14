@@ -1,0 +1,9 @@
+/target
+/akshar-data/
+*.sqlite*
+*.pdf
+.env
+.env.*
+.DS_Store
+*.log
+

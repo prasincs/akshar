@@ -1,0 +1,581 @@
+use akshar_cli::export_feedback::{FeedbackTarget, export_feedback};
+use akshar_cli::server::{AppState, build_router};
+use akshar_pdf::extract_document_from_bytes;
+use akshar_types::{
+    ArenaCandidateChoice, ArenaVoteRequest, ArenaVoteResponse, DocumentDetail, DocumentSummary,
+    DomainTag, FailureTag, HfPreferenceRecord, PageSummary, RegressionRecord, SearchHitDto,
+    UpdateBlockRequest, UpdateDocumentMetaRequest, UpdatePageRequest, VerificationState,
+};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+fn build_synthetic_pdf_with_preeti_and_english() -> Vec<u8> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let preeti_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "ABCDEF+Preeti",
+        "Encoding" => "WinAnsiEncoding",
+        "FirstChar" => 32,
+        "LastChar" => 34,
+        "Widths" => vec![500.into(), 550.into(), 600.into()],
+    });
+
+    let helv_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => preeti_font_id,
+            "F2" => helv_font_id,
+        },
+    });
+
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()],
+            ),
+            Operation::new("Tj", vec![Object::string_literal("g]kfn ;/sf/")]),
+            Operation::new("Tf", vec!["F2".into(), 12.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 210.into(), 720.into()],
+            ),
+            Operation::new("Tj", vec![Object::string_literal("Writ No. 079-WO-1024")]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 670.into()],
+            ),
+            Operation::new(
+                "Tj",
+                vec![Object::String(
+                    b"pTk|]if0fo'St k/dfb]z / /lhi6\xab]zg".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            Operation::new("ET", vec![]),
+        ],
+    };
+
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+
+    let pages = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn multipart_pdf_body(boundary: &str, filename: &str, domain: &str, pdf_bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"domain_tag\"\r\n\r\n{domain}\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/pdf\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(pdf_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn e2e_private_workbench_edit_fts5_and_krilla_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::new(tmp.path().to_path_buf(), false, None).unwrap());
+    let app = build_router(state);
+
+    let pdf = build_synthetic_pdf_with_preeti_and_english();
+    let boundary = "AKSHARBOUNDARY123";
+    let body = multipart_pdf_body(boundary, "supreme_court_sample.pdf", "supreme_court_nkp", &pdf);
+
+    // 1. Upload PDF in private mode
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let summary: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(summary.page_count, 1);
+    assert!(summary.total_blocks >= 2);
+
+    // 1b. Inline-edit document metadata (name, domain, status, tags, notes) & page approval
+    let meta_req = UpdateDocumentMetaRequest {
+        filename: Some("नेपाल सर्वोच्च अदालत — Writ 079-WO-1024".to_string()),
+        status: Some("in_review".to_string()),
+        domain_tag: Some(DomainTag::SupremeCourtNkp),
+        tags: Some(vec!["writ".to_string(), "2081".to_string()]),
+        notes: Some("Verified bench citation".to_string()),
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/documents/{}", summary.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&meta_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let renamed: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(renamed.filename, "नेपाल सर्वोच्च अदालत — Writ 079-WO-1024");
+    assert_eq!(renamed.status, "in_review");
+    assert_eq!(renamed.tags, vec!["writ", "2081"]);
+    assert_eq!(renamed.notes, "Verified bench citation");
+
+    let page_req = UpdatePageRequest { approved: true };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/documents/{}/pages/1", summary.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&page_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page_sum: PageSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(page_sum.approved);
+
+    // 2. Fetch document detail & inspect blocks
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}", summary.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let detail: DocumentDetail =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let block0 = &detail.pages[0].blocks[0];
+    assert!(block0.current_unicode_text.contains("नेपाल सरकार"));
+    assert!(block0.current_unicode_text.contains("Writ No. 079-WO-1024"));
+
+    // 3. Render page PNG via hayro endpoint
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}/pages/1/image", summary.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let png_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // 4. Inline edit block -> verify revision + FTS5 Devanagari search
+    let edited_text = "नेपाल सरकार सर्वोच्च अदालत Writ No. 079-WO-1024 संशोधित";
+    let patch_req = UpdateBlockRequest {
+        current_unicode_text: edited_text.to_string(),
+        english_text: Some("Supreme Court of Nepal Amended Ruling".to_string()),
+        font_override: None,
+        reason: Some("e2e_inline_edit".to_string()),
+        mark_verified: Some(true),
+        style: Some(akshar_types::BlockStyle {
+            font_size_pt: 12.0,
+            bold: true,
+            italic: false,
+            underline: true,
+            align: akshar_types::TextAlign::Center,
+            indent_pt: 0.0,
+            line_spacing: 1.35,
+        }),
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/blocks/{}", block0.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&patch_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Search FTS5 for newly edited Devanagari word "संशोधित"
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=%E0%A4%B8%E0%A4%82%E0%A4%B6%E0%A5%8B%E0%A4%A7%E0%A4%BF%E0%A4%A4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        hits.iter().any(|h| h.block_id == block0.id),
+        "FTS5 search did not return edited Devanagari block: {hits:?}"
+    );
+
+    // 5b. Export Original-TTF PDF -> verify valid PDF bytes emitted
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/documents/{}/export?format=original-ttf-pdf",
+                    summary.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let orig_ttf_pdf = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(orig_ttf_pdf.starts_with(b"%PDF-"));
+
+    // 5. Export shaped Unicode PDF via krilla -> re-parse in akshar-pdf asserting searchable UTF-8
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}/export?format=pdf", summary.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let exported_pdf = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(exported_pdf.starts_with(b"%PDF-"));
+
+    let reparsed = extract_document_from_bytes(&exported_pdf, None).unwrap();
+    let combined: String = reparsed
+        .pages
+        .iter()
+        .flat_map(|p| p.blocks.iter())
+        .map(|b| b.transcoded_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("नेपाल") && combined.contains("उत्प्रेषणयुक्त"),
+        "Reparsed krilla PDF missing searchable UTF-8 Devanagari: {combined:?}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_public_corpus_auth_guard_honeypot_k2_consensus_and_feedback_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin_secret = "test-admin-secret-2081";
+    let state = Arc::new(
+        AppState::new(
+            tmp.path().to_path_buf(),
+            true,
+            Some(admin_secret.to_string()),
+        )
+        .unwrap(),
+    );
+    let app = build_router(state.clone());
+
+    let pdf = build_synthetic_pdf_with_preeti_and_english();
+    let boundary = "PUBBOUNDARY456";
+    let body = multipart_pdf_body(boundary, "rajpatra_public.pdf", "rajpatra", &pdf);
+
+    // 1. Unauthorized POST /api/documents in --public-corpus mode MUST return 403 Forbidden
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Unauthorized PUT /api/settings MUST also return 403 Forbidden
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"text_model":"malicious"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Authorized upload with Bearer token succeeds
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_secret}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let summary: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let detail = state.db.get_document_detail(&summary.id).unwrap().unwrap();
+    let honeypot_block_id = detail.pages[0].blocks[0].id.clone();
+    let target_block_id = detail.pages[0].blocks[1].id.clone();
+
+    // Configure block 0 as Constitution of Nepal 2072 honey-pot gold truth
+    let gold_honeypot = "नेपाल स्वतन्त्र, अविभाज्य, सार्वभौमसत्तासम्पन्न, धर्मनिरपेक्ष राज्य हो।";
+    state
+        .db
+        .set_block_honeypot(&honeypot_block_id, gold_honeypot)
+        .unwrap();
+    // Simulate Vision OCR disagreement on block 1
+    state
+        .db
+        .set_block_vision_ocr(&target_block_id, "उत्प्रेषणयुक्त परमादेश र रजिस्ट्रेशन")
+        .unwrap();
+
+    // 3. Spammer fails honey-pot -> trust score drops below 0.65
+    let spam_hp = ArenaVoteRequest {
+        block_id: honeypot_block_id.clone(),
+        session_token: "spam-bot-session".to_string(),
+        candidate_chosen: ArenaCandidateChoice::CustomEdit,
+        proposed_text: "garbage spam text".to_string(),
+        font_override: None,
+        failure_tags: vec![],
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/arena/vote")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&spam_hp).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let spam_hp_res: ArenaVoteResponse =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        spam_hp_res.session_trust_score < 0.65,
+        "expected penalized trust score < 0.65, got {}",
+        spam_hp_res.session_trust_score
+    );
+
+    // Two honest annotators pass the honey-pot
+    for sess in ["trusted-annotator-1", "trusted-annotator-2"] {
+        let hp_vote = ArenaVoteRequest {
+            block_id: honeypot_block_id.clone(),
+            session_token: sess.to_string(),
+            candidate_chosen: ArenaCandidateChoice::CustomEdit,
+            proposed_text: gold_honeypot.to_string(),
+            font_override: None,
+            failure_tags: vec![],
+        };
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/arena/vote")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&hp_vote).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vr: ArenaVoteResponse =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(vr.session_trust_score >= 0.85);
+    }
+
+    let consensus_gold = "उत्प्रेषणयुक्त परमादेश र रजिष्ट्रेशन";
+
+    // Spammer voting on target block does NOT count toward trusted consensus
+    let spam_target = ArenaVoteRequest {
+        block_id: target_block_id.clone(),
+        session_token: "spam-bot-session".to_string(),
+        candidate_chosen: ArenaCandidateChoice::CustomEdit,
+        proposed_text: consensus_gold.to_string(),
+        font_override: None,
+        failure_tags: vec![],
+    };
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/arena/vote")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&spam_target).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let vr0: ArenaVoteResponse =
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!vr0.promoted_to_gold);
+    assert_eq!(vr0.agreement_count, 0);
+
+    // Trusted annotator #1 votes -> Proposed (agreement = 1)
+    let vote1 = ArenaVoteRequest {
+        block_id: target_block_id.clone(),
+        session_token: "trusted-annotator-1".to_string(),
+        candidate_chosen: ArenaCandidateChoice::Transcode,
+        proposed_text: consensus_gold.to_string(),
+        font_override: Some("Preeti".to_string()),
+        failure_tags: vec![FailureTag::BrokenConjunct, FailureTag::OcrTypo],
+    };
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/arena/vote")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&vote1).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let vr1: ArenaVoteResponse =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!vr1.promoted_to_gold);
+    assert_eq!(vr1.agreement_count, 1);
+    assert_eq!(vr1.new_verification_state, VerificationState::Proposed);
+
+    // Trusted annotator #2 votes identical UTF-8 -> Promoted to verified_gold (K=2)!
+    let vote2 = ArenaVoteRequest {
+        block_id: target_block_id.clone(),
+        session_token: "trusted-annotator-2".to_string(),
+        candidate_chosen: ArenaCandidateChoice::Transcode,
+        proposed_text: consensus_gold.to_string(),
+        font_override: Some("Preeti".to_string()),
+        failure_tags: vec![FailureTag::BrokenConjunct],
+    };
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/arena/vote")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&vote2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let vr2: ArenaVoteResponse =
+        serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(vr2.promoted_to_gold);
+    assert_eq!(vr2.agreement_count, 2);
+    assert_eq!(vr2.new_verification_state, VerificationState::VerifiedGold);
+
+    // 4. Verify export-feedback --target rust-tests
+    let rust_out = tmp.path().join("export-rust-tests");
+    let rust_sum = export_feedback(&state.db, FeedbackTarget::RustTests, &rust_out).unwrap();
+    assert_eq!(rust_sum.record_count, 1);
+    assert_eq!(rust_sum.fingerprint_count, 1);
+    let reg_jsonl = std::fs::read_to_string(rust_out.join("community_regressions.jsonl")).unwrap();
+    let rec: RegressionRecord = serde_json::from_str(reg_jsonl.trim()).unwrap();
+    assert_eq!(rec.expected_unicode, consensus_gold);
+    assert_eq!(rec.font_name, "Preeti");
+    assert!(rust_out.join("fingerprints.json").exists());
+
+    // 5. Verify export-feedback --target hf-preference
+    let hf_out = tmp.path().join("export-hf-preference");
+    let hf_sum = export_feedback(&state.db, FeedbackTarget::HfPreference, &hf_out).unwrap();
+    assert_eq!(hf_sum.record_count, 1);
+    assert_eq!(hf_sum.crop_count, 1);
+    let meta_jsonl = std::fs::read_to_string(hf_out.join("metadata.jsonl")).unwrap();
+    let hf_rec: HfPreferenceRecord = serde_json::from_str(meta_jsonl.trim()).unwrap();
+    assert_eq!(hf_rec.chosen_text, consensus_gold);
+    assert_eq!(hf_rec.annotator_agreement, 2);
+    let crop_bytes = std::fs::read(hf_out.join(&hf_rec.image_path)).unwrap();
+    let decoded = image::load_from_memory(&crop_bytes).unwrap();
+    assert!(decoded.width() > 10 && decoded.height() > 5);
+}

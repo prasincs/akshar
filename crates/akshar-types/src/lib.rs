@@ -1,0 +1,989 @@
+use nepdate::NepaliDate;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Supported legacy Nepali TTF encodings and script classifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyFont {
+    Preeti,
+    Kantipur,
+    FontasyHimaliTt,
+    Sagarmatha,
+    Kanchan,
+    PcsNepali,
+    Unicode,
+    Latin,
+    Unknown,
+}
+
+impl LegacyFont {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Preeti => "Preeti",
+            Self::Kantipur => "Kantipur",
+            Self::FontasyHimaliTt => "FONTASY_HIMALI_TT",
+            Self::Sagarmatha => "Sagarmatha",
+            Self::Kanchan => "Kanchan",
+            Self::PcsNepali => "PCS NEPALI",
+            Self::Unicode => "Unicode",
+            Self::Latin => "Latin",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        let lower = label.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "preeti" => Some(Self::Preeti),
+            "kantipur" => Some(Self::Kantipur),
+            "fontasy_himali_tt" | "fontasy himali tt" | "himali" | "fontasyhimalitt" => {
+                Some(Self::FontasyHimaliTt)
+            }
+            "sagarmatha" => Some(Self::Sagarmatha),
+            "kanchan" => Some(Self::Kanchan),
+            "pcs nepali" | "pcs_nepali" | "pcsnepali" => Some(Self::PcsNepali),
+            "unicode" => Some(Self::Unicode),
+            "latin" => Some(Self::Latin),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn is_legacy_nepali(&self) -> bool {
+        matches!(
+            self,
+            Self::Preeti
+                | Self::Kantipur
+                | Self::FontasyHimaliTt
+                | Self::Sagarmatha
+                | Self::Kanchan
+                | Self::PcsNepali
+        )
+    }
+
+    pub fn selectable_legacy_fonts() -> &'static [LegacyFont] {
+        &[
+            LegacyFont::Preeti,
+            LegacyFont::Kantipur,
+            LegacyFont::FontasyHimaliTt,
+            LegacyFont::Sagarmatha,
+            LegacyFont::Kanchan,
+            LegacyFont::PcsNepali,
+            LegacyFont::Unicode,
+            LegacyFont::Latin,
+        ]
+    }
+}
+
+impl fmt::Display for LegacyFont {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which tier of the 3-tier font resolution pipeline resolved a span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontResolutionTier {
+    FontNameMatch,
+    FingerprintMatch,
+    HeuristicFallback,
+    AlreadyUnicode,
+    PreservedLatin,
+    ManualOverride,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceIssueKind {
+    OrphanedMatra,
+    ScriptThrashing,
+    HighUnmappedRatio,
+    DuplicateHalant,
+    UnresolvedPua,
+    EmptyOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfidenceIssue {
+    pub kind: ConfidenceIssueKind,
+    pub message: String,
+    pub penalty: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfidenceReport {
+    /// Overall quality score in `0.0..=1.0`.
+    pub score: f32,
+    pub issues: Vec<ConfidenceIssue>,
+    pub needs_review: bool,
+}
+
+impl ConfidenceReport {
+    pub fn perfect() -> Self {
+        Self {
+            score: 1.0,
+            issues: Vec::new(),
+            needs_review: false,
+        }
+    }
+}
+
+/// Normalized bounding box in page space (`0.0..=1.0`, top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl BBox {
+    pub fn clamped(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        let min_x = x0.min(x1).clamp(0.0, 1.0);
+        let max_x = x0.max(x1).clamp(0.0, 1.0);
+        let min_y = y0.min(y1).clamp(0.0, 1.0);
+        let max_y = y0.max(y1).clamp(0.0, 1.0);
+        Self {
+            x0: min_x,
+            y0: min_y,
+            x1: max_x,
+            y1: max_y,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainTag {
+    Rajpatra,
+    SupremeCourtNkp,
+    CivilCode,
+    NrbDirective,
+    MalpotTemplate,
+    Private,
+}
+
+impl DomainTag {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rajpatra => "rajpatra",
+            Self::SupremeCourtNkp => "supreme_court_nkp",
+            Self::CivilCode => "civil_code",
+            Self::NrbDirective => "nrb_directive",
+            Self::MalpotTemplate => "malpot_template",
+            Self::Private => "private",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rajpatra" => Self::Rajpatra,
+            "supreme_court_nkp" => Self::SupremeCourtNkp,
+            "civil_code" => Self::CivilCode,
+            "nrb_directive" => Self::NrbDirective,
+            "malpot_template" => Self::MalpotTemplate,
+            _ => Self::Private,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    Unverified,
+    NeedsArena,
+    Proposed,
+    VerifiedGold,
+}
+
+impl VerificationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::NeedsArena => "needs_arena",
+            Self::Proposed => "proposed",
+            Self::VerifiedGold => "verified_gold",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "needs_arena" => Self::NeedsArena,
+            "proposed" => Self::Proposed,
+            "verified_gold" => Self::VerifiedGold,
+            _ => Self::Unverified,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureTag {
+    WrongFont,
+    BrokenConjunct,
+    MangledEnglish,
+    OcrTypo,
+    WrongDigit,
+}
+
+impl FailureTag {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WrongFont => "wrong_font",
+            Self::BrokenConjunct => "broken_conjunct",
+            Self::MangledEnglish => "mangled_english",
+            Self::OcrTypo => "ocr_typo",
+            Self::WrongDigit => "wrong_digit",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::WrongFont => "Wrong Font",
+            Self::BrokenConjunct => "Broken Conjunct",
+            Self::MangledEnglish => "English Span Mangled",
+            Self::OcrTypo => "OCR Typo",
+            Self::WrongDigit => "Digit Swap",
+        }
+    }
+
+    pub fn all() -> &'static [FailureTag] {
+        &[
+            FailureTag::WrongFont,
+            FailureTag::BrokenConjunct,
+            FailureTag::MangledEnglish,
+            FailureTag::OcrTypo,
+            FailureTag::WrongDigit,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArenaCandidateChoice {
+    Transcode,
+    VisionOcr,
+    CustomEdit,
+}
+
+impl ArenaCandidateChoice {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Transcode => "transcode",
+            Self::VisionOcr => "vision_ocr",
+            Self::CustomEdit => "custom_edit",
+        }
+    }
+}
+
+/// Extracted Bikram Sambat date with Gregorian (AD) conversion via `nepdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BsDateMention {
+    pub raw_bs: String,
+    pub bs_year: i32,
+    pub bs_month: u8,
+    pub bs_day: u8,
+    pub ad_iso: String,
+}
+
+/// Convert a Bikram Sambat `(year, month, day)` triple to an ISO `YYYY-MM-DD` Gregorian date.
+pub fn bs_to_ad_iso(year: i32, month: u8, day: u8) -> Option<String> {
+    let year_u16 = u16::try_from(year).ok()?;
+    let bs = NepaliDate::new(year_u16, month, day).ok()?;
+    let ad = bs.to_gregorian();
+    Some(format!("{:04}-{:02}-{:02}", ad.year(), ad.month(), ad.day()))
+}
+
+/// Convert Devanagari digits (`०-९`) inside a string into ASCII digits (`0-9`).
+pub fn devanagari_digits_to_ascii(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '०'..='९' => char::from(b'0' + (c as u32 - '०' as u32) as u8),
+            other => other,
+        })
+        .collect()
+}
+
+/// Extract valid Bikram Sambat dates (`YYYY/MM/DD`, `YYYY-MM-DD`, `YYYY.MM.DD`) in either
+/// Devanagari or ASCII numerals from Unicode text and resolve them to Gregorian AD dates.
+pub fn extract_bs_dates(text: &str) -> Vec<BsDateMention> {
+    let mut results = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+
+    while i < len {
+        // Look for 4 consecutive digits (Devanagari or ASCII) bounded by non-digits
+        let prev_is_digit = i > 0 && is_any_digit(chars[i - 1]);
+        if !prev_is_digit && i + 4 <= len && chars[i..i + 4].iter().all(|c| is_any_digit(*c)) {
+            let start = i;
+            let year_str: String = chars[i..i + 4].iter().collect();
+            let is_dev_year = chars[i..i + 4].iter().all(|c| ('०'..='९').contains(c));
+            let year_ascii = devanagari_digits_to_ascii(&year_str);
+            if let Ok(year) = year_ascii.parse::<i32>()
+                && (1970..=2100).contains(&year)
+                && i + 4 < len
+                && matches!(chars[i + 4], '/' | '-' | '.' | '–')
+            {
+                // Avoid falsely converting modern Gregorian AD dates (e.g. "2024-07-30")
+                // unless written in Devanagari numerals or in unmistakable BS range (>= 2045).
+                if !is_dev_year && year < 2045 {
+                    i += 1;
+                    continue;
+                }
+                let sep = chars[i + 4];
+                let mut p = i + 5;
+                let m_start = p;
+                while p < len && p < m_start + 2 && is_any_digit(chars[p]) {
+                    p += 1;
+                }
+                if p > m_start && p < len && chars[p] == sep {
+                    let month_ascii =
+                        devanagari_digits_to_ascii(&chars[m_start..p].iter().collect::<String>());
+                    p += 1;
+                    let d_start = p;
+                    while p < len && p < d_start + 2 && is_any_digit(chars[p]) {
+                        p += 1;
+                    }
+                    let next_is_digit = p < len && is_any_digit(chars[p]);
+                    if p > d_start && !next_is_digit {
+                        let day_ascii = devanagari_digits_to_ascii(
+                            &chars[d_start..p].iter().collect::<String>(),
+                        );
+                        if let (Ok(month), Ok(day)) =
+                            (month_ascii.parse::<u8>(), day_ascii.parse::<u8>())
+                            && let Some(ad_iso) = bs_to_ad_iso(year, month, day)
+                        {
+                            let raw_bs: String = chars[start..p].iter().collect();
+                            if !results
+                                .iter()
+                                .any(|d: &BsDateMention| d.raw_bs == raw_bs && d.ad_iso == ad_iso)
+                            {
+                                results.push(BsDateMention {
+                                    raw_bs,
+                                    bs_year: year,
+                                    bs_month: month,
+                                    bs_day: day,
+                                    ad_iso,
+                                });
+                            }
+                            i = p;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    results
+}
+
+fn is_any_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('०'..='९').contains(&c)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FontAuditEntry {
+    pub raw_font_name: String,
+    pub font_fingerprint: String,
+    pub resolved_font: LegacyFont,
+    pub tier: FontResolutionTier,
+    pub span_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentSummary {
+    pub id: String,
+    pub filename: String,
+    pub sha256: String,
+    pub domain_tag: DomainTag,
+    pub is_gold_honeypot_doc: bool,
+    pub page_count: usize,
+    pub status: String,
+    pub bs_dates: Vec<BsDateMention>,
+    pub tags: Vec<String>,
+    pub fonts: Vec<String>,
+    pub notes: String,
+    pub total_blocks: usize,
+    pub verified_blocks: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageSummary {
+    pub id: String,
+    pub document_id: String,
+    pub page_number: usize,
+    #[serde(default = "default_page_width")]
+    pub width_pt: f32,
+    #[serde(default = "default_page_height")]
+    pub height_pt: f32,
+    pub extraction_mode: String,
+    pub font_audit: Vec<FontAuditEntry>,
+    pub approved: bool,
+}
+
+fn default_page_width() -> f32 {
+    595.0
+}
+
+fn default_page_height() -> f32 {
+    842.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl TextAlign {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+        }
+    }
+}
+
+/// Editable per-block typographic formatting preserved across extraction, Workbench sidebar,
+/// and layout-preserving PDF exports (both Unicode TTF and Original-TTF).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockStyle {
+    #[serde(default = "default_font_size_pt")]
+    pub font_size_pt: f32,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default)]
+    pub indent_pt: f32,
+    #[serde(default = "default_line_spacing")]
+    pub line_spacing: f32,
+}
+
+fn default_font_size_pt() -> f32 {
+    10.5
+}
+
+fn default_line_spacing() -> f32 {
+    1.35
+}
+
+impl Default for BlockStyle {
+    fn default() -> Self {
+        Self {
+            font_size_pt: default_font_size_pt(),
+            bold: false,
+            italic: false,
+            underline: false,
+            align: TextAlign::Left,
+            indent_pt: 0.0,
+            line_spacing: default_line_spacing(),
+        }
+    }
+}
+
+impl BlockStyle {
+    /// Infer accurate original formatting from a block's normalized page bounding box, font name,
+    /// text length, page median box height, and page left margin.
+    pub fn infer_from_geometry(
+        bbox: BBox,
+        page_width_pt: f32,
+        page_height_pt: f32,
+        font_name: &str,
+        text: &str,
+        median_box_h_pt: f32,
+        page_left_x0: f32,
+    ) -> Self {
+        let box_h_pt = (bbox.y1 - bbox.y0).abs() * page_height_pt.max(100.0);
+        let med_h = median_box_h_pt.max(8.0);
+        let base_body = (med_h * 0.56).clamp(9.2, 11.2);
+        let rel_scale = (box_h_pt / med_h).clamp(0.88, 1.55);
+        let font_size_pt = ((base_body * rel_scale).clamp(8.5, 18.0) * 2.0).round() / 2.0;
+
+        let lower_font = font_name.to_ascii_lowercase();
+        let font_is_bold = lower_font.contains("bold")
+            || lower_font.contains("black")
+            || lower_font.contains("heavy")
+            || lower_font.contains("demi")
+            || lower_font.contains("semi");
+        let italic = lower_font.contains("italic")
+            || lower_font.contains("oblique")
+            || lower_font.contains("slant");
+
+        let trimmed = text.trim();
+        let has_dual_col = trimmed.contains("      ");
+        let starts_with_list_num = {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(c) if ('०'..='९').contains(&c) || c.is_ascii_digit() => {
+                    // Clause/list prefixes like `१.`, `९.१.२`, `14.3.2` are never centered headings
+                    trimmed.chars().take(10).any(|k| k == '.' || k == '।' || k == ')')
+                }
+                Some('(') => trimmed.chars().take(5).any(|k| k == ')'),
+                _ => false,
+            }
+        };
+        let center_x = (bbox.x0 + bbox.x1) * 0.5;
+        let left_right_sym = (bbox.x0 - (1.0 - bbox.x1)).abs();
+        let char_len = trimmed.chars().count();
+        let is_short_centered = bbox.x0 > 0.30
+            && bbox.x1 < 0.78
+            && (center_x - 0.5).abs() < 0.06
+            && char_len <= 42;
+        let is_symmetric_heading = bbox.x0 > 0.19
+            && bbox.x1 < 0.82
+            && (center_x - 0.5).abs() < 0.04
+            && left_right_sym < 0.055
+            && char_len <= 68;
+        let is_centered_short =
+            !has_dual_col && !starts_with_list_num && (is_short_centered || is_symmetric_heading);
+        let is_right_aligned = !has_dual_col && bbox.x0 > 0.58 && bbox.x1 > 0.82;
+
+        let align = if is_centered_short {
+            TextAlign::Center
+        } else if is_right_aligned {
+            TextAlign::Right
+        } else {
+            TextAlign::Left
+        };
+
+        let bold = font_is_bold || rel_scale >= 1.16 || (is_centered_short && char_len <= 36);
+
+        let raw_indent = if align == TextAlign::Left {
+            ((bbox.x0 - page_left_x0).max(0.0) * page_width_pt.max(100.0)).min(300.0)
+        } else {
+            0.0
+        };
+        // Snap tiny < 5pt jitter to 0, otherwise round to 2pt increments
+        let indent_pt = if raw_indent < 5.0 {
+            0.0
+        } else {
+            (raw_indent / 2.0).round() * 2.0
+        };
+
+        Self {
+            font_size_pt,
+            bold,
+            italic,
+            underline: false,
+            align,
+            indent_pt,
+            line_spacing: 1.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockDto {
+    pub id: String,
+    pub page_id: String,
+    pub block_order: usize,
+    pub bbox: BBox,
+    pub raw_text: String,
+    pub font_name: String,
+    pub font_fingerprint: String,
+    pub transcoded_text: String,
+    pub vision_ocr_text: Option<String>,
+    pub current_unicode_text: String,
+    pub english_text: Option<String>,
+    pub confidence_score: f32,
+    pub verification_state: VerificationState,
+    pub is_honeypot: bool,
+    #[serde(default)]
+    pub style: BlockStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageDetail {
+    pub page: PageSummary,
+    pub blocks: Vec<BlockDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentDetail {
+    pub document: DocumentSummary,
+    pub pages: Vec<PageDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevisionDto {
+    pub id: String,
+    pub block_id: String,
+    pub previous_text: String,
+    pub new_text: String,
+    pub font_override: Option<String>,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateBlockRequest {
+    pub current_unicode_text: String,
+    pub english_text: Option<String>,
+    pub font_override: Option<String>,
+    pub reason: Option<String>,
+    pub mark_verified: Option<bool>,
+    #[serde(default)]
+    pub style: Option<BlockStyle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDocumentMetaRequest {
+    pub filename: Option<String>,
+    pub status: Option<String>,
+    pub domain_tag: Option<DomainTag>,
+    pub tags: Option<Vec<String>>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdatePageRequest {
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHitDto {
+    pub document_id: String,
+    pub filename: String,
+    pub domain_tag: DomainTag,
+    pub page_number: usize,
+    pub block_id: String,
+    pub snippet_nepali: String,
+    pub snippet_english: Option<String>,
+    #[serde(default)]
+    pub bbox: Option<BBox>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaTaskDto {
+    pub block_id: String,
+    pub document_id: String,
+    pub document_filename: String,
+    pub domain_tag: DomainTag,
+    pub page_number: usize,
+    pub bbox: BBox,
+    pub crop_url: String,
+    pub raw_text: String,
+    pub font_name: String,
+    pub font_fingerprint: String,
+    pub candidate_a_transcode: String,
+    pub candidate_b_vision_ocr: Option<String>,
+    pub current_unicode_text: String,
+    pub confidence_score: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaVoteRequest {
+    pub block_id: String,
+    pub session_token: String,
+    pub candidate_chosen: ArenaCandidateChoice,
+    pub proposed_text: String,
+    pub font_override: Option<String>,
+    pub failure_tags: Vec<FailureTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaVoteResponse {
+    pub accepted: bool,
+    pub promoted_to_gold: bool,
+    pub new_verification_state: VerificationState,
+    pub session_trust_score: f32,
+    pub agreement_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaStatsDto {
+    pub total_blocks: usize,
+    pub needs_arena: usize,
+    pub proposed: usize,
+    pub verified_gold: usize,
+    pub total_votes: usize,
+    pub active_sessions: usize,
+}
+
+/// Wire protocol format for AI model endpoints (no hardcoded vendor presets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiFormat {
+    /// Standard OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`):
+    /// works with OpenAI, Together AI, OpenRouter, Groq, vLLM, SGLang, Ollama, and local `llama.cpp`.
+    #[default]
+    #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
+    OpenAiCompatible,
+    /// Native Anthropic Messages API (`/v1/messages`, `/v1/models`) for Claude.
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages,
+}
+
+impl ApiFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI-Compatible (/v1/chat/completions)",
+            Self::AnthropicMessages => "Anthropic Messages (/v1/messages)",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "anthropic_messages" | "claude" => Self::AnthropicMessages,
+            _ => Self::OpenAiCompatible,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AvailableModelDto {
+    pub id: String,
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default = "default_true")]
+    pub supports_text: bool,
+    #[serde(default)]
+    pub is_local: bool,
+    /// Input cost in USD per 1M tokens (0.0 for local endpoints, None if unknown).
+    #[serde(default)]
+    pub input_cost_per_mtok: Option<f64>,
+    /// Output cost in USD per 1M tokens (0.0 for local endpoints, None if unknown).
+    #[serde(default)]
+    pub output_cost_per_mtok: Option<f64>,
+    /// True when cost came from reference pricing table rather than live API metadata.
+    #[serde(default)]
+    pub pricing_estimated: bool,
+    /// Optional context window size in tokens (e.g. 131072 -> "128K ctx").
+    #[serde(default)]
+    pub context_length: Option<u32>,
+}
+
+impl AvailableModelDto {
+    pub fn context_label(&self) -> Option<String> {
+        let ctx = self.context_length?;
+        if ctx == 0 {
+            return None;
+        }
+        if ctx >= 1_000_000 {
+            Some(format!("{}M ctx", ctx / 1_000_000))
+        } else if ctx >= 1000 {
+            Some(format!("{}K ctx", (ctx + 512) / 1024))
+        } else {
+            Some(format!("{ctx} ctx"))
+        }
+    }
+    pub fn cost_label(&self) -> String {
+        if self.is_local {
+            return "Local · Free ($0)".to_string();
+        }
+        match (self.input_cost_per_mtok, self.output_cost_per_mtok) {
+            (Some(inp), Some(out)) if inp == 0.0 && out == 0.0 => "Free ($0)".to_string(),
+            (Some(inp), Some(out)) => {
+                let prefix = if self.pricing_estimated { "~" } else { "" };
+                format!(
+                    "{prefix}${}/{}/1M",
+                    format_usd(inp),
+                    format_usd(out)
+                )
+            }
+            (Some(inp), None) => {
+                let prefix = if self.pricing_estimated { "~" } else { "" };
+                format!("{prefix}${}/1M in", format_usd(inp))
+            }
+            _ => "Cost N/A".to_string(),
+        }
+    }
+
+    pub fn capability_label(&self) -> &'static str {
+        match (self.supports_vision, self.supports_text) {
+            (true, true) => "Vision + Text",
+            (true, false) => "Vision only",
+            (false, true) => "Text only",
+            (false, false) => "Other",
+        }
+    }
+}
+
+fn format_usd(v: f64) -> String {
+    if v >= 0.01 {
+        format!("{v:.2}")
+    } else if v > 0.0 {
+        format!("{v:.4}")
+    } else {
+        "0".to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchModelsRequest {
+    pub api_format: Option<ApiFormat>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchModelsResponse {
+    pub models: Vec<AvailableModelDto>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsDto {
+    pub api_format: ApiFormat,
+    pub openai_base_url: String,
+    pub openai_api_key_set: bool,
+    pub vision_model: String,
+    pub text_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub api_format: Option<ApiFormat>,
+    pub openai_base_url: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub vision_model: Option<String>,
+    pub text_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestLlmResponse {
+    pub ok: bool,
+    pub api_format: ApiFormat,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalModelInfo {
+    pub filename: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_mmproj: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalLlamaStatus {
+    pub llama_server_found: bool,
+    pub llama_server_path: Option<String>,
+    pub running: bool,
+    pub base_url: Option<String>,
+    pub active_model: Option<String>,
+    pub active_mmproj: Option<String>,
+    pub models: Vec<LocalModelInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadLocalModelRequest {
+    pub url: String,
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartLocalLlamaRequest {
+    pub model_filename: String,
+    pub mmproj_filename: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfigDto {
+    pub public_corpus: bool,
+    pub llm_configured: bool,
+    pub llm_format: Option<ApiFormat>,
+    pub llm_base_url: Option<String>,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmActionResponse {
+    pub block_id: String,
+    pub text: String,
+    pub used_llm: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusManifest {
+    pub schema_version: u32,
+    pub description: String,
+    pub documents: Vec<CorpusManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusManifestEntry {
+    pub id: String,
+    pub title: String,
+    pub domain_tag: DomainTag,
+    pub source_url: String,
+    pub pdf_url: String,
+    pub sha256: Option<String>,
+    pub is_gold_honeypot_doc: bool,
+    pub notes: String,
+}
+
+/// Deterministic regression record exported by `akshar export-feedback --target rust-tests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionRecord {
+    pub raw_text: String,
+    pub font_name: String,
+    pub font_fingerprint: Option<String>,
+    pub expected_unicode: String,
+    pub failure_tags: Vec<FailureTag>,
+}
+
+/// Hugging Face multimodal preference record exported by `akshar export-feedback --target hf-preference`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HfPreferenceRecord {
+    pub image_path: String,
+    pub doc_domain: DomainTag,
+    pub raw_pdf_span: String,
+    pub prompt: String,
+    pub chosen_text: String,
+    pub rejected_text: String,
+    pub normalized_edit_distance: f32,
+    pub failure_tags: Vec<FailureTag>,
+    pub annotator_agreement: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_bs_dates_in_devanagari_and_ascii() {
+        let text = "मिति २०८१/०४/१५ गते तथा 2072-06-03 को संविधान।";
+        let dates = extract_bs_dates(text);
+        assert_eq!(dates.len(), 2);
+        assert_eq!(dates[0].bs_year, 2081);
+        assert_eq!(dates[0].bs_month, 4);
+        assert_eq!(dates[0].bs_day, 15);
+        assert_eq!(dates[0].ad_iso, "2024-07-30");
+        assert_eq!(dates[1].bs_year, 2072);
+        assert_eq!(dates[1].ad_iso, "2015-09-20");
+    }
+}

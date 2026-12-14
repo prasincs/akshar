@@ -1,0 +1,901 @@
+use crate::ttf_embed::{OriginalTtfBundle, extract_original_ttf_fonts};
+use akshar_transcode::{contains_devanagari, unicode_to_preeti};
+use akshar_types::{BBox, BlockStyle, TextAlign};
+use anyhow::{Result, anyhow};
+use krilla::Document;
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point, Transform};
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, Stroke};
+use krilla::text::{Font, TextDirection};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Output layout mode for `krilla` PDF export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPdfMode {
+    Nepali,
+    English,
+    Bilingual,
+    OriginalTtf,
+}
+
+/// Block payload for `krilla` shaped PDF generation.
+/// When `bbox`, `page_width_pt`/`page_height_pt`, and `style` are present, `Nepali` and
+/// `OriginalTtf` modes retain exact 1-to-1 pages, alignment, indentation, bold/italic/underline,
+/// font sizing, and dual-column signature layouts.
+#[derive(Debug, Clone)]
+pub struct ExportPdfBlock {
+    pub page_number: usize,
+    pub nepali: String,
+    pub english: Option<String>,
+    pub bbox: Option<BBox>,
+    pub page_width_pt: Option<f32>,
+    pub page_height_pt: Option<f32>,
+    pub style: Option<BlockStyle>,
+}
+
+impl ExportPdfBlock {
+    pub fn simple(page_number: usize, nepali: String, english: Option<String>) -> Self {
+        Self {
+            page_number,
+            nepali,
+            english,
+            bbox: None,
+            page_width_pt: None,
+            page_height_pt: None,
+            style: None,
+        }
+    }
+}
+
+/// Font byte buffers embedded into the binary via `rust-embed` (or loaded from `assets/fonts/`).
+#[derive(Debug, Clone)]
+pub struct EmbeddedFontBytes {
+    pub devanagari_regular: Arc<Vec<u8>>,
+    pub devanagari_bold: Arc<Vec<u8>>,
+    pub latin_regular: Arc<Vec<u8>>,
+    pub latin_bold: Arc<Vec<u8>>,
+}
+
+struct DrawCommand {
+    x: f32,
+    y: f32,
+    size: f32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    width_pt: f32,
+    text: String,
+}
+
+struct FontSet<'a> {
+    dev_reg: Font,
+    dev_bold: Font,
+    lat_reg: Font,
+    lat_bold: Font,
+    dev_reg_face: rustybuzz::Face<'a>,
+    dev_bold_face: rustybuzz::Face<'a>,
+    lat_reg_face: rustybuzz::Face<'a>,
+    lat_bold_face: rustybuzz::Face<'a>,
+    /// Optional original embedded Preeti TTF recovered from source PDF (for OriginalTtf mode)
+    orig_preeti_reg: Option<(Font, rustybuzz::Face<'a>)>,
+    orig_preeti_bold: Option<(Font, rustybuzz::Face<'a>)>,
+    /// Optional original embedded Latin TTF recovered from source PDF
+    orig_latin_reg: Option<(Font, rustybuzz::Face<'a>)>,
+}
+
+/// Scale factor converting NotoSansDevanagari point size to visually equivalent Preeti TTF point size.
+const PREETI_VISUAL_SCALE: f32 = 1.38;
+
+enum ShapedSegment {
+    Preeti { text: String, bold: bool, size: f32 },
+    Devanagari { text: String, bold: bool, size: f32 },
+    Latin { text: String, bold: bool, size: f32 },
+}
+
+impl<'a> FontSet<'a> {
+    fn from_embedded(
+        fonts: &'a EmbeddedFontBytes,
+        orig: Option<&'a OriginalTtfBundle>,
+    ) -> Result<Self> {
+        let dev_reg_bytes = orig
+            .and_then(|o| o.unicode_dev_regular.as_ref())
+            .unwrap_or(&fonts.devanagari_regular);
+
+        let orig_preeti_reg = orig
+            .and_then(|o| o.legacy_preeti_regular.as_ref())
+            .and_then(|bytes| {
+                let font = Font::new(bytes.clone().into(), 0)?;
+                let face = rustybuzz::Face::from_slice(bytes, 0)?;
+                Some((font, face))
+            });
+        let orig_preeti_bold = orig
+            .and_then(|o| o.legacy_preeti_bold.as_ref())
+            .and_then(|bytes| {
+                let font = Font::new(bytes.clone().into(), 0)?;
+                let face = rustybuzz::Face::from_slice(bytes, 0)?;
+                Some((font, face))
+            });
+        let orig_latin_reg = orig
+            .and_then(|o| o.latin_regular.as_ref())
+            .and_then(|bytes| {
+                let font = Font::new(bytes.clone().into(), 0)?;
+                let face = rustybuzz::Face::from_slice(bytes, 0)?;
+                Some((font, face))
+            });
+
+        Ok(Self {
+            dev_reg: Font::new(dev_reg_bytes.clone().into(), 0)
+                .ok_or_else(|| anyhow!("failed to load Devanagari regular TTF"))?,
+            dev_bold: Font::new(fonts.devanagari_bold.clone().into(), 0)
+                .ok_or_else(|| anyhow!("failed to load NotoSansDevanagari-Bold.ttf"))?,
+            lat_reg: Font::new(fonts.latin_regular.clone().into(), 0)
+                .ok_or_else(|| anyhow!("failed to load NotoSans-Regular.ttf"))?,
+            lat_bold: Font::new(fonts.latin_bold.clone().into(), 0)
+                .ok_or_else(|| anyhow!("failed to load NotoSans-Bold.ttf"))?,
+            dev_reg_face: rustybuzz::Face::from_slice(dev_reg_bytes, 0)
+                .ok_or_else(|| anyhow!("failed to parse Devanagari regular face"))?,
+            dev_bold_face: rustybuzz::Face::from_slice(&fonts.devanagari_bold, 0)
+                .ok_or_else(|| anyhow!("failed to parse NotoSansDevanagari-Bold face"))?,
+            lat_reg_face: rustybuzz::Face::from_slice(&fonts.latin_regular, 0)
+                .ok_or_else(|| anyhow!("failed to parse NotoSans-Regular face"))?,
+            lat_bold_face: rustybuzz::Face::from_slice(&fonts.latin_bold, 0)
+                .ok_or_else(|| anyhow!("failed to parse NotoSans-Bold face"))?,
+            orig_preeti_reg,
+            orig_preeti_bold,
+            orig_latin_reg,
+        })
+    }
+
+    fn preeti_slot(&self, bold: bool) -> Option<&(Font, rustybuzz::Face<'a>)> {
+        if bold {
+            self.orig_preeti_bold
+                .as_ref()
+                .or(self.orig_preeti_reg.as_ref())
+        } else {
+            self.orig_preeti_reg.as_ref()
+        }
+    }
+
+    fn shape_width_with_face(face: &rustybuzz::Face<'_>, text: &str, size: f32) -> f32 {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(text);
+        let glyph_buf = rustybuzz::shape(face, &[], buf);
+        let total_adv: i32 = glyph_buf
+            .glyph_positions()
+            .iter()
+            .map(|p| p.x_advance)
+            .sum();
+        let upem = face.units_per_em().max(1) as f32;
+        (total_adv as f32 / upem) * size
+    }
+
+    /// Break a line into exact renderable segments (using original Preeti TTF whenever available
+    /// and every glyph is covered in the extracted TTF, falling back seamlessly to Unicode TTF).
+    fn plan_segments(&self, text: &str, bold: bool, size: f32) -> Vec<ShapedSegment> {
+        let cleaned = text.replace('\t', "  ");
+        let script_runs = split_script_runs(&cleaned);
+        let mut out = Vec::new();
+
+        for (is_dev, run) in script_runs {
+            if is_dev {
+                if let Some((_, pface)) = self.preeti_slot(bold) {
+                    // Encode word-by-word so if a single word has an un-subsetted glyph, ONLY that
+                    // word falls back to NotoSansDevanagari while the rest renders in exact Preeti TTF!
+                    for token in split_keep_whitespace(&run) {
+                        if token.chars().all(char::is_whitespace) {
+                            out.push(ShapedSegment::Preeti {
+                                text: token.to_string(),
+                                bold,
+                                size: size * PREETI_VISUAL_SCALE,
+                            });
+                            continue;
+                        }
+                        let encoded = unicode_to_preeti(token);
+                        let all_present = !encoded.is_empty()
+                            && encoded.chars().all(|c| {
+                                c.is_whitespace() || pface.glyph_index(c).is_some()
+                            });
+                        if all_present {
+                            if let Some(ShapedSegment::Preeti {
+                                text: prev,
+                                bold: pb,
+                                ..
+                            }) = out.last_mut()
+                                && *pb == bold
+                            {
+                                prev.push_str(&encoded);
+                            } else {
+                                out.push(ShapedSegment::Preeti {
+                                    text: encoded,
+                                    bold,
+                                    size: size * PREETI_VISUAL_SCALE,
+                                });
+                            }
+                        } else {
+                            out.push(ShapedSegment::Devanagari {
+                                text: token.to_string(),
+                                bold,
+                                size,
+                            });
+                        }
+                    }
+                } else {
+                    out.push(ShapedSegment::Devanagari {
+                        text: run,
+                        bold,
+                        size,
+                    });
+                }
+            } else {
+                out.push(ShapedSegment::Latin {
+                    text: run,
+                    bold,
+                    size,
+                });
+            }
+        }
+        out
+    }
+
+    fn measure_segment(&self, seg: &ShapedSegment) -> f32 {
+        match seg {
+            ShapedSegment::Preeti { text, bold, size } => {
+                if let Some((_, face)) = self.preeti_slot(*bold) {
+                    Self::shape_width_with_face(face, text, *size)
+                } else {
+                    Self::shape_width_with_face(&self.dev_reg_face, text, *size)
+                }
+            }
+            ShapedSegment::Devanagari { text, bold, size } => {
+                let face = if *bold {
+                    &self.dev_bold_face
+                } else {
+                    &self.dev_reg_face
+                };
+                Self::shape_width_with_face(face, text, *size)
+            }
+            ShapedSegment::Latin { text, bold, size } => {
+                if !*bold
+                    && let Some((_, lface)) = &self.orig_latin_reg
+                    && text.chars().all(|c| c.is_whitespace() || lface.glyph_index(c).is_some())
+                {
+                    return Self::shape_width_with_face(lface, text, *size);
+                }
+                let face = if *bold {
+                    &self.lat_bold_face
+                } else {
+                    &self.lat_reg_face
+                };
+                Self::shape_width_with_face(face, text, *size)
+            }
+        }
+    }
+
+    fn measure_mixed_pt(&self, text: &str, bold: bool, size: f32) -> f32 {
+        self.plan_segments(text, bold, size)
+            .iter()
+            .map(|s| self.measure_segment(s))
+            .sum()
+    }
+}
+
+fn split_keep_whitespace(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_ws: Option<bool> = None;
+    for (idx, ch) in s.char_indices() {
+        let ws = ch.is_whitespace();
+        if let Some(prev) = in_ws
+            && prev != ws
+        {
+            parts.push(&s[start..idx]);
+            start = idx;
+        }
+        in_ws = Some(ws);
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn split_script_runs(text: &str) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut cur_is_dev = chars
+        .first()
+        .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(c));
+    for (idx, &ch) in chars.iter().enumerate() {
+        let ch_dev = ('\u{0900}'..='\u{097F}').contains(&ch);
+        // ASCII letters, ASCII digits, and ASCII symbols that legacy Preeti hijacks into
+        // Devanagari glyphs (`%`->`५`, `-`->`(`, `/`->`र`, `0-9`->`०-९`/`ड`/`द`/`छ`) MUST stay Latin!
+        let is_ascii_symbol_for_latin = matches!(
+            ch,
+            '%' | '-' | '/' | '+' | '=' | '@' | '#' | '$' | '&' | '*' | '<' | '>'
+                | '[' | ']' | '{' | '}' | '\\' | '^' | '_' | '~'
+        );
+        // Keep `.` and `,` inside ASCII numbers like `25,400.00` in the Latin run
+        let prev_ascii_digit = idx > 0 && chars[idx - 1].is_ascii_digit();
+        let next_ascii_digit = idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit();
+        let is_numeric_punct = matches!(ch, '.' | ',') && (prev_ascii_digit || next_ascii_digit);
+
+        let ch_lat = ch.is_ascii_alphabetic()
+            || ch.is_ascii_digit()
+            || is_ascii_symbol_for_latin
+            || is_numeric_punct;
+        let next_is_dev = if ch_dev {
+            true
+        } else if ch_lat {
+            false
+        } else {
+            cur_is_dev
+        };
+        cur_is_dev = next_is_dev;
+        if let Some((last_dev, last_str)) = runs.last_mut()
+            && *last_dev == next_is_dev
+        {
+            last_str.push(ch);
+        } else {
+            runs.push((next_is_dev, ch.to_string()));
+        }
+    }
+    runs
+}
+
+/// Export Unicode Nepali, English, or side-by-side Bilingual PDFs using `krilla` with
+/// `NotoSansDevanagari` + `NotoSans`, `rustybuzz` OpenType shaping, and full `BlockStyle`
+/// formatting preservation.
+pub fn export_unicode_pdf(
+    title: &str,
+    blocks: &[ExportPdfBlock],
+    mode: ExportPdfMode,
+    fonts: &EmbeddedFontBytes,
+) -> Result<Vec<u8>> {
+    let font_set = FontSet::from_embedded(fonts, None)?;
+    let has_layout_bboxes = matches!(mode, ExportPdfMode::Nepali | ExportPdfMode::OriginalTtf)
+        && !blocks.is_empty()
+        && blocks.iter().any(|b| b.bbox.is_some());
+
+    if has_layout_bboxes {
+        return export_layout_preserving_pdf(blocks, &font_set);
+    }
+
+    export_flow_pdf(title, blocks, mode, &font_set)
+}
+
+/// Export a layout-preserving PDF using the **exact original embedded TrueType (`.ttf`) fonts**
+/// recovered from `source_pdf_bytes` (including automatic MacRoman -> Windows Unicode BMP `cmap`
+/// patching for legacy `Preeti.ttf` subsets + `unicode_to_preeti` encoding), honoring all text and
+/// `BlockStyle` formatting edits made in the Workbench!
+pub fn export_original_ttf_pdf(
+    source_pdf_bytes: &[u8],
+    title: &str,
+    blocks: &[ExportPdfBlock],
+    fallback_fonts: &EmbeddedFontBytes,
+) -> Result<Vec<u8>> {
+    let orig_bundle = extract_original_ttf_fonts(source_pdf_bytes);
+    let font_set = FontSet::from_embedded(fallback_fonts, Some(&orig_bundle))?;
+    let has_layout_bboxes = !blocks.is_empty() && blocks.iter().any(|b| b.bbox.is_some());
+    if has_layout_bboxes {
+        export_layout_preserving_pdf(blocks, &font_set)
+    } else {
+        export_flow_pdf(title, blocks, ExportPdfMode::Nepali, &font_set)
+    }
+}
+
+/// Layout-preserving 1-to-1 page renderer retaining original PDF geometry, edited `BlockStyle`
+/// formatting (`font_size_pt`, `bold`, `italic`, `underline`, `align`, `indent_pt`), and
+/// dual-column signature blocks.
+fn export_layout_preserving_pdf(
+    blocks: &[ExportPdfBlock],
+    fonts: &FontSet<'_>,
+) -> Result<Vec<u8>> {
+    let mut by_page: BTreeMap<usize, Vec<&ExportPdfBlock>> = BTreeMap::new();
+    for b in blocks {
+        by_page.entry(b.page_number.max(1)).or_default().push(b);
+    }
+
+    let mut document = Document::new();
+
+    for page_blocks in by_page.values() {
+        let page_w = page_blocks
+            .iter()
+            .find_map(|b| b.page_width_pt)
+            .filter(|&w| w > 100.0)
+            .unwrap_or(595.0);
+        let page_h = page_blocks
+            .iter()
+            .find_map(|b| b.page_height_pt)
+            .filter(|&h| h > 100.0)
+            .unwrap_or(842.0);
+
+        let settings = PageSettings::from_wh(page_w, page_h)
+            .ok_or_else(|| anyhow!("invalid page dimensions {page_w}x{page_h}"))?;
+
+        let margin_right = 32.0f32;
+        let margin_bottom = 28.0f32;
+
+        // Compute median box height & base page left margin for fallback style inference
+        let mut heights: Vec<f32> = page_blocks
+            .iter()
+            .filter_map(|b| b.bbox.map(|bb| (bb.y1 - bb.y0).abs() * page_h))
+            .filter(|&h| h > 4.0)
+            .collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let median_h = if heights.is_empty() {
+            16.0
+        } else {
+            heights[heights.len() / 2]
+        };
+        let mut lefts: Vec<f32> = page_blocks
+            .iter()
+            .filter_map(|b| b.bbox.map(|bb| bb.x0))
+            .filter(|&x| x < 0.25)
+            .collect();
+        lefts.sort_by(|a, b| a.total_cmp(b));
+        let page_left_x0 = lefts.first().copied().unwrap_or(0.08);
+        let page_left_pt = (page_left_x0 * page_w).clamp(20.0, 180.0);
+
+        // Strict total-order sort by y0, then x0
+        let mut sorted: Vec<&ExportPdfBlock> = page_blocks.clone();
+        sorted.sort_by(|a, b| {
+            let ba = a.bbox.unwrap_or(BBox::clamped(0.08, 0.08, 0.92, 0.10));
+            let bb = b.bbox.unwrap_or(BBox::clamped(0.08, 0.08, 0.92, 0.10));
+            ba.y0.total_cmp(&bb.y0).then_with(|| ba.x0.total_cmp(&bb.x0))
+        });
+
+        let mut pages_cmds: Vec<Vec<DrawCommand>> = vec![Vec::new()];
+        let mut last_baseline_y: f32 = 0.0;
+        let mut last_line_x1: f32 = 0.0;
+
+        for blk in sorted {
+            let text = blk.nepali.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let bbox = blk.bbox.unwrap_or(BBox::clamped(0.08, 0.08, 0.92, 0.11));
+
+            let style = blk.style.clone().unwrap_or_else(|| {
+                BlockStyle::infer_from_geometry(bbox, page_w, page_h, "", text, median_h, page_left_x0)
+            });
+
+            let font_size = style.font_size_pt.clamp(8.0, 22.0);
+            let line_h = (font_size * style.line_spacing.clamp(1.1, 2.2)).max(12.0);
+
+            let base_left_x = match style.align {
+                TextAlign::Left | TextAlign::Justify => {
+                    (page_left_pt + style.indent_pt).clamp(24.0, page_w - 100.0)
+                }
+                TextAlign::Center | TextAlign::Right => page_left_pt,
+            };
+            let orig_y =
+                (bbox.y0 * page_h + font_size * 0.88).clamp(24.0, page_h - margin_bottom);
+
+            let same_row_right_col =
+                (orig_y - last_baseline_y).abs() < line_h * 0.55 && base_left_x > last_line_x1 + 8.0;
+
+            let mut cur_y = if same_row_right_col {
+                last_baseline_y
+            } else if last_baseline_y > 0.0 && orig_y < last_baseline_y + line_h * 0.82 {
+                last_baseline_y + line_h * 0.92
+            } else {
+                orig_y
+            };
+
+            // Dual-column signature rows (separated by 6+ spaces)
+            if let Some((left_col, right_col)) = split_dual_column_line(text) {
+                if cur_y > page_h - margin_bottom {
+                    pages_cmds.push(Vec::new());
+                    cur_y = 42.0;
+                }
+                let right_x = (page_w * 0.54).max(base_left_x + 180.0);
+                let lw = fonts.measure_mixed_pt(left_col, style.bold, font_size);
+                let rw = fonts.measure_mixed_pt(right_col, style.bold, font_size);
+                let cur_page = pages_cmds.last_mut().unwrap();
+                cur_page.push(DrawCommand {
+                    x: base_left_x,
+                    y: cur_y,
+                    size: font_size,
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline,
+                    width_pt: lw,
+                    text: left_col.to_string(),
+                });
+                cur_page.push(DrawCommand {
+                    x: right_x,
+                    y: cur_y,
+                    size: font_size,
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline,
+                    width_pt: rw,
+                    text: right_col.to_string(),
+                });
+                last_baseline_y = cur_y;
+                last_line_x1 = page_w - margin_right;
+                continue;
+            }
+
+            let avail_w = match style.align {
+                TextAlign::Center | TextAlign::Right => (page_w - 2.0 * page_left_pt).max(160.0),
+                TextAlign::Left | TextAlign::Justify => {
+                    (page_w - margin_right - base_left_x).max(140.0)
+                }
+            };
+            let lines = wrap_lines_by_width(text, avail_w, font_size, style.bold, fonts);
+
+            for line in lines {
+                if cur_y > page_h - margin_bottom {
+                    pages_cmds.push(Vec::new());
+                    cur_y = 42.0;
+                }
+                let line_w = fonts.measure_mixed_pt(&line, style.bold, font_size);
+                let draw_x = match style.align {
+                    TextAlign::Center => ((page_w - line_w) * 0.5).max(24.0),
+                    TextAlign::Right => (page_w - margin_right - line_w).max(24.0),
+                    TextAlign::Left | TextAlign::Justify => base_left_x,
+                };
+                pages_cmds.last_mut().unwrap().push(DrawCommand {
+                    x: draw_x,
+                    y: cur_y,
+                    size: font_size,
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline,
+                    width_pt: line_w,
+                    text: line,
+                });
+                last_baseline_y = cur_y;
+                last_line_x1 = (draw_x + line_w).min(page_w - margin_right);
+                cur_y += line_h;
+            }
+        }
+
+        for cmds in pages_cmds {
+            let mut page = document.start_page_with(settings.clone());
+            let mut surface = page.surface();
+            surface.set_fill(Some(Fill {
+                paint: rgb::Color::new(18, 20, 26).into(),
+                opacity: NormalizedF32::ONE,
+                rule: Default::default(),
+            }));
+            for cmd in &cmds {
+                draw_styled_line(&mut surface, cmd, fonts);
+            }
+            surface.finish();
+            page.finish();
+        }
+    }
+
+    document
+        .finish()
+        .map_err(|e| anyhow!("krilla failed to finish layout-preserving PDF: {e:?}"))
+}
+
+fn split_dual_column_line(text: &str) -> Option<(&str, &str)> {
+    let idx = text.find("      ")?;
+    let left = text[..idx].trim();
+    let right = text[idx..].trim();
+    if !left.is_empty() && !right.is_empty() {
+        Some((left, right))
+    } else {
+        None
+    }
+}
+
+fn export_flow_pdf(
+    title: &str,
+    blocks: &[ExportPdfBlock],
+    mode: ExportPdfMode,
+    fonts: &FontSet<'_>,
+) -> Result<Vec<u8>> {
+    let (page_w, page_h) = match mode {
+        ExportPdfMode::Bilingual => (842.0f32, 595.0f32),
+        ExportPdfMode::Nepali | ExportPdfMode::English | ExportPdfMode::OriginalTtf => {
+            (595.0f32, 842.0f32)
+        }
+    };
+    let margin_x = 44.0f32;
+    let margin_top = 48.0f32;
+    let margin_bottom = 44.0f32;
+    let font_size = 11.0f32;
+    let line_height = 17.0f32;
+
+    let mut pages_cmds: Vec<Vec<DrawCommand>> = vec![Vec::new()];
+    let mut y = margin_top;
+
+    let title_w = fonts.measure_mixed_pt(title, true, 15.0);
+    pages_cmds[0].push(DrawCommand {
+        x: margin_x,
+        y,
+        size: 15.0,
+        bold: true,
+        italic: false,
+        underline: false,
+        width_pt: title_w,
+        text: title.to_string(),
+    });
+    y += 28.0;
+
+    for block in blocks {
+        match mode {
+            ExportPdfMode::Nepali | ExportPdfMode::OriginalTtf => {
+                let avail = page_w - 2.0 * margin_x;
+                for line in wrap_lines_by_width(&block.nepali, avail, font_size, false, fonts) {
+                    if y + line_height > page_h - margin_bottom {
+                        pages_cmds.push(Vec::new());
+                        y = margin_top;
+                    }
+                    let w = fonts.measure_mixed_pt(&line, false, font_size);
+                    pages_cmds.last_mut().unwrap().push(DrawCommand {
+                        x: margin_x,
+                        y,
+                        size: font_size,
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        width_pt: w,
+                        text: line,
+                    });
+                    y += line_height;
+                }
+                y += 6.0;
+            }
+            ExportPdfMode::English => {
+                let text = block
+                    .english
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&block.nepali);
+                let avail = page_w - 2.0 * margin_x;
+                for line in wrap_lines_by_width(text, avail, font_size, false, fonts) {
+                    if y + line_height > page_h - margin_bottom {
+                        pages_cmds.push(Vec::new());
+                        y = margin_top;
+                    }
+                    let w = fonts.measure_mixed_pt(&line, false, font_size);
+                    pages_cmds.last_mut().unwrap().push(DrawCommand {
+                        x: margin_x,
+                        y,
+                        size: font_size,
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        width_pt: w,
+                        text: line,
+                    });
+                    y += line_height;
+                }
+                y += 6.0;
+            }
+            ExportPdfMode::Bilingual => {
+                let col_w = (page_w - 2.0 * margin_x - 24.0) / 2.0;
+                let right_x = margin_x + col_w + 24.0;
+                let np_lines = wrap_lines_by_width(&block.nepali, col_w, font_size, false, fonts);
+                let en_text = block
+                    .english
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("—");
+                let en_lines = wrap_lines_by_width(en_text, col_w, font_size, false, fonts);
+                let row_count = np_lines.len().max(en_lines.len()).max(1);
+                for row in 0..row_count {
+                    if y + line_height > page_h - margin_bottom {
+                        pages_cmds.push(Vec::new());
+                        y = margin_top;
+                    }
+                    let cur_page = pages_cmds.last_mut().unwrap();
+                    if let Some(np) = np_lines.get(row) {
+                        let w = fonts.measure_mixed_pt(np, false, font_size);
+                        cur_page.push(DrawCommand {
+                            x: margin_x,
+                            y,
+                            size: font_size,
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                            width_pt: w,
+                            text: np.clone(),
+                        });
+                    }
+                    if let Some(en) = en_lines.get(row) {
+                        let w = fonts.measure_mixed_pt(en, false, font_size);
+                        cur_page.push(DrawCommand {
+                            x: right_x,
+                            y,
+                            size: font_size,
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                            width_pt: w,
+                            text: en.clone(),
+                        });
+                    }
+                    y += line_height;
+                }
+                y += 7.0;
+            }
+        }
+    }
+
+    let mut document = Document::new();
+    let settings = PageSettings::from_wh(page_w, page_h)
+        .ok_or_else(|| anyhow!("invalid page dimensions"))?;
+
+    for cmds in pages_cmds {
+        let mut page = document.start_page_with(settings.clone());
+        let mut surface = page.surface();
+        surface.set_fill(Some(Fill {
+            paint: rgb::Color::new(24, 24, 27).into(),
+            opacity: NormalizedF32::ONE,
+            rule: Default::default(),
+        }));
+        for cmd in &cmds {
+            draw_styled_line(&mut surface, cmd, fonts);
+        }
+        surface.finish();
+        page.finish();
+    }
+
+    document
+        .finish()
+        .map_err(|e| anyhow!("krilla failed to finish PDF: {e:?}"))
+}
+
+fn draw_styled_line(
+    surface: &mut krilla::surface::Surface<'_>,
+    cmd: &DrawCommand,
+    fonts: &FontSet<'_>,
+) {
+    // Apply subtle synthetic italic skew around baseline `cmd.y` when italic is toggled
+    if cmd.italic {
+        let skew = -0.20f32;
+        surface.push_transform(&Transform::from_row(1.0, 0.0, skew, 1.0, -skew * cmd.y, 0.0));
+    }
+
+    let segments = fonts.plan_segments(&cmd.text, cmd.bold, cmd.size);
+    let mut cur_x = cmd.x;
+
+    for seg in segments {
+        let adv = fonts.measure_segment(&seg);
+        match seg {
+            ShapedSegment::Preeti { text, bold, size } => {
+                if let Some((font, _)) = fonts.preeti_slot(bold) {
+                    // Legacy Preeti TTF has no separate Bold weight; original Word/Quartz PDFs
+                    // render bold Preeti using PDF `2 Tr` (Fill + Stroke faux bold). Replicate it!
+                    let faux_bold = bold && fonts.orig_preeti_bold.is_none();
+                    if faux_bold {
+                        surface.set_stroke(Some(Stroke {
+                            paint: rgb::Color::new(18, 20, 26).into(),
+                            width: (size * 0.030).clamp(0.36, 0.65),
+                            ..Default::default()
+                        }));
+                    }
+                    surface.draw_text(
+                        Point::from_xy(cur_x, cmd.y),
+                        font.clone(),
+                        size,
+                        &text,
+                        false,
+                        TextDirection::LeftToRight,
+                    );
+                    if faux_bold {
+                        surface.set_stroke(None);
+                    }
+                }
+            }
+            ShapedSegment::Devanagari { text, bold, size } => {
+                let font = if bold {
+                    fonts.dev_bold.clone()
+                } else {
+                    fonts.dev_reg.clone()
+                };
+                surface.draw_text(
+                    Point::from_xy(cur_x, cmd.y),
+                    font,
+                    size,
+                    &text,
+                    false,
+                    TextDirection::Auto,
+                );
+            }
+            ShapedSegment::Latin { text, bold, size } => {
+                let font = if !bold
+                    && let Some((lfont, lface)) = &fonts.orig_latin_reg
+                    && text
+                        .chars()
+                        .all(|c| c.is_whitespace() || lface.glyph_index(c).is_some())
+                {
+                    lfont.clone()
+                } else if bold {
+                    fonts.lat_bold.clone()
+                } else {
+                    fonts.lat_reg.clone()
+                };
+                surface.draw_text(
+                    Point::from_xy(cur_x, cmd.y),
+                    font,
+                    size,
+                    &text,
+                    false,
+                    TextDirection::Auto,
+                );
+            }
+        }
+        cur_x += adv;
+    }
+
+    if cmd.italic {
+        surface.pop();
+    }
+
+    // Crisp vector underline directly beneath the shaped text run
+    if cmd.underline && cmd.width_pt > 1.0 {
+        let mut pb = PathBuilder::new();
+        let uy = cmd.y + (cmd.size * 0.16).max(1.5);
+        pb.move_to(cmd.x, uy);
+        pb.line_to(cmd.x + cmd.width_pt, uy);
+        if let Some(path) = pb.finish() {
+            surface.set_fill(None);
+            surface.set_stroke(Some(Stroke {
+                paint: rgb::Color::new(18, 20, 26).into(),
+                width: (cmd.size * 0.065).clamp(0.55, 1.2),
+                ..Default::default()
+            }));
+            surface.draw_path(&path);
+            surface.set_stroke(None);
+            surface.set_fill(Some(Fill {
+                paint: rgb::Color::new(18, 20, 26).into(),
+                opacity: NormalizedF32::ONE,
+                rule: Default::default(),
+            }));
+        }
+    }
+}
+
+fn wrap_lines_by_width(
+    text: &str,
+    max_width_pt: f32,
+    font_size: f32,
+    bold: bool,
+    fonts: &FontSet<'_>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let space_w = fonts.measure_mixed_pt(" ", bold, font_size);
+    for para in text.lines() {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut cur_w = 0.0f32;
+        for word in trimmed.split_whitespace() {
+            let ww = fonts.measure_mixed_pt(word, bold, font_size);
+            if cur_w > 0.0 && cur_w + space_w + ww > max_width_pt {
+                lines.push(current);
+                current = word.to_string();
+                cur_w = ww;
+            } else {
+                if cur_w > 0.0 {
+                    current.push(' ');
+                    cur_w += space_w;
+                }
+                current.push_str(word);
+                cur_w += ww;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
+#[allow(dead_code)]
+fn _keep_dev_import_used(s: &str) -> bool {
+    contains_devanagari(s)
+}

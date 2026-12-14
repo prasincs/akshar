@@ -1,0 +1,101 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/akshar-types",
+    "crates/akshar-transcode",
+    "crates/akshar-pdf",
+    "crates/akshar-llm",
+    "crates/akshar-web",
+    "crates/akshar-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/akshar-nepal/akshar"
+authors = ["akshar contributors"]
+
+[workspace.dependencies]
+akshar-types = { path = "crates/akshar-types" }
+akshar-transcode = { path = "crates/akshar-transcode" }
+akshar-pdf = { path = "crates/akshar-pdf" }
+akshar-llm = { path = "crates/akshar-llm" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+regex = "1"
+sha2 = "0.10"
+hex = "0.4"
+nepdate = { version = "1.0.0", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# PDF stack
+hayro = { version = "0.9", features = ["embed-fonts"] }
+krilla = "0.8"
+lopdf = "0.42"
+pdf-extract = "0.12"
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# LLM stack
+async-openai = { version = "0.43", default-features = false, features = ["rustls", "chat-completion", "byot"] }
+
+# Server / CLI stack
+axum = { version = "0.8", features = ["multipart"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "cors", "trace"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+mime_guess = "2"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# Wasm UI stack
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_router = "0.8.17"
+gloo-net = "0.6"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "HtmlSelectElement",
+    "File",
+    "FileList",
+    "FormData",
+    "DragEvent",
+    "DataTransfer",
+    "KeyboardEvent",
+    "MouseEvent",
+    "Clipboard",
+    "Navigator",
+    "Storage",
+    "Url",
+    "Blob",
+    "BlobPropertyBag",
+    "HtmlAnchorElement",
+    "Selection",
+    "Range",
+    "Node",
+    "console",
+] }
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+# Dev / testing
+proptest = "1.6"
+tempfile = "3"

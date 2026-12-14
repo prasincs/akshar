@@ -1,0 +1,811 @@
+use crate::api;
+use akshar_types::{
+    AppConfigDto, DocumentSummary, DomainTag, SearchHitDto, UpdateDocumentMetaRequest,
+};
+use leptos::ev;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::NavigateOptions;
+use leptos_router::components::A;
+use leptos_router::hooks::use_navigate;
+use wasm_bindgen::JsCast;
+
+#[component]
+pub fn DashboardPage(
+    app_config: RwSignal<AppConfigDto>,
+    toast: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let documents = RwSignal::new(Vec::<DocumentSummary>::new());
+    let loading = RwSignal::new(true);
+    let domain_filter = RwSignal::new("all".to_string());
+    let upload_domain = RwSignal::new("private".to_string());
+    let dragging = RwSignal::new(false);
+    let uploading = RwSignal::new(false);
+    let search_query = RwSignal::new(String::new());
+    let search_input_ref = NodeRef::<leptos::html::Input>::new();
+    let search_hits = RwSignal::new(Vec::<SearchHitDto>::new());
+    let search_performed = RwSignal::new(false);
+    let searching = RwSignal::new(false);
+    let selected_doc_idx = RwSignal::new(0usize);
+    let navigate = use_navigate();
+
+    // Dashboard Vim shortcuts: `/` = focus FTS5 search, `j`/`k` = step rows, `Enter`/`o` = open selected doc
+    let dash_key_handle = window_event_listener(ev::keydown, move |ev| {
+        if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+            return;
+        }
+        if let Some(target) = ev.target()
+            && let Ok(el) = target.dyn_into::<web_sys::HtmlElement>()
+        {
+            let tag = el.tag_name().to_ascii_uppercase();
+            if tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || el.is_content_editable() {
+                if ev.key() == "Escape" {
+                    let _ = el.blur();
+                }
+                return;
+            }
+        }
+        let docs = documents.get_untracked();
+        match ev.key().as_str() {
+            "/" => {
+                ev.prevent_default();
+                if let Some(inp) = search_input_ref.get() {
+                    let _ = inp.focus();
+                }
+            }
+            "j" | "ArrowDown" => {
+                if !docs.is_empty() {
+                    ev.prevent_default();
+                    selected_doc_idx.update(|i| *i = (*i + 1).min(docs.len() - 1));
+                }
+            }
+            "k" | "ArrowUp" => {
+                if !docs.is_empty() {
+                    ev.prevent_default();
+                    selected_doc_idx.update(|i| *i = i.saturating_sub(1));
+                }
+            }
+            "Enter" | "o" => {
+                let idx = selected_doc_idx.get_untracked();
+                if let Some(doc) = docs.get(idx) {
+                    ev.prevent_default();
+                    navigate(
+                        &api::app_route(&format!("/doc/{}", doc.id)),
+                        NavigateOptions {
+                            resolve: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
+    on_cleanup(move || dash_key_handle.remove());
+
+    let reload_docs = move |domain: String| {
+        loading.set(true);
+        spawn_local(async move {
+            let filter = if domain == "all" {
+                None
+            } else {
+                Some(domain.as_str())
+            };
+            match api::fetch_documents(filter).await {
+                Ok(list) => documents.set(list),
+                Err(e) => toast.set(Some(format!("Failed to load documents: {e}"))),
+            }
+            loading.set(false);
+        });
+    };
+
+    Effect::new(move |_| {
+        let d = domain_filter.get();
+        reload_docs(d);
+    });
+
+    let handle_file_upload = move |file: web_sys::File| {
+        let domain = upload_domain.get_untracked();
+        uploading.set(true);
+        spawn_local(async move {
+            match api::upload_pdf(file, &domain).await {
+                Ok(doc) => {
+                    toast.set(Some(format!(
+                        "Ingested {} ({} page(s), {} block(s))",
+                        doc.filename, doc.page_count, doc.total_blocks
+                    )));
+                    reload_docs(domain_filter.get_untracked());
+                }
+                Err(e) => toast.set(Some(e)),
+            }
+            uploading.set(false);
+        });
+    };
+
+    let on_file_input = move |ev: web_sys::Event| {
+        if let Some(target) = ev.target()
+            && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
+            && let Some(files) = input.files()
+            && let Some(file) = files.get(0)
+        {
+            handle_file_upload(file);
+            input.set_value("");
+        }
+    };
+
+    let on_drop = move |ev: web_sys::DragEvent| {
+        ev.prevent_default();
+        dragging.set(false);
+        if let Some(dt) = ev.data_transfer()
+            && let Some(files) = dt.files()
+            && let Some(file) = files.get(0)
+        {
+            handle_file_upload(file);
+        }
+    };
+
+    let on_search_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        let q = search_query.get_untracked().trim().to_string();
+        if q.is_empty() {
+            search_hits.set(Vec::new());
+            search_performed.set(false);
+            return;
+        }
+        searching.set(true);
+        search_performed.set(true);
+        spawn_local(async move {
+            match api::search_fts(&q).await {
+                Ok(hits) => search_hits.set(hits),
+                Err(e) => toast.set(Some(format!("Search error: {e}"))),
+            }
+            searching.set(false);
+        });
+    };
+
+    view! {
+        <div class="container">
+            <div class="row" style="justify-content: space-between; margin-bottom: 1rem;">
+                <div>
+                    <h1 style="margin: 0; font-size: 1.45rem;">"Document Library & Tracker"</h1>
+                    <p style="margin: 0.2rem 0 0; color: var(--ink-muted); font-size: 0.9rem;">
+                        {if api::IS_STATIC_WASM {
+                            "100% local in-browser WebAssembly Nepali PDF workbench — PDFs are parsed, rendered, searched & exported privately in your browser (IndexedDB) with zero backend."
+                        } else {
+                            "Pure-Rust Nepali legacy TTF to Unicode Devanagari workbench with FTS5 search, inline metadata editing & BS↔AD date resolution."
+                        }}
+                    </p>
+                </div>
+                <div class="row">
+                    <A href=api::app_route("/scratchpad") attr:class="btn btn-primary">"Wasm Scratchpad"</A>
+                </div>
+            </div>
+
+            // Instant FTS5 Devanagari / English Search Bar
+            <div class="card" style="margin-bottom: 1rem;">
+                <form on:submit=on_search_submit class="row">
+                    <input
+                        node_ref=search_input_ref
+                        type="text"
+                        class="input"
+                        data-testid="fts-search-input"
+                        style="flex: 1; min-width: 240px;"
+                        placeholder="Fuzzy search in Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता, बिक्री) — press / to focus..."
+                        prop:value=move || search_query.get()
+                        on:input=move |ev| search_query.set(api::event_target_value(&ev))
+                    />
+                    <button type="submit" class="btn btn-primary" data-testid="fts-search-btn" disabled=move || searching.get()>
+                        {move || if searching.get() { "Searching..." } else { "Fuzzy Search" }}
+                    </button>
+                    <Show when=move || search_performed.get() || !search_hits.get().is_empty()>
+                        <button
+                            type="button"
+                            class="btn"
+                            on:click=move |_| {
+                                search_query.set(String::new());
+                                search_hits.set(Vec::new());
+                                search_performed.set(false);
+                            }
+                        >
+                            "Clear"
+                        </button>
+                    </Show>
+                </form>
+
+                <Show when=move || search_performed.get() && !searching.get() && search_hits.get().is_empty()>
+                    <div data-testid="fts-empty" style="margin-top: 0.75rem; font-size: 0.86rem; color: var(--ink-muted);">
+                        "No FTS5 matches found for that query."
+                    </div>
+                </Show>
+
+                <Show when=move || !search_hits.get().is_empty()>
+                    <div data-testid="fts-results" style="margin-top: 0.85rem; border-top: 1px solid var(--border); padding-top: 0.75rem;">
+                        <div style="font-size: 0.82rem; font-weight: 700; color: var(--ink-muted); margin-bottom: 0.5rem;">
+                            {move || format!("{} FTS5 match(es)", search_hits.get().len())}
+                        </div>
+                        <For
+                            each=move || search_hits.get()
+                            key=|h| h.block_id.clone()
+                            children=move |hit| {
+                                let href = api::app_route(&format!(
+                                    "/doc/{}?page={}&block={}",
+                                    hit.document_id, hit.page_number, hit.block_id
+                                ));
+                                view! {
+                                    <div data-testid="fts-hit" style="padding: 0.5rem 0; border-bottom: 1px solid var(--border);">
+                                        <div class="row" style="margin-bottom: 0.2rem;">
+                                            <A href=href attr:data-testid="fts-hit-link" attr:style="font-weight: 700; color: var(--accent);">
+                                                {hit.filename.clone()}
+                                            </A>
+                                            <span class="badge">{format!("Page {}", hit.page_number)}</span>
+                                            <span class="badge badge-blue">{hit.domain_tag.as_str()}</span>
+                                        </div>
+                                        <div class="dev-text">{hit.snippet_nepali.clone()}</div>
+                                        {hit.snippet_english.clone().map(|en| view! {
+                                            <div style="font-size: 0.86rem; color: var(--ink-muted);">{en}</div>
+                                        })}
+                                    </div>
+                                }
+                            }
+                        />
+                    </div>
+                </Show>
+            </div>
+
+            // Upload dropzone (Private mode) or Public Corpus lock notice
+            {move || {
+                let is_public = app_config.get().public_corpus;
+                if is_public {
+                    view! {
+                        <div class="card" style="margin-bottom: 1rem; background: var(--amber-soft); border-color: #fde68a;">
+                            <div class="row" style="justify-content: space-between;">
+                                <div>
+                                    <strong>"Public Corpus Mode Active"</strong>
+                                    <div style="font-size: 0.86rem; color: var(--ink-muted);">
+                                        "Arbitrary public PDF uploads are disabled to protect citizen privacy. Open any public-domain document to browse or submit inline typo fixes."
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <div
+                            class=move || if dragging.get() { "dropzone dragging" } else { "dropzone" }
+                            style="margin-bottom: 1rem;"
+                            on:dragover=move |ev: web_sys::DragEvent| {
+                                ev.prevent_default();
+                                dragging.set(true);
+                            }
+                            on:dragleave=move |_| dragging.set(false)
+                            on:drop=on_drop
+                        >
+                            <div style="font-weight: 700; margin-bottom: 0.35rem;">
+                                {move || if uploading.get() {
+                                    "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
+                                } else {
+                                    "Drop a Nepali PDF here or click to upload"
+                                }}
+                            </div>
+                            <div class="row" style="justify-content: center; margin-top: 0.5rem;">
+                                <select
+                                    class="select"
+                                    style="width: auto;"
+                                    prop:value=move || upload_domain.get()
+                                    on:change=move |ev| upload_domain.set(api::event_target_value(&ev))
+                                >
+                                    <option value="private">"Domain: Private"</option>
+                                    <option value="rajpatra">"Domain: Nepal Rajpatra"</option>
+                                    <option value="supreme_court_nkp">"Domain: Supreme Court (NKP)"</option>
+                                    <option value="civil_code">"Domain: Civil Code (Samhita)"</option>
+                                    <option value="nrb_directive">"Domain: NRB Directive"</option>
+                                    <option value="malpot_template">"Domain: Malpot Template"</option>
+                                </select>
+                                <label class="btn btn-primary" style="cursor: pointer;">
+                                    "Choose PDF File"
+                                    <input
+                                        type="file"
+                                        accept=".pdf,application/pdf"
+                                        style="display: none;"
+                                        disabled=move || uploading.get()
+                                        on:change=on_file_input
+                                    />
+                                </label>
+                            </div>
+                        </div>
+                    }.into_any()
+                }
+            }}
+
+            // Filterable Document Table with inline editing
+            <div class="card">
+                <div class="row" style="justify-content: space-between; margin-bottom: 0.85rem;">
+                    <div class="row">
+                        <span style="font-weight: 700;">"Documents"</span>
+                        <span class="badge">{move || documents.get().len()}</span>
+                    </div>
+                    <div class="row">
+                        <label style="font-size: 0.84rem; color: var(--ink-muted);">"Filter domain:"</label>
+                        <select
+                            class="select"
+                            style="width: auto;"
+                            prop:value=move || domain_filter.get()
+                            on:change=move |ev| domain_filter.set(api::event_target_value(&ev))
+                        >
+                            <option value="all">"All Domains"</option>
+                            <option value="rajpatra">"Nepal Rajpatra"</option>
+                            <option value="supreme_court_nkp">"Supreme Court (NKP)"</option>
+                            <option value="civil_code">"Civil Code"</option>
+                            <option value="nrb_directive">"NRB Directive"</option>
+                            <option value="malpot_template">"Malpot Template"</option>
+                            <option value="private">"Private"</option>
+                        </select>
+                    </div>
+                </div>
+
+                <Show
+                    when=move || !loading.get()
+                    fallback=|| view! { <p style="color: var(--ink-muted);">"Loading library..."</p> }
+                >
+                    <Show
+                        when=move || !documents.get().is_empty()
+                        fallback=|| view! {
+                            <p style="color: var(--ink-muted); padding: 1rem 0;">
+                                {if api::IS_STATIC_WASM {
+                                    "No documents in local browser storage yet. Drop or choose a Nepali PDF above — everything stays 100% on your device."
+                                } else {
+                                    "No documents yet. Upload a Nepali PDF above (or run `akshar fetch-corpus`) to get started."
+                                }}
+                            </p>
+                        }
+                    >
+                        <div class="table-wrap">
+                            <table class="doc-table">
+                                <thead>
+                                    <tr>
+                                        <th>"Document / Tags & Notes"</th>
+                                        <th>"Domain"</th>
+                                        <th>"Fonts"</th>
+                                        <th>"BS → AD Dates"</th>
+                                        <th>"Review Progress"</th>
+                                        <th>"Status"</th>
+                                        <th>""</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <For
+                                        each=move || documents.get()
+                                        key=|d| d.id.clone()
+                                        children=move |doc| {
+                                            view! {
+                                                <DocumentRow
+                                                    doc=doc
+                                                    documents=documents
+                                                    app_config=app_config
+                                                    toast=toast
+                                                />
+                                            }
+                                        }
+                                    />
+                                </tbody>
+                            </table>
+                        </div>
+                    </Show>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn DocumentRow(
+    doc: DocumentSummary,
+    documents: RwSignal<Vec<DocumentSummary>>,
+    app_config: RwSignal<AppConfigDto>,
+    toast: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let doc_id_sv = StoredValue::new(doc.id.clone());
+    let href = api::app_route(&format!("/doc/{}", doc.id));
+
+    let name_val = RwSignal::new(doc.filename.clone());
+    let editing_name = RwSignal::new(false);
+    let domain_val = RwSignal::new(doc.domain_tag.as_str().to_string());
+    let status_val = RwSignal::new(doc.status.clone());
+    let notes_val = RwSignal::new(doc.notes.clone());
+    let last_saved_note = RwSignal::new(doc.notes.clone());
+    let editing_notes = RwSignal::new(false);
+    let tags_val = RwSignal::new(doc.tags.clone());
+    let new_tag = RwSignal::new(String::new());
+    let show_tag_input = RwSignal::new(false);
+
+    let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
+
+    let replace_doc_in_list = move |updated: DocumentSummary| {
+        documents.update(|list| {
+            if let Some(slot) = list.iter_mut().find(|d| d.id == updated.id) {
+                *slot = updated;
+            }
+        });
+    };
+
+    let patch_meta = move |req: UpdateDocumentMetaRequest, ok_msg: &'static str| {
+        let id = doc_id_sv.get_value();
+        spawn_local(async move {
+            match api::update_document_meta(&id, &req).await {
+                Ok(updated) => {
+                    replace_doc_in_list(updated);
+                    toast.set(Some(ok_msg.to_string()));
+                }
+                Err(e) => toast.set(Some(format!("Update failed: {e}"))),
+            }
+        });
+    };
+
+    let commit_name = move || {
+        editing_name.set(false);
+        let trimmed = name_val.get_untracked().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        name_val.set(trimmed.clone());
+        patch_meta(
+            UpdateDocumentMetaRequest {
+                filename: Some(trimmed),
+                status: None,
+                domain_tag: None,
+                tags: None,
+                notes: None,
+            },
+            "Document renamed",
+        );
+    };
+
+    let commit_notes = move || {
+        editing_notes.set(false);
+        let note = notes_val.get_untracked();
+        if note == last_saved_note.get_untracked() {
+            return;
+        }
+        last_saved_note.set(note.clone());
+        patch_meta(
+            UpdateDocumentMetaRequest {
+                filename: None,
+                status: None,
+                domain_tag: None,
+                tags: None,
+                notes: Some(note),
+            },
+            "Notes saved",
+        );
+    };
+
+    let add_tag = move || {
+        let t = new_tag.get_untracked().trim().to_string();
+        new_tag.set(String::new());
+        show_tag_input.set(false);
+        if t.is_empty() {
+            return;
+        }
+        let mut next = tags_val.get_untracked();
+        if !next.contains(&t) {
+            next.push(t);
+            tags_val.set(next.clone());
+            patch_meta(
+                UpdateDocumentMetaRequest {
+                    filename: None,
+                    status: None,
+                    domain_tag: None,
+                    tags: Some(next),
+                    notes: None,
+                },
+                "Tag added",
+            );
+        }
+    };
+
+    let remove_tag = move |target: String| {
+        let mut next = tags_val.get_untracked();
+        next.retain(|x| x != &target);
+        tags_val.set(next.clone());
+        patch_meta(
+            UpdateDocumentMetaRequest {
+                filename: None,
+                status: None,
+                domain_tag: None,
+                tags: Some(next),
+                notes: None,
+            },
+            "Tag removed",
+        );
+    };
+
+    let pct = (doc.verified_blocks * 100)
+        .checked_div(doc.total_blocks)
+        .unwrap_or(0);
+    let sha_short: String = doc.sha256.chars().take(10).collect();
+
+    view! {
+        <tr>
+            <td style="min-width: 260px;">
+                <Show
+                    when=move || editing_name.get()
+                    fallback={
+                        let href_link = href.clone();
+                        move || view! {
+                            <div class="row" style="gap: 0.35rem;">
+                                <A href=href_link.clone() attr:style="font-weight: 700; color: var(--ink);">
+                                    {move || name_val.get()}
+                                </A>
+                                <Show when=can_edit>
+                                    <button
+                                        type="button"
+                                        class="inline-edit-trigger"
+                                        title="Rename document inline"
+                                        on:click=move |_| editing_name.set(true)
+                                    >
+                                        <span class="inline-edit-icon">"✎"</span>
+                                    </button>
+                                </Show>
+                            </div>
+                        }
+                    }
+                >
+                    <div class="row" style="gap: 0.35rem;">
+                        <input
+                            type="text"
+                            class="input"
+                            style="padding: 0.25rem 0.45rem; font-size: 0.9rem; width: 220px;"
+                            prop:value=move || name_val.get()
+                            on:input=move |ev| name_val.set(api::event_target_value(&ev))
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if ev.key() == "Enter" {
+                                    ev.prevent_default();
+                                    commit_name();
+                                } else if ev.key() == "Escape" {
+                                    editing_name.set(false);
+                                }
+                            }
+                        />
+                        <button type="button" class="btn btn-sm btn-primary" on:click=move |_| commit_name()>"Save"</button>
+                        <button type="button" class="btn btn-sm" on:click=move |_| editing_name.set(false)>"✕"</button>
+                    </div>
+                </Show>
+
+                <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.15rem;">
+                    {format!("{} page(s) · sha256:{}", doc.page_count, sha_short)}
+                </div>
+
+                // Inline Tags & Notes row
+                <div class="row" style="gap: 0.25rem; margin-top: 0.35rem;">
+                    <For
+                        each=move || tags_val.get()
+                        key=|t| t.clone()
+                        children=move |tag| {
+                            let tag_rm = StoredValue::new(tag.clone());
+                            view! {
+                                <span class="tag-chip">
+                                    {tag}
+                                    <Show when=can_edit>
+                                        <button type="button" on:click=move |_| remove_tag(tag_rm.get_value())>"×"</button>
+                                    </Show>
+                                </span>
+                            }
+                        }
+                    />
+                    <Show when=can_edit>
+                        <Show
+                            when=move || show_tag_input.get()
+                            fallback=move || view! {
+                                <button
+                                    type="button"
+                                    class="inline-edit-trigger"
+                                    style="font-size: 0.72rem; color: var(--ink-muted);"
+                                    on:click=move |_| show_tag_input.set(true)
+                                >
+                                    "+ tag"
+                                </button>
+                            }
+                        >
+                            <input
+                                type="text"
+                                class="input"
+                                style="width: 100px; padding: 0.1rem 0.35rem; font-size: 0.76rem;"
+                                placeholder="tag name..."
+                                prop:value=move || new_tag.get()
+                                on:input=move |ev| new_tag.set(api::event_target_value(&ev))
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    if ev.key() == "Enter" {
+                                        ev.prevent_default();
+                                        add_tag();
+                                    } else if ev.key() == "Escape" {
+                                        new_tag.set(String::new());
+                                        show_tag_input.set(false);
+                                    }
+                                }
+                                on:blur=move |_| {
+                                    if show_tag_input.get_untracked() {
+                                        add_tag();
+                                    }
+                                }
+                            />
+                        </Show>
+                    </Show>
+                </div>
+
+                // Inline Note
+                <div style="margin-top: 0.25rem;">
+                    <Show
+                        when=move || editing_notes.get()
+                        fallback=move || view! {
+                            <Show when=can_edit>
+                                <button
+                                    type="button"
+                                    class="inline-edit-trigger"
+                                    style="font-size: 0.76rem; color: var(--ink-muted);"
+                                    on:click=move |_| editing_notes.set(true)
+                                >
+                                    {move || {
+                                        let n = notes_val.get();
+                                        if n.trim().is_empty() {
+                                            "+ add note...".to_string()
+                                        } else {
+                                            format!("Note: {n} ✎")
+                                        }
+                                    }}
+                                </button>
+                            </Show>
+                        }
+                    >
+                        <input
+                            type="text"
+                            class="input"
+                            style="padding: 0.18rem 0.4rem; font-size: 0.8rem;"
+                            placeholder="Add document note (Enter to save)..."
+                            prop:value=move || notes_val.get()
+                            on:input=move |ev| notes_val.set(api::event_target_value(&ev))
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if ev.key() == "Enter" {
+                                    ev.prevent_default();
+                                    commit_notes();
+                                } else if ev.key() == "Escape" {
+                                    notes_val.set(last_saved_note.get_untracked());
+                                    editing_notes.set(false);
+                                }
+                            }
+                            on:blur=move |_| {
+                                if editing_notes.get_untracked() {
+                                    commit_notes();
+                                }
+                            }
+                        />
+                    </Show>
+                </div>
+            </td>
+
+            <td>
+                <Show
+                    when=can_edit
+                    fallback=move || view! { <span class="badge badge-blue">{move || domain_val.get()}</span> }
+                >
+                    <select
+                        class="inline-select"
+                        prop:value=move || domain_val.get()
+                        on:change=move |ev| {
+                            let d = api::event_target_value(&ev);
+                            domain_val.set(d.clone());
+                            patch_meta(
+                                UpdateDocumentMetaRequest {
+                                    filename: None,
+                                    status: None,
+                                    domain_tag: Some(DomainTag::from_str_lossy(&d)),
+                                    tags: None,
+                                    notes: None,
+                                },
+                                "Domain updated",
+                            );
+                        }
+                    >
+                        <option value="private">"private"</option>
+                        <option value="rajpatra">"rajpatra"</option>
+                        <option value="supreme_court_nkp">"supreme_court_nkp"</option>
+                        <option value="civil_code">"civil_code"</option>
+                        <option value="nrb_directive">"nrb_directive"</option>
+                        <option value="malpot_template">"malpot_template"</option>
+                    </select>
+                </Show>
+                {doc.is_gold_honeypot_doc.then(|| view! {
+                    <span class="badge badge-gold" style="margin-left: 0.25rem;">"Gold"</span>
+                })}
+            </td>
+
+            <td>
+                <div class="row" style="gap: 0.25rem;">
+                    {doc.fonts.iter().take(3).map(|f| view! {
+                        <span class="badge">{f.clone()}</span>
+                    }).collect_view()}
+                </div>
+            </td>
+
+            <td>
+                <div class="row" style="gap: 0.25rem;">
+                    {if doc.bs_dates.is_empty() {
+                        view! { <span style="color: var(--ink-muted); font-size: 0.8rem;">"—"</span> }.into_any()
+                    } else {
+                        doc.bs_dates.iter().take(2).map(|d| view! {
+                            <span class="badge badge-warn">{format!("{} → {}", d.raw_bs, d.ad_iso)}</span>
+                        }).collect_view().into_any()
+                    }}
+                </div>
+            </td>
+
+            <td>
+                <div class="row" style="gap: 0.45rem;">
+                    <div class="progress-bar">
+                        <div class="progress-fill" style=format!("width: {pct}%;")></div>
+                    </div>
+                    <span style="font-size: 0.78rem; color: var(--ink-muted);">
+                        {format!("{}/{}", doc.verified_blocks, doc.total_blocks)}
+                    </span>
+                </div>
+            </td>
+
+            <td>
+                <Show
+                    when=can_edit
+                    fallback=move || view! { <span class="badge">{move || status_val.get()}</span> }
+                >
+                    <select
+                        class="inline-select"
+                        prop:value=move || status_val.get()
+                        on:change=move |ev| {
+                            let st = api::event_target_value(&ev);
+                            status_val.set(st.clone());
+                            patch_meta(
+                                UpdateDocumentMetaRequest {
+                                    filename: None,
+                                    status: Some(st),
+                                    domain_tag: None,
+                                    tags: None,
+                                    notes: None,
+                                },
+                                "Status updated",
+                            );
+                        }
+                    >
+                        <option value="ingested">"ingested"</option>
+                        <option value="in_review">"in_review"</option>
+                        <option value="verified">"verified"</option>
+                    </select>
+                </Show>
+            </td>
+
+            <td>
+                <div class="row" style="gap: 0.35rem; flex-wrap: nowrap;">
+                    <A href=href attr:class="btn btn-sm btn-primary" attr:data-testid="open-doc-btn">"Open"</A>
+                    <Show when=|| api::IS_STATIC_WASM>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            data-testid="delete-doc-btn"
+                            title="Delete document from local browser storage"
+                            on:click=move |_| {
+                                let id = doc_id_sv.get_value();
+                                spawn_local(async move {
+                                    match api::delete_document(&id).await {
+                                        Ok(()) => {
+                                            documents.update(|list| list.retain(|d| d.id != id));
+                                            toast.set(Some("Deleted document from browser storage".to_string()));
+                                        }
+                                        Err(e) => toast.set(Some(format!("Delete failed: {e}"))),
+                                    }
+                                });
+                            }
+                        >
+                            "🗑"
+                        </button>
+                    </Show>
+                </div>
+            </td>
+        </tr>
+    }
+}

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ne">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>अक्षर akshar — Local Browser Nepali PDF Workbench</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23b91c1c'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='38' font-family='sans-serif' font-weight='700' fill='%23ffffff'%3E%E0%A4%85%3C/text%3E%3C/svg%3E" />
+    <base data-trunk-public-url />
+    <script>
+        (function () {
+            try {
+                var saved = sessionStorage.getItem("akshar_spa_redirect");
+                if (saved) {
+                    sessionStorage.removeItem("akshar_spa_redirect");
+                    var baseEl = document.querySelector("base[href]");
+                    var basePath = baseEl
+                        ? new URL(baseEl.getAttribute("href"), window.location.origin).pathname
+                        : "/";
+                    if (!basePath.endsWith("/")) basePath += "/";
+                    var current = window.location.pathname + window.location.search + window.location.hash;
+                    if (saved.startsWith(basePath) && saved !== current) {
+                        window.history.replaceState(null, "", saved);
+                    }
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <link data-trunk rel="css" href="styles.css" />
+    <link data-trunk rel="copy-dir" href="../../assets/fonts" data-target-path="assets/fonts" />
+    <link data-trunk rel="rust" data-wasm-opt="0" />
+</head>
+<body></body>
+</html>

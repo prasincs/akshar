@@ -1,0 +1,12 @@
+[build]
+target = "crates/akshar-web/index.static.html"
+dist = "target/static-dist"
+public_url = "/"
+release = true
+
+[watch]
+watch = ["crates/akshar-web", "crates/akshar-types", "crates/akshar-transcode", "crates/akshar-pdf"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081
