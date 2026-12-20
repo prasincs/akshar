@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="akshar-mark-title">
+  <title id="akshar-mark-title">akshar (अक्षर) emblem</title>
+  <defs>
+    <linearGradient id="m_bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="52%" stop-color="#B91C1C"/>
+      <stop offset="100%" stop-color="#881313"/>
+    </linearGradient>
+    <radialGradient id="m_sheen" cx="28%" cy="22%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="m_fold" x1="94" y1="10" x2="118" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="m_accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="m_rim" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <filter id="m_drop" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#0F172A" flood-opacity="0.18"/>
+    </filter>
+    <filter id="m_glyphShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="1.8" stdDeviation="1.6" flood-color="#450A0A" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+    <g filter="url(#m_drop)">
+      <!-- Nepali crimson document/seal body -->
+      <path d="M 30 8 L 94 8 L 120 34 L 120 98 Q 120 120 98 120 L 30 120 Q 8 120 8 98 L 8 30 Q 8 8 30 8 Z" fill="url(#m_bg)"/>
+      <!-- Subtle top-left lighting sheen -->
+      <path d="M 30 8 L 94 8 L 120 34 L 120 98 Q 120 120 98 120 L 30 120 Q 8 120 8 98 L 8 30 Q 8 8 30 8 Z" fill="url(#m_sheen)"/>
+      <!-- Crisp inner rim for light and dark background separation -->
+      <path d="M 30.5 9.25 L 93.4 9.25 L 118.75 34.6 L 118.75 97.5 Q 118.75 118.75 97.5 118.75 L 30.5 118.75 Q 9.25 118.75 9.25 97.5 L 9.25 30.5 Q 9.25 9.25 30.5 9.25 Z" fill="none" stroke="url(#m_rim)" stroke-width="1.25"/>
+      <!-- Soft cast shadow beneath folded corner -->
+      <path d="M 94 27 Q 94 34 101 34 L 120 34 L 120 41 L 99 39 Q 92.5 38.5 92.5 32 Z" fill="#450A0A" opacity="0.28"/>
+      <!-- Warm gold folded page corner -->
+      <path d="M 94 8 L 94 27 Q 94 34 101 34 L 120 34 Z" fill="url(#m_fold)"/>
+      <!-- Crisp fold edge highlight -->
+      <path d="M 94.6 9.5 L 94.6 26.8 Q 94.6 33.4 101.2 33.4 L 118.5 33.4" fill="none" stroke="#FFFBEB" stroke-opacity="0.58" stroke-width="1"/>
+    </g>
+
+    <!-- Authentic NotoSansDevanagari-Bold vector outline for 'अ' -->
+    <g transform="translate(29.2, 38.5)" filter="url(#m_glyphShadow)">
+      <path d="M37.15 30.49 Q37.15 36.48 33.34 39.81 Q29.53 43.14 22.94 43.14 Q17.98 43.14 13.99 41.18 Q9.99 39.22 6.59 34.6 Q3.18 29.97 0 21.9 L7.99 17.98 Q11.25 26.57 14.39 30.6 Q17.54 34.63 21.68 34.63 Q24.35 34.63 25.86 33.3 Q27.38 31.97 27.38 29.45 Q27.38 26.49 24.79 23.9 Q21.61 24.72 17.69 25.01 L16.28 17.39 Q22.05 16.8 24.05 15.54 Q26.05 14.28 26.05 12.14 Q26.05 10.29 24.79 9.36 Q23.53 8.44 21.39 8.44 Q17.02 8.44 12.51 10.95 L9.69 3.11 Q12.43 1.7 15.69 0.85 Q18.94 0 22.64 0 Q29.75 0 32.89 3.33 Q36.04 6.66 36.04 11.62 Q36.04 16.87 32.19 20.28 Q34.71 20.65 37.59 20.65 Q39.52 20.65 41.37 20.39 Q43.22 20.13 44.99 19.61 L44.99 9.03 L40.33 9.03 L40.33 0.74 L62.16 0.74 L62.16 9.03 L55.28 9.03 L55.28 46.77 L44.99 46.77 L44.99 27.97 Q42.55 28.56 39.74 28.56 Q38.41 28.56 37 28.42 Q37.15 29.45 37.15 30.49 Z" fill="#FFFFFF"/>
+    </g>
+
+    <!-- Minimal legacy-TTF to Unicode transformation motif (fading legacy dots -> gold/emerald Unicode pill) -->
+    <g aria-hidden="true">
+      <circle cx="33.5" cy="101.5" r="2.2" fill="#FECACA" opacity="0.45"/>
+      <circle cx="42.5" cy="101.5" r="2.4" fill="#FDE68A" opacity="0.78"/>
+      <rect x="50" y="99" width="44" height="5" rx="2.5" fill="url(#m_accent)"/>
+    </g>
+</svg>
