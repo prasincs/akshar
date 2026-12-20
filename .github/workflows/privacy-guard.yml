@@ -18,12 +18,45 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify hooks are executable
+      - name: Verify hooks and scripts are executable
         run: |
           test -x .githooks/pre-commit
           test -x .githooks/pre-push
           test -x .githooks/privacy_check.py
+          test -x tests/e2e_chrome_webmcp.py
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
 
       - name: Run privacy, secret, and forbidden-artifact scan across full git history
         run: |
-          python3 .githooks/privacy_check.py --all-history
+          uv run --no-project --script .githooks/privacy_check.py --all-history
+
+  signed-commits:
+    name: Require Signed Commits (PRs)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify all PR commits are cryptographically signed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          unsigned="$(
+            gh api --paginate \
+              "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/commits" \
+              --jq '.[] | select(.commit.verification.verified != true) | "\(.sha[0:12]) (\(.commit.verification.reason // "unsigned")): \(.commit.message | split("\n")[0])"'
+          )"
+          if [ -n "$unsigned" ]; then
+            echo "::error::Pull Request contains unverified or unsigned commits. All PR commits must be cryptographically signed (SSH or GPG)."
+            echo ""
+            echo "Unsigned / unverified commit(s):"
+            printf '%s\n' "$unsigned" | sed 's/^/  - /'
+            echo ""
+            echo 'See AGENTS.md for step-by-step SSH/GPG commit signing setup (`git commit -S`), then re-sign and force-push your PR branch.'
+            exit 1
+          fi
+          echo "All commits in PR #${{ github.event.pull_request.number }} are cryptographically signed and verified."

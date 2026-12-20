@@ -4,4 +4,18 @@
 set -eu
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+UV_BIN=""
+if command -v uv >/dev/null 2>&1; then
+    UV_BIN="$(command -v uv)"
+elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/uv" ]; then
+    UV_BIN="$HOME/.local/bin/uv"
+elif [ -n "${HOME:-}" ] && [ -x "$HOME/.cargo/bin/uv" ]; then
+    UV_BIN="$HOME/.cargo/bin/uv"
+fi
+
+if [ -n "$UV_BIN" ]; then
+    exec "$UV_BIN" run --no-project --script "$REPO_ROOT/.githooks/privacy_check.py" --staged
+fi
+
 exec python3 "$REPO_ROOT/.githooks/privacy_check.py" --staged

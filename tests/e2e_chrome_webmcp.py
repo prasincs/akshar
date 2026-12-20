@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
 """
 End-to-End Chrome CDP + WebMCP test harness for `akshar`.
 Zero external Python or Node.js dependencies (pure Python 3 stdlib).

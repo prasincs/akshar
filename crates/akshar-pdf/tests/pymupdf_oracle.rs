@@ -35,6 +35,28 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn find_uv() -> Option<PathBuf> {
+    let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(uv_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        for rel in [".local/bin", ".cargo/bin"] {
+            let candidate = home.join(rel).join(uv_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn ensure_pymupdf_python() -> PathBuf {
     let root = workspace_root();
     let venv_dir = root.join("target/test-python-venv");
@@ -55,23 +77,39 @@ fn ensure_pymupdf_python() -> PathBuf {
         }
     }
 
-    if Command::new("uv")
-        .args(["venv", venv_dir.to_str().unwrap()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        let status = Command::new("uv")
-            .args(["pip", "install", "--python", python.to_str().unwrap(), "pymupdf"])
+    // Bootstrap isolated venv inside target/test-python-venv, preferring uv
+    if let Some(uv) = find_uv() {
+        if !python.exists() {
+            let status = Command::new(&uv)
+                .args(["venv", "--allow-existing", venv_dir.to_str().unwrap()])
+                .status()
+                .expect("failed to run uv venv");
+            assert!(status.success(), "uv venv failed");
+        }
+        let status = Command::new(&uv)
+            .args([
+                "pip",
+                "install",
+                "--python",
+                python.to_str().unwrap(),
+                "pymupdf",
+            ])
             .status()
             .expect("uv pip install pymupdf");
-        assert!(status.success());
+        assert!(status.success(), "uv pip install pymupdf failed");
     } else {
+        if !python.exists() {
+            let status = Command::new("python3")
+                .args(["-m", "venv", venv_dir.to_str().unwrap()])
+                .status()
+                .expect("failed to create python3 venv");
+            assert!(status.success(), "python3 -m venv failed");
+        }
         let status = Command::new(&python)
             .args(["-m", "pip", "install", "pymupdf"])
             .status()
             .expect("pip install pymupdf");
-        assert!(status.success());
+        assert!(status.success(), "pip install pymupdf failed");
     }
     python
 }

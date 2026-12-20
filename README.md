@@ -11,7 +11,7 @@
 </p>
 
 <p>
-  <a href="https://prasincs.github.io/akshar/"><img src="https://img.shields.io/badge/Live_App-GitHub_Pages_(100%25_Local_Wasm)-b91c1c?style=for-the-badge" alt="Live GitHub Pages App" /></a>
+  <a href="https://nextdoorhacker.com/akshar/"><img src="https://img.shields.io/badge/Live_App-GitHub_Pages_(100%25_Local_Wasm)-b91c1c?style=for-the-badge" alt="Live GitHub Pages App" /></a>
   <img src="https://img.shields.io/badge/Rust-2024_Edition-0f172a?style=for-the-badge&logo=rust" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/WebAssembly-Zero_Backend-047857?style=for-the-badge&logo=webassembly" alt="WebAssembly" />
   <img src="https://img.shields.io/badge/Verified-5%2C000%2B_Oracle_%26_Proptest-1d4ed8?style=for-the-badge" alt="Differential Oracle & Proptest Verified" />
@@ -19,7 +19,7 @@
 </p>
 
 <p>
-  <a href="https://prasincs.github.io/akshar/"><strong>🚀 Launch Live Browser Workbench (Zero Uploads)</strong></a>
+  <a href="https://nextdoorhacker.com/akshar/"><strong>🚀 Launch Live Browser Workbench (Zero Uploads)</strong></a>
   ·
   <a href="#live-demo--screenshots">Live Demo</a>
   ·
@@ -30,6 +30,8 @@
   <a href="#differential-testing--formal--property-based-verification">Verification</a>
   ·
   <a href="#quick-start">Quick Start</a>
+  ·
+  <a href="#contributing-ai-ownership--signed-commits">Contributing</a>
 </p>
 
 </div>
@@ -38,7 +40,7 @@
 
 ## Key Highlights
 
-- **100% Private In-Browser Wasm Mode:** Runs entirely inside your browser at [`https://prasincs.github.io/akshar/`](https://prasincs.github.io/akshar/) via WebAssembly + IndexedDB — PDFs are parsed, rasterized (`hayro`), edited, searched, and re-exported locally with **zero server uploads** and zero external tracking.
+- **100% Private In-Browser Wasm Mode:** Runs entirely inside your browser at [`https://nextdoorhacker.com/akshar/`](https://nextdoorhacker.com/akshar/) (`https://prasincs.github.io/akshar/` redirects here) via WebAssembly + IndexedDB — PDFs are parsed, rasterized (`hayro`), edited, searched, and re-exported locally with **zero server uploads** and zero external tracking.
 - **Pure-Rust, Zero Native/C Dependencies:** Single-binary CLI/server or static Wasm bundle with no Poppler, no MuPDF/Ghostscript, no OpenSSL, and no Python runtime in production.
 - **3-Tier Legacy Font Resolution:** Handles subset-prefixed (`ABCDEF+Preeti`), obfuscated (`F1`/`TT0`), and PUA-shifted (`U+F0xx`) PDFs while preserving inline English spans (`Writ No. 079-WO-1024`, `Core Capital / Tier-1 CAR: 8.50%`) byte-for-byte.
 - **Highlight-and-Edit + Romanized IME + Vim Rapid Review:** Highlight any phrase to fix it inline with live phonetic preview (`kaaryaalaya` → `कार्यालय`), track edited blocks live on the PDF with emerald margin pins, and navigate at keyboard speed (`j`/`k`, `h`/`l`, `/`, `i`, `v`, `?`).
@@ -103,7 +105,7 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 
 ### Runtime Modes: Static Browser Wasm vs. Standalone CLI & Server
 
-| Capability | Static Browser Wasm (`https://prasincs.github.io/akshar/`) | Standalone CLI & Server (`akshar serve` / `akshar convert`) |
+| Capability | Static Browser Wasm (`https://nextdoorhacker.com/akshar/`) | Standalone CLI & Server (`akshar serve` / `akshar convert`) |
 | :--- | :--- | :--- |
 | **Privacy & Hosting** | 100% client-side Wasm; zero backend, static files only | Localhost single binary (`127.0.0.1`), zero cloud dependency |
 | **Persistence** | Browser `IndexedDB` (documents, edits, rendered pages) | Embedded `SQLite` + `FTS5` full-text index (`./akshar-data`) |
@@ -193,9 +195,9 @@ flowchart LR
 Correctness in legal, judicial, and financial Devanagari documents is non-negotiable — a single dropped matra, swapped halant, or corrupted docket digit changes legal meaning. `akshar` verifies its pure-Rust pipeline through five complementary layers:
 
 1. **5,000+ Case Python `npttf2utf` Differential Oracle ([`crates/akshar-transcode/tests/python_oracle.rs`](crates/akshar-transcode/tests/python_oracle.rs)):**
-   Automatically bootstraps an isolated `#[cfg(test)]`-only Python virtual environment under `target/test-python-venv` (zero Python in production builds) and cross-checks pure-Rust `akshar-transcode` against `npttf2utf.FontMapper` across **5,000+ generated test cases** spanning `Preeti`, `Kantipur`, `Fontasy_Himali_TT`, `Sagarmatha`, and Private Use Area (`U+F0xx`) recovery.
+   Automatically bootstraps an isolated `#[cfg(test)]`-only Python virtual environment under `target/test-python-venv` via [`uv`](https://docs.astral.sh/uv/) (`uv venv` + `uv pip install`, falling back to `python3 -m venv` if `uv` is absent; zero Python in production builds) and cross-checks pure-Rust `akshar-transcode` against `npttf2utf.FontMapper` across **5,000+ generated test cases** spanning `Preeti`, `Kantipur`, `Fontasy_Himali_TT`, `Sagarmatha`, and Private Use Area (`U+F0xx`) recovery.
 2. **`PyMuPDF` (`fitz`) Span, Crop & Round-Trip Differential Oracle ([`crates/akshar-pdf/tests/pymupdf_oracle.rs`](crates/akshar-pdf/tests/pymupdf_oracle.rs)):**
-   Programmatically constructs synthetic multi-font PDFs (combining subset-prefixed `ABCDEF+Preeti` and `Helvetica` spans on the same baseline) and verifies that `akshar-pdf`'s Rust span boundaries, font resolution, and `hayro` block-crop PNG dimensions agree with `PyMuPDF`, alongside full `krilla` Unicode PDF export → re-parse round-trip verification.
+   Programmatically constructs synthetic multi-font PDFs (combining subset-prefixed `ABCDEF+Preeti` and `Helvetica` spans on the same baseline) inside a `uv`-managed `#[cfg(test)]` environment and verifies that `akshar-pdf`'s Rust span boundaries, font resolution, and `hayro` block-crop PNG dimensions agree with `PyMuPDF`, alongside full `krilla` Unicode PDF export → re-parse round-trip verification.
 3. **Property-Based Invariant Verification (`proptest` in [`crates/akshar-transcode/tests/legal_corpus.rs`](crates/akshar-transcode/tests/legal_corpus.rs)):**
    Runs randomized property-based fuzzing (`512` cases across all 6 legacy font tables) to verify structural algebraic invariants over arbitrary inputs:
    - **Panic-freedom** across arbitrary Unicode/ASCII byte streams,
@@ -204,7 +206,7 @@ Correctness in legal, judicial, and financial Devanagari documents is non-negoti
    - **Byte-for-byte preservation of inline Latin/English citations** (`Writ No. 079-WO-...`, `CAR: ...%`),
    paired with a legal conjunct & Reph torture suite (`उत्प्रेषणयुक्त परमादेश`, `रजिष्ट्रेशन`, `किंकर्तव्यविमूढ`, `द्वन्द्वग्रस्त`, `सम्झौता–पत्र`), community regression corpus ([`community_regressions.jsonl`](crates/akshar-transcode/tests/community_regressions.jsonl)), and reverse `unicode_to_preeti` → `transcode` round-trip proofs in [`crates/akshar-transcode/src/reverse.rs`](crates/akshar-transcode/src/reverse.rs).
 4. **End-to-End Browser Verification (Chrome CDP + WebMCP in [`tests/e2e_chrome_webmcp.py`](tests/e2e_chrome_webmcp.py)):**
-   Zero-dependency Python 3 stdlib Chrome DevTools Protocol harness driving `window.__aksharWebMcp` tools across Dashboard fuzzy search, AI Settings & model picker, multi-page Workbench pagination, Highlight-and-Edit Romanized live preview, Vim Normal-Mode shortcuts (`?`, `l`/`h`, `j`/`k`, `gg`/`G`, `i`, `:`, `/`), emerald modified-block overlays, and the offline Wasm Scratchpad — asserting zero uncaught JS/Wasm exceptions and zero console errors in both server-backed and zero-backend `static-wasm` deployments.
+   Zero-dependency PEP 723 `uv` script (`uv run --script tests/e2e_chrome_webmcp.py`) driving `window.__aksharWebMcp` tools over Chrome DevTools Protocol across Dashboard fuzzy search, AI Settings & model picker, multi-page Workbench pagination, Highlight-and-Edit Romanized live preview, Vim Normal-Mode shortcuts (`?`, `l`/`h`, `j`/`k`, `gg`/`G`, `i`, `:`, `/`), emerald modified-block overlays, and the offline Wasm Scratchpad — asserting zero uncaught JS/Wasm exceptions and zero console errors in both server-backed and zero-backend `static-wasm` deployments.
 5. **Memory & Build Safety:**
    Pure-Rust `#![forbid(unsafe_code)]` PDF rasterization via `hayro`, zero C/OpenSSL/Python runtime dependencies, and strict `cargo clippy --workspace --all-targets -- -D warnings` across both native host targets and `wasm32-unknown-unknown`.
 
@@ -214,7 +216,7 @@ Correctness in legal, judicial, and financial Devanagari documents is non-negoti
 
 ### 1. Try Immediately in Your Browser (Zero Install)
 
-Open **[`https://prasincs.github.io/akshar/`](https://prasincs.github.io/akshar/)** — everything runs privately inside your browser via WebAssembly and IndexedDB.
+Open **[`https://nextdoorhacker.com/akshar/`](https://nextdoorhacker.com/akshar/)** (`https://prasincs.github.io/akshar/` redirects there automatically) — everything runs privately inside your browser via WebAssembly and IndexedDB.
 
 ### 2. Prerequisites (Building from Source)
 
@@ -226,6 +228,7 @@ Open **[`https://prasincs.github.io/akshar/`](https://prasincs.github.io/akshar/
   ```bash
   cargo install trunk
   ```
+- [`uv`](https://docs.astral.sh/uv/) (recommended for `#[cfg(test)]` Python differential oracles, Chrome CDP E2E tests, and Git privacy hooks — zero Python is used in production crates).
 
 ### 3. Build & Run
 
@@ -248,23 +251,35 @@ cargo xtask build-release
 ### 4. Run Tests & Verification Suites
 
 ```bash
-# Full workspace unit tests, proptest invariants, & differential oracles
+# Full workspace unit tests, proptest invariants, & uv-managed differential oracles
 cargo test --workspace
 
-# Strict lint gate (zero warnings)
+# Strict lint gate (zero warnings across native + both Wasm targets)
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p akshar-web --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p akshar-web --features static-wasm --target wasm32-unknown-unknown -- -D warnings
 
-# Headless Chrome CDP + WebMCP E2E test against a running akshar server
-python3 tests/e2e_chrome_webmcp.py --app-url http://127.0.0.1:8794
+# Headless Chrome CDP + WebMCP E2E test against a running akshar server (via uv)
+uv run --script tests/e2e_chrome_webmcp.py --app-url http://127.0.0.1:8794
 ```
 
-### 5. Activate Privacy Guard Git Hooks (Recommended for Contributors)
+### 5. Activate Privacy Guard Git Hooks (Required for Contributors)
 
-This repository includes repo-tracked pre-commit and pre-push hooks (`.githooks/pre-commit`, `.githooks/pre-push`, `.githooks/privacy_check.py`) and a matching GitHub Actions workflow that hard-block committing or pushing `.pdf` files, local SQLite databases (`akshar-data/`, `*.sqlite*`, `*.db`), `.env` files, API keys, private keys, or local machine paths:
+This repository includes repo-tracked pre-commit and pre-push hooks (`.githooks/pre-commit`, `.githooks/pre-push`, `.githooks/privacy_check.py`, run via `uv` with automatic `python3` fallback) and a matching GitHub Actions workflow that hard-block committing or pushing `.pdf` files, local SQLite databases (`akshar-data/`, `*.sqlite*`, `*.db`), `.env` files, API keys, private keys, or local machine paths:
 
 ```bash
 git config core.hooksPath .githooks
 ```
+
+---
+
+## Contributing, AI Ownership & Signed Commits
+
+Before opening a Pull Request, read **[`AGENTS.md`](AGENTS.md)** — the authoritative engineering and contributor guide for both human contributors and AI coding agents:
+
+- **100% Human Ownership:** AI coding assistants are welcome as productivity tools, never as an excuse, shield, or co-owner. You own every line you submit, must be able to explain it in review, and must personally run all required verification checks (`cargo clippy`, `cargo test --workspace`, and `uv run --script tests/e2e_chrome_webmcp.py` for UI changes).
+- **Mandatory Signed Git Commits (`git commit -S`):** Every commit in a Pull Request must be cryptographically signed (SSH or GPG) and verified on GitHub (`Verified`), enforced automatically in CI. See [`AGENTS.md`](AGENTS.md#2-mandatory-signed-git-commits-git-commit--s) for quick SSH and GPG setup steps.
+- **Privacy & Pure-Rust Standards:** Activate `git config core.hooksPath .githooks`, use synthetic/public-domain fixtures only, and keep production crates 100% pure Rust (Python tooling via `uv` only for tests, E2E, and hooks).
 
 ---
 
