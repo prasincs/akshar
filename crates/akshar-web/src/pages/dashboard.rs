@@ -165,19 +165,32 @@ pub fn DashboardPage(
 
     view! {
         <div class="container">
-            <div class="row" style="justify-content: space-between; margin-bottom: 1rem;">
-                <div>
-                    <h1 style="margin: 0; font-size: 1.45rem;">"Document Library & Tracker"</h1>
-                    <p style="margin: 0.2rem 0 0; color: var(--ink-muted); font-size: 0.9rem;">
-                        {if api::IS_STATIC_WASM {
-                            "100% local in-browser WebAssembly Nepali PDF workbench — PDFs are parsed, rendered, searched & exported privately in your browser (IndexedDB) with zero backend."
-                        } else {
-                            "Pure-Rust Nepali legacy TTF to Unicode Devanagari workbench with FTS5 search, inline metadata editing & BS↔AD date resolution."
-                        }}
-                    </p>
-                </div>
-                <div class="row">
-                    <A href=api::app_route("/scratchpad") attr:class="btn btn-primary">"Wasm Scratchpad"</A>
+            <div class="card hero-banner" data-testid="app-hero" style="margin-bottom: 1rem;">
+                <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 1rem;">
+                    <div style="flex: 1; min-width: 260px;">
+                        <h1 style="margin: 0; font-size: 1.4rem;">
+                            "अक्षर akshar — Nepali PDF-to-Unicode Workbench"
+                        </h1>
+                        <p style="margin: 0.35rem 0 0; color: var(--ink-muted); font-size: 0.9rem; line-height: 1.55;">
+                            {if api::IS_STATIC_WASM {
+                                "Convert legacy non-Unicode Nepali TTF PDFs (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) into searchable, editable Unicode Devanagari — with layout-preserving Original-TTF & Unicode PDF exports, Romanized Highlight-and-Edit, Vim shortcuts, and fuzzy search. Everything runs 100% locally in your browser via WebAssembly + IndexedDB; your PDFs never leave your device."
+                            } else {
+                                "Pure-Rust Nepali legacy TTF (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) to Unicode Devanagari workbench with layout-preserving PDF export, FTS5 + fuzzy search, inline editing & BS↔AD date resolution."
+                            }}
+                        </p>
+                    </div>
+                    <div class="row" style="gap: 0.45rem; flex-shrink: 0;">
+                        <A href=api::app_route("/scratchpad") attr:class="btn btn-primary">"Wasm Scratchpad"</A>
+                        <a
+                            href="https://github.com/prasincs/akshar"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="btn"
+                            data-testid="hero-github-link"
+                        >
+                            "GitHub Repo ↗"
+                        </a>
+                    </div>
                 </div>
             </div>
 
