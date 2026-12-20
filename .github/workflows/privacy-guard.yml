@@ -1,0 +1,29 @@
+name: Privacy & Secret Guard
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify hooks are executable
+        run: |
+          test -x .githooks/pre-commit
+          test -x .githooks/pre-push
+          test -x .githooks/privacy_check.py
+
+      - name: Run privacy, secret, and forbidden-artifact scan across full git history
+        run: |
+          python3 .githooks/privacy_check.py --all-history

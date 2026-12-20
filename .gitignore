@@ -1,9 +1,28 @@
+# Build & local runtime data
 /target
 /akshar-data/
-*.sqlite*
+akshar-data/
+corpus-cache/
+
+# Private documents, PDFs, databases, and spreadsheets
 *.pdf
+*.PDF
+*.sqlite*
+*.db
+*.db-*
+*.docx
+*.xlsx
+*.csv
+
+# Secrets, environment files, and private keys
 .env
 .env.*
-.DS_Store
-*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
 
+# Logs & OS artifacts
+*.log
+.DS_Store

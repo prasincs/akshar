@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Repo-tracked pre-push privacy & secret guard for akshar.
+# Enable locally with: git config core.hooksPath .githooks
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec python3 "$REPO_ROOT/.githooks/privacy_check.py" --pre-push
