@@ -1,0 +1,120 @@
+name: Benchmark & Wasm Size Regression
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: "bench-regression-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Trunk
+        env:
+          TRUNK_VERSION: "0.21.14"
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/trunk" --version
+
+      - name: Run baseline benchmarks (main / manual)
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          cargo xtask bench --include-wasm --json /tmp/bench-main.json | tee /tmp/bench-main.md
+          {
+            echo "## ⚡ Benchmark Baseline (\`${GITHUB_SHA::12}\`)"
+            echo ""
+            cat /tmp/bench-main.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Benchmark PR head + static Wasm size
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          cargo xtask bench --include-wasm --json /tmp/bench-head.json | tee /tmp/bench-head.md
+
+      - name: Checkout PR base SHA into separate directory
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _bench_base
+
+      - name: Benchmark PR base + compare against head
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          if [ -f "_bench_base/crates/akshar-bench/Cargo.toml" ]; then
+            (
+              cd _bench_base
+              CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" \
+                cargo xtask bench --include-wasm --json /tmp/bench-base.json
+            )
+            uv run --no-project --script scripts/compare_bench.py \
+              --base /tmp/bench-base.json \
+              --head /tmp/bench-head.json \
+              --out-md /tmp/bench-summary.md \
+              --threshold-pct 15 \
+              --wasm-threshold-pct 5
+          else
+            {
+              echo "<!-- akshar-bench-regression -->"
+              echo "## ⚡ Benchmark & Wasm Bundle Size Baseline (PR Head)"
+              echo ""
+              echo "> ℹ️ Base commit (\`${{ github.event.pull_request.base.sha }}\`) does not yet include \`cargo xtask bench\`; showing PR head baseline metrics only."
+              echo ""
+              cat /tmp/bench-head.md
+            } > /tmp/bench-summary.md
+          fi
+          cat /tmp/bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update sticky PR comment
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          MARKER="<!-- akshar-bench-regression -->"
+          COMMENT_ID="$(
+            gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" \
+              | head -n 1 || true
+          )"
+          if [ -n "$COMMENT_ID" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" \
+              -F body=@/tmp/bench-summary.md >/dev/null
+            echo "Updated existing benchmark comment #${COMMENT_ID} on PR #${PR_NUMBER}."
+          else
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@/tmp/bench-summary.md >/dev/null
+            echo "Posted new benchmark comment on PR #${PR_NUMBER}."
+          fi

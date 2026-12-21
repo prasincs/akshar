@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -31,6 +31,23 @@ fn main() -> Result<()> {
             }
             build_static(public_url.as_deref())
         }
+        "bench" => {
+            let mut json_path: Option<PathBuf> = None;
+            let mut include_wasm = false;
+            while let Some(arg) = args.next() {
+                if arg == "--json" {
+                    let val = args.next().context("missing value after `--json`")?;
+                    json_path = Some(PathBuf::from(val));
+                } else if let Some(val) = arg.strip_prefix("--json=") {
+                    json_path = Some(PathBuf::from(val));
+                } else if arg == "--include-wasm" {
+                    include_wasm = true;
+                } else {
+                    bail!("unknown argument for `bench`: {arg}");
+                }
+            }
+            run_bench(json_path.as_deref(), include_wasm)
+        }
         _ => {
             print_usage();
             bail!("unknown xtask command: {cmd}");
@@ -45,6 +62,7 @@ fn print_usage() {
     eprintln!("  build-web                     Build akshar-web via trunk (dev)");
     eprintln!("  build-web-release             Build akshar-web via trunk (--release)");
     eprintln!("  build-static [--public-url U] Build 100% static Wasm bundle into target/static-dist");
+    eprintln!("  bench [--json P] [--include-wasm] Run pure-Rust release benchmarks (and optional Wasm size)");
 }
 
 fn workspace_root() -> PathBuf {
@@ -162,5 +180,75 @@ fn build_release() -> Result<()> {
         "Built standalone release binary: {}",
         root.join("target/release/akshar").display()
     );
+    Ok(())
+}
+
+fn build_static_to_stderr(public_url: &str) -> Result<()> {
+    let root = workspace_root();
+    let effective_public_url = normalize_public_url(public_url);
+
+    let output = Command::new("trunk")
+        .current_dir(&root)
+        .args([
+            "build",
+            "--release",
+            "--config",
+            "Trunk.static.toml",
+            "--features",
+            "static-wasm",
+            "--public-url",
+            &effective_public_url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("failed to execute `trunk build` for static-wasm — is `trunk` installed in PATH?")?;
+    if !output.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.status.success() {
+        bail!("`trunk build` (static-wasm) failed with status {}", output.status);
+    }
+    eprintln!(
+        "Built 100% static Wasm bundle (public_url={}): {}",
+        effective_public_url,
+        root.join("target/static-dist").display()
+    );
+    Ok(())
+}
+
+fn run_bench(json_path: Option<&Path>, include_wasm: bool) -> Result<()> {
+    let root = workspace_root();
+    if include_wasm {
+        build_static_to_stderr("/akshar/")?;
+    }
+
+    let resolved_json = match json_path {
+        Some(p) if p.is_absolute() => Some(p.to_path_buf()),
+        Some(p) => Some(
+            env::current_dir()
+                .context("failed to read current working directory")?
+                .join(p),
+        ),
+        None => None,
+    };
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(&root)
+        .args(["run", "--release", "--package", "akshar-bench", "--"]);
+    if let Some(path) = &resolved_json {
+        cmd.arg("--json").arg(path);
+    }
+    if include_wasm {
+        cmd.arg("--require-wasm");
+    }
+
+    let status = cmd
+        .status()
+        .context("failed to execute `cargo run --release --package akshar-bench`")?;
+    if !status.success() {
+        bail!("`akshar-bench` failed with status {status}");
+    }
     Ok(())
 }
