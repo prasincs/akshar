@@ -2,6 +2,7 @@
 //! transliterator. Existing Devanagari Unicode passes through untouched so users can
 //! freely mix Romanized typing and direct Unicode input/paste.
 
+#[cfg(test)]
 const CONSONANTS: &[(&str, &str)] = &[
     ("ksh", "क्ष"),
     ("chh", "छ"),
@@ -53,6 +54,7 @@ const CONSONANTS: &[(&str, &str)] = &[
 ];
 
 /// `(roman, independent_vowel, dependent_matra)`
+#[cfg(test)]
 const VOWELS: &[(&str, &str, &str)] = &[
     ("rri", "ऋ", "ृ"),
     ("aa", "आ", "ा"),
@@ -86,7 +88,12 @@ pub fn romanized_to_devanagari(input: &str) -> String {
     let mut in_literal_ticks = false;
 
     while !rest.is_empty() {
-        let ch = rest.chars().next().unwrap();
+        let b0 = rest.as_bytes()[0];
+        let ch = if b0 < 128 {
+            b0 as char
+        } else {
+            rest.chars().next().unwrap()
+        };
 
         // Backtick literal escape for inline English/docket numbers
         if ch == '`' {
@@ -137,7 +144,8 @@ pub fn romanized_to_devanagari(input: &str) -> String {
         }
         if ch == '.' {
             let next_ch = rest[1..].chars().next();
-            let next_is_digit_or_ws = next_ch.is_some_and(|c| c.is_ascii_digit() || c.is_whitespace());
+            let next_is_digit_or_ws =
+                next_ch.is_some_and(|c| c.is_ascii_digit() || c.is_whitespace());
             let prev_is_dev_digit = out.chars().last().is_some_and(|c| ('०'..='९').contains(&c));
             if prev_is_dev_digit && next_is_digit_or_ws {
                 out.push('.');
@@ -157,16 +165,33 @@ pub fn romanized_to_devanagari(input: &str) -> String {
         }
 
         // Fold non-ITRANS uppercase ASCII letters (B,C,E,F,G,J,K,L,O,P,Q,V,W,X,Y,Z) to lowercase
-        // so capitalized names like "Prashaasan", "Bahadur", "Kathmandu" transliterate cleanly.
-        let folded_buf;
-        let working = if matches!(
-            ch,
-            'B' | 'C' | 'E' | 'F' | 'G' | 'J' | 'K' | 'L' | 'O' | 'P' | 'Q' | 'V' | 'W' | 'X' | 'Y' | 'Z'
+        // on a 4-byte stack array (longest Romanized sequence is 3 bytes), avoiding heap allocations.
+        let mut folded_buf = [0u8; 4];
+        let working: &[u8] = if matches!(
+            b0,
+            b'B' | b'C'
+                | b'E'
+                | b'F'
+                | b'G'
+                | b'J'
+                | b'K'
+                | b'L'
+                | b'O'
+                | b'P'
+                | b'Q'
+                | b'V'
+                | b'W'
+                | b'X'
+                | b'Y'
+                | b'Z'
         ) {
-            folded_buf = format!("{}{}", ch.to_ascii_lowercase(), &rest[1..]);
-            folded_buf.as_str()
+            let rest_bytes = rest.as_bytes();
+            let copy_len = rest_bytes.len().min(4);
+            folded_buf[..copy_len].copy_from_slice(&rest_bytes[..copy_len]);
+            folded_buf[0] = b0.to_ascii_lowercase();
+            &folded_buf[..copy_len]
         } else {
-            rest
+            rest.as_bytes()
         };
 
         // Try consonant cluster + optional following vowel
@@ -174,10 +199,11 @@ pub fn romanized_to_devanagari(input: &str) -> String {
             out.push_str(cons_dev);
             rest = &rest[cons_len..];
 
-            if let Some((v_len, _, matra)) = match_vowel(rest) {
+            let next_bytes = rest.as_bytes();
+            if let Some((v_len, _, matra)) = match_vowel(next_bytes) {
                 out.push_str(matra);
                 rest = &rest[v_len..];
-            } else if match_consonant(rest).is_some() {
+            } else if match_consonant(next_bytes).is_some() {
                 // Immediately followed by another consonant -> insert halant to form conjunct
                 out.push('्');
             }
@@ -199,22 +225,128 @@ pub fn romanized_to_devanagari(input: &str) -> String {
     out
 }
 
-fn match_consonant(s: &str) -> Option<(usize, &'static str)> {
-    for &(rom, dev) in CONSONANTS {
-        if s.starts_with(rom) {
-            return Some((rom.len(), dev));
-        }
+#[inline]
+fn match_consonant(s: &[u8]) -> Option<(usize, &'static str)> {
+    let b0 = *s.first()?;
+    let b1 = s.get(1).copied();
+    let b2 = s.get(2).copied();
+    match b0 {
+        b'k' => match (b1, b2) {
+            (Some(b's'), Some(b'h')) => Some((3, "क्ष")),
+            (Some(b'h'), _) => Some((2, "ख")),
+            _ => Some((1, "क")),
+        },
+        b'c' => match (b1, b2) {
+            (Some(b'h'), Some(b'h')) => Some((3, "छ")),
+            (Some(b'c'), Some(b'h')) => Some((3, "च्छ")),
+            (Some(b'h'), _) => Some((2, "च")),
+            _ => Some((1, "च")),
+        },
+        b'n' => match (b1, b2) {
+            (Some(b'g'), Some(b'h')) => Some((3, "ङ्घ")),
+            (Some(b'g'), Some(b'g')) => Some((3, "ङ्ग")),
+            _ => Some((1, "न")),
+        },
+        b's' => match (b1, b2) {
+            (Some(b'h'), Some(b'r')) => Some((3, "श्र")),
+            (Some(b'h'), _) => Some((2, "श")),
+            _ => Some((1, "स")),
+        },
+        b'g' => match b1 {
+            Some(b'y') => Some((2, "ज्ञ")),
+            Some(b'h') => Some((2, "घ")),
+            _ => Some((1, "ग")),
+        },
+        b't' => match b1 {
+            Some(b'r') => Some((2, "त्र")),
+            Some(b'h') => Some((2, "थ")),
+            _ => Some((1, "त")),
+        },
+        b'N' => match b1 {
+            Some(b'g') => Some((2, "ङ")),
+            _ => Some((1, "ण")),
+        },
+        b'j' => match b1 {
+            Some(b'h') => Some((2, "झ")),
+            _ => Some((1, "ज")),
+        },
+        b'y' => match b1 {
+            Some(b'n') => Some((2, "ञ")),
+            _ => Some((1, "य")),
+        },
+        b'T' => match b1 {
+            Some(b'h') => Some((2, "ठ")),
+            _ => Some((1, "ट")),
+        },
+        b'D' => match b1 {
+            Some(b'h') => Some((2, "ढ")),
+            _ => Some((1, "ड")),
+        },
+        b'd' => match b1 {
+            Some(b'h') => Some((2, "ध")),
+            _ => Some((1, "द")),
+        },
+        b'p' => match b1 {
+            Some(b'h') => Some((2, "फ")),
+            _ => Some((1, "प")),
+        },
+        b'b' => match b1 {
+            Some(b'h') => Some((2, "भ")),
+            _ => Some((1, "ब")),
+        },
+        b'S' => match b1 {
+            Some(b'h') => Some((2, "ष")),
+            _ => Some((1, "ष")),
+        },
+        b'z' => Some((1, "ज")),
+        b'f' => Some((1, "फ")),
+        b'm' => Some((1, "म")),
+        b'r' => Some((1, "र")),
+        b'l' => Some((1, "ल")),
+        b'v' | b'w' => Some((1, "व")),
+        b'h' => Some((1, "ह")),
+        b'q' => Some((1, "क")),
+        b'x' => Some((1, "क्ष")),
+        _ => None,
     }
-    None
 }
 
-fn match_vowel(s: &str) -> Option<(usize, &'static str, &'static str)> {
-    for &(rom, indep, matra) in VOWELS {
-        if s.starts_with(rom) {
-            return Some((rom.len(), indep, matra));
-        }
+#[inline]
+fn match_vowel(s: &[u8]) -> Option<(usize, &'static str, &'static str)> {
+    let b0 = *s.first()?;
+    let b1 = s.get(1).copied();
+    let b2 = s.get(2).copied();
+    match b0 {
+        b'r' if b1 == Some(b'r') && b2 == Some(b'i') => Some((3, "ऋ", "ृ")),
+        b'a' => match b1 {
+            Some(b'a') => Some((2, "आ", "ा")),
+            Some(b'i') => Some((2, "ऐ", "ै")),
+            Some(b'u') => Some((2, "औ", "ौ")),
+            _ => Some((1, "अ", "")),
+        },
+        b'i' => match b1 {
+            Some(b'i') => Some((2, "ई", "ी")),
+            _ => Some((1, "इ", "ि")),
+        },
+        b'e' => match b1 {
+            Some(b'e') => Some((2, "ई", "ी")),
+            _ => Some((1, "ए", "े")),
+        },
+        b'u' => match b1 {
+            Some(b'u') => Some((2, "ऊ", "ू")),
+            _ => Some((1, "उ", "ु")),
+        },
+        b'o' => match b1 {
+            Some(b'o') => Some((2, "ऊ", "ू")),
+            Some(b'u') => Some((2, "औ", "ौ")),
+            _ => Some((1, "ओ", "ो")),
+        },
+        b'A' => Some((1, "आ", "ा")),
+        b'I' => Some((1, "ई", "ी")),
+        b'U' => Some((1, "ऊ", "ू")),
+        b'R' => Some((1, "ऋ", "ृ")),
+        _ => None,
     }
-    None
 }
 
 #[cfg(test)]
@@ -256,5 +388,45 @@ mod tests {
         assert_eq!(romanized_to_devanagari("Gaurav Bahaadur"), "गौरव बहादुर");
         assert_eq!(romanized_to_devanagari("icchaa"), "इच्छा");
         assert_eq!(romanized_to_devanagari("1. nepaal"), "१. नेपाल");
+    }
+
+    #[test]
+    fn fast_matchers_match_reference_tables_exhaustively() {
+        let ref_consonant = |s: &str| {
+            CONSONANTS
+                .iter()
+                .find(|&&(rom, _)| s.starts_with(rom))
+                .map(|&(rom, dev)| (rom.len(), dev))
+        };
+        let ref_vowel = |s: &str| {
+            VOWELS
+                .iter()
+                .find(|&&(rom, _, _)| s.starts_with(rom))
+                .map(|&(rom, indep, matra)| (rom.len(), indep, matra))
+        };
+
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01.";
+        let mut buf = [0u8; 3];
+        for &a in alphabet {
+            buf[0] = a;
+            let s1 = std::str::from_utf8(&buf[..1]).unwrap();
+            assert_eq!(match_consonant(s1.as_bytes()), ref_consonant(s1));
+            assert_eq!(match_vowel(s1.as_bytes()), ref_vowel(s1));
+            for &b in alphabet {
+                buf[1] = b;
+                let s2 = std::str::from_utf8(&buf[..2]).unwrap();
+                assert_eq!(match_consonant(s2.as_bytes()), ref_consonant(s2));
+                assert_eq!(match_vowel(s2.as_bytes()), ref_vowel(s2));
+            }
+        }
+        // Also verify all 3-char entries + uppercase Unicode adjacency edge case
+        for &(rom, _) in CONSONANTS {
+            assert_eq!(match_consonant(rom.as_bytes()), ref_consonant(rom));
+        }
+        for &(rom, _, _) in VOWELS {
+            assert_eq!(match_vowel(rom.as_bytes()), ref_vowel(rom));
+        }
+        assert_eq!(romanized_to_devanagari("Kनेपाल"), "कनेपाल");
+        assert_eq!(romanized_to_devanagari("Kshatriya"), "क्षत्रिय");
     }
 }

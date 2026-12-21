@@ -311,80 +311,136 @@ pub fn devanagari_digits_to_ascii(input: &str) -> String {
 /// Devanagari or ASCII numerals from Unicode text and resolve them to Gregorian AD dates.
 pub fn extract_bs_dates(text: &str) -> Vec<BsDateMention> {
     let mut results = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut prev_is_digit = false;
 
-    while i < len {
-        // Look for 4 consecutive digits (Devanagari or ASCII) bounded by non-digits
-        let prev_is_digit = i > 0 && is_any_digit(chars[i - 1]);
-        if !prev_is_digit && i + 4 <= len && chars[i..i + 4].iter().all(|c| is_any_digit(*c)) {
-            let start = i;
-            let year_str: String = chars[i..i + 4].iter().collect();
-            let is_dev_year = chars[i..i + 4].iter().all(|c| ('०'..='९').contains(c));
-            let year_ascii = devanagari_digits_to_ascii(&year_str);
-            if let Ok(year) = year_ascii.parse::<i32>()
-                && (1970..=2100).contains(&year)
-                && i + 4 < len
-                && matches!(chars[i + 4], '/' | '-' | '.' | '–')
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let (ch, ch_len, digit) = if b < 128 {
+            let d = if b.is_ascii_digit() {
+                Some((b - b'0', false))
+            } else {
+                None
+            };
+            (b as char, 1usize, d)
+        } else {
+            let c = text[pos..].chars().next().unwrap();
+            (c, c.len_utf8(), parse_any_digit(c))
+        };
+
+        let Some((d0, is_dev0)) = digit else {
+            prev_is_digit = false;
+            pos += ch_len;
+            continue;
+        };
+
+        if !prev_is_digit
+            && let Some((end_rel, year, month, day, ad_iso)) =
+                try_parse_bs_date_at(&text[pos..], d0, is_dev0, ch_len)
+        {
+            let raw_bs_slice = &text[pos..pos + end_rel];
+            if !results
+                .iter()
+                .any(|d: &BsDateMention| d.raw_bs == raw_bs_slice && d.ad_iso == ad_iso)
             {
-                // Avoid falsely converting modern Gregorian AD dates (e.g. "2024-07-30")
-                // unless written in Devanagari numerals or in unmistakable BS range (>= 2045).
-                if !is_dev_year && year < 2045 {
-                    i += 1;
-                    continue;
-                }
-                let sep = chars[i + 4];
-                let mut p = i + 5;
-                let m_start = p;
-                while p < len && p < m_start + 2 && is_any_digit(chars[p]) {
-                    p += 1;
-                }
-                if p > m_start && p < len && chars[p] == sep {
-                    let month_ascii =
-                        devanagari_digits_to_ascii(&chars[m_start..p].iter().collect::<String>());
-                    p += 1;
-                    let d_start = p;
-                    while p < len && p < d_start + 2 && is_any_digit(chars[p]) {
-                        p += 1;
-                    }
-                    let next_is_digit = p < len && is_any_digit(chars[p]);
-                    if p > d_start && !next_is_digit {
-                        let day_ascii = devanagari_digits_to_ascii(
-                            &chars[d_start..p].iter().collect::<String>(),
-                        );
-                        if let (Ok(month), Ok(day)) =
-                            (month_ascii.parse::<u8>(), day_ascii.parse::<u8>())
-                            && let Some(ad_iso) = bs_to_ad_iso(year, month, day)
-                        {
-                            let raw_bs: String = chars[start..p].iter().collect();
-                            if !results
-                                .iter()
-                                .any(|d: &BsDateMention| d.raw_bs == raw_bs && d.ad_iso == ad_iso)
-                            {
-                                results.push(BsDateMention {
-                                    raw_bs,
-                                    bs_year: year,
-                                    bs_month: month,
-                                    bs_day: day,
-                                    ad_iso,
-                                });
-                            }
-                            i = p;
-                            continue;
-                        }
-                    }
-                }
+                results.push(BsDateMention {
+                    raw_bs: raw_bs_slice.to_string(),
+                    bs_year: year,
+                    bs_month: month,
+                    bs_day: day,
+                    ad_iso,
+                });
             }
+            pos += end_rel;
+            prev_is_digit = true;
+            continue;
         }
-        i += 1;
+
+        let _ = ch;
+        prev_is_digit = true;
+        pos += ch_len;
     }
 
     results
 }
 
-fn is_any_digit(c: char) -> bool {
-    c.is_ascii_digit() || ('०'..='९').contains(&c)
+#[inline]
+fn parse_any_digit(c: char) -> Option<(u8, bool)> {
+    if c.is_ascii_digit() {
+        Some((c as u8 - b'0', false))
+    } else if ('०'..='९').contains(&c) {
+        Some(((c as u32 - '०' as u32) as u8, true))
+    } else {
+        None
+    }
+}
+
+fn try_parse_bs_date_at(
+    sub: &str,
+    d0: u8,
+    is_dev0: bool,
+    first_len: usize,
+) -> Option<(usize, i32, u8, u8, String)> {
+    let mut it = sub[first_len..].char_indices();
+
+    let mut year = i32::from(d0);
+    let mut is_dev_year = is_dev0;
+    for _ in 0..3 {
+        let (_, c) = it.next()?;
+        let (d, is_dev) = parse_any_digit(c)?;
+        year = year * 10 + i32::from(d);
+        is_dev_year &= is_dev;
+    }
+
+    if !(1970..=2100).contains(&year) {
+        return None;
+    }
+    // Avoid falsely converting modern Gregorian AD dates (e.g. "2024-07-30")
+    // unless written in Devanagari numerals or in unmistakable BS range (>= 2045).
+    if !is_dev_year && year < 2045 {
+        return None;
+    }
+
+    let (_, sep) = it.next()?;
+    if !matches!(sep, '/' | '-' | '.' | '–') {
+        return None;
+    }
+
+    // Parse 1-2 month digits followed by matching separator
+    let (_, c1) = it.next()?;
+    let (m1, _) = parse_any_digit(c1)?;
+    let mut month = m1;
+    let (_, next_after_m1) = it.next()?;
+    if next_after_m1 != sep {
+        let (m2, _) = parse_any_digit(next_after_m1)?;
+        month = month * 10 + m2;
+        let (_, sep2) = it.next()?;
+        if sep2 != sep {
+            return None;
+        }
+    }
+
+    // Parse 1-2 day digits not immediately followed by another digit
+    let (idx_d1, cd1) = it.next()?;
+    let (day1, _) = parse_any_digit(cd1)?;
+    let mut day = day1;
+    let mut end_rel = first_len + idx_d1 + cd1.len_utf8();
+
+    if let Some((idx_next, c_next)) = it.next()
+        && let Some((day2, _)) = parse_any_digit(c_next)
+    {
+        day = day * 10 + day2;
+        end_rel = first_len + idx_next + c_next.len_utf8();
+        if let Some((_, c_after)) = it.next()
+            && parse_any_digit(c_after).is_some()
+        {
+            return None;
+        }
+    }
+
+    let ad_iso = bs_to_ad_iso(year, month, day)?;
+    Some((end_rel, year, month, day, ad_iso))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -985,5 +1041,16 @@ mod tests {
         assert_eq!(dates[0].ad_iso, "2024-07-30");
         assert_eq!(dates[1].bs_year, 2072);
         assert_eq!(dates[1].ad_iso, "2015-09-20");
+    }
+
+    #[test]
+    fn extract_bs_dates_edge_cases() {
+        let text = "AD 2024-07-30 ignore; dev २०२०/४/५ ok; dash 2081–4–15 ok; bad 2081/04/156 skip; dup 2081/04/15 and 2081/04/15; adj 2081/04/15/2082/05/16";
+        let dates = extract_bs_dates(text);
+        assert_eq!(dates.len(), 4, "got {dates:?}");
+        assert_eq!(dates[0].raw_bs, "२०२०/४/५");
+        assert_eq!(dates[1].raw_bs, "2081–4–15");
+        assert_eq!(dates[2].raw_bs, "2081/04/15");
+        assert_eq!(dates[3].raw_bs, "2082/05/16");
     }
 }
