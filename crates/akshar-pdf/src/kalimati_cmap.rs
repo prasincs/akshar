@@ -69,7 +69,10 @@ pub struct DecodedCidRun {
 pub struct Type0CmapRepair {
     pub is_devanagari_font: bool,
     pub has_to_unicode: bool,
+    pub prefer_ttf_over_to_unicode: bool,
+    pub ascii_digits_are_devanagari: bool,
     cid_to_gid: CidToGidMap,
+    direct_cmap: HashMap<u16, char>,
     gid_to_unicode: HashMap<u16, String>,
 }
 
@@ -84,26 +87,100 @@ impl Type0CmapRepair {
     ) -> Self {
         let mut is_devanagari_font = is_devanagari_unicode_font_name(base_font);
         let mut cid_to_gid = CidToGidMap::Identity;
+        let mut direct_cmap = HashMap::new();
         let mut gid_to_unicode = HashMap::new();
+        let mut ascii_digits_are_devanagari = false;
 
         if let Some(cid_dict) = resolve_descendant_cid_font(doc, font_dict) {
             if let Some(map) = parse_cid_to_gid_map(doc, cid_dict) {
                 cid_to_gid = map;
             }
             if let Some(ttf_bytes) = extract_descendant_fontfile2(doc, cid_dict) {
-                let (map, has_dev_cov) = build_gid_to_unicode_from_ttf(&ttf_bytes);
-                if has_dev_cov {
+                let tables = build_ttf_unicode_tables(&ttf_bytes);
+                if tables.has_devanagari {
                     is_devanagari_font = true;
                 }
-                gid_to_unicode = map;
+                direct_cmap = tables.direct_cmap;
+                gid_to_unicode = tables.gid_to_unicode;
+                ascii_digits_are_devanagari = tables.ascii_digits_are_devanagari;
             }
         }
 
         Self {
             is_devanagari_font,
             has_to_unicode,
+            prefer_ttf_over_to_unicode: false,
+            ascii_digits_are_devanagari,
             cid_to_gid,
+            direct_cmap,
             gid_to_unicode,
+        }
+    }
+
+    /// Cross-check the PDF's `/ToUnicode` CMap against the embedded TTF's own direct `cmap`.
+    ///
+    /// MS Word's PDF exporter occasionally writes a non-empty, non-PUA `/ToUnicode` CMap for
+    /// subsetted Devanagari (e.g. `ABCDEE+Kalimati`) or legacy Nepali (`ABCEEE+Fontasy Himali`)
+    /// Type0 fonts that actively contradicts `/FontFile2`'s own `cmap` (mapping `त` to `" "`,
+    /// `द`/`ख` to `ि`, `य` to `र्`, `ि` to `क्ष`, or remapping ASCII digits to `"0"`).
+    /// When `>= 2` Devanagari `direct_cmap` entries (or `>= 3` ASCII digits on a non-Devanagari
+    /// Type0 font) directly contradict `/ToUnicode`, prefer the embedded TTF table first.
+    pub fn detect_poisoned_to_unicode(&mut self, to_unicode_map: &HashMap<u16, String>) {
+        if to_unicode_map.is_empty() || self.direct_cmap.is_empty() {
+            return;
+        }
+        let mut dev_contradictions = 0usize;
+        let mut ascii_digit_contradictions = 0usize;
+
+        for (&cid, mapped) in to_unicode_map {
+            if !is_healthy_to_unicode_value(mapped) {
+                continue;
+            }
+            let Some(gid) = self.cid_to_gid.map(cid) else {
+                continue;
+            };
+            let Some(&ttf_ch) = self.direct_cmap.get(&gid) else {
+                continue;
+            };
+
+            if is_devanagari(ttf_ch) {
+                let mut iter = mapped
+                    .chars()
+                    .filter(|&c| !matches!(c, '\u{200C}' | '\u{200D}'));
+                let agrees = matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
+                if !agrees {
+                    dev_contradictions += 1;
+                }
+            } else if !self.is_devanagari_font && ttf_ch.is_ascii_digit() {
+                let mut iter = mapped.chars();
+                let agrees = matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
+                if !agrees {
+                    ascii_digit_contradictions += 1;
+                }
+            }
+        }
+
+        if dev_contradictions >= 2
+            || (!self.is_devanagari_font && ascii_digit_contradictions >= 3)
+        {
+            self.prefer_ttf_over_to_unicode = true;
+        }
+    }
+
+    /// Return the CID corresponding to ASCII space (`' '`) according to the embedded TTF's
+    /// direct `cmap` when available. Used when `/ToUnicode` is poisoned (e.g. maps `त` to `" "`)
+    /// so space-width heuristics never pick a consonant's advance width.
+    pub(crate) fn space_cid(&self) -> Option<u16> {
+        let space_gid = self
+            .direct_cmap
+            .iter()
+            .find_map(|(&gid, &ch)| (ch == ' ').then_some(gid))?;
+        match &self.cid_to_gid {
+            CidToGidMap::Identity => Some(space_gid),
+            CidToGidMap::Table(entries) => entries
+                .iter()
+                .enumerate()
+                .find_map(|(cid, &gid)| (gid == space_gid).then_some(cid as u16)),
         }
     }
 
@@ -112,7 +189,8 @@ impl Type0CmapRepair {
         !self.gid_to_unicode.is_empty()
     }
 
-    /// Decode a 2-byte big-endian CID byte slice using `/ToUnicode` first, falling back to
+    /// Decode a 2-byte big-endian CID byte slice using `/ToUnicode` first (or embedded TTF first
+    /// when `prefer_ttf_over_to_unicode` detected a poisoned `/ToUnicode` CMap), falling back to
     /// embedded-TTF `CID -> GID -> Unicode` recovery for any missing/corrupted CID, and emitting
     /// `\u{FFFD}` for truly unrecoverable CIDs so they are never silently dropped.
     pub fn decode_cid_bytes(
@@ -128,15 +206,47 @@ impl Type0CmapRepair {
         for chunk in bytes.as_chunks::<2>().0 {
             let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
 
+            if self.prefer_ttf_over_to_unicode {
+                // 1. Poisoned /ToUnicode detected: trust embedded TTF (cmap + GSUB + post) first.
+                if let Some(gid) = self.cid_to_gid.map(cid)
+                    && let Some(recovered) = self.gid_to_unicode.get(&gid)
+                {
+                    if self.ascii_digits_are_devanagari {
+                        push_with_devanagari_digits(&mut run.text, recovered);
+                    } else {
+                        run.text.push_str(recovered);
+                    }
+                    let overridden = match to_unicode_map.get(&cid) {
+                        None => true,
+                        Some(mapped) => {
+                            !is_healthy_to_unicode_value(mapped)
+                                || !ttf_and_to_unicode_agree(recovered, mapped)
+                        }
+                    };
+                    if overridden {
+                        run.recovered_cids += 1;
+                    }
+                    continue;
+                }
+
+                // 2. Fallback to /ToUnicode only when embedded TTF had no mapping for this GID.
+                if let Some(mapped) = to_unicode_map.get(&cid)
+                    && is_healthy_to_unicode_value(mapped)
+                {
+                    self.push_to_unicode_value(&mut run.text, mapped);
+                    continue;
+                }
+
+                run.text.push('\u{FFFD}');
+                run.unresolved_cids += 1;
+                continue;
+            }
+
             // 1. Try existing /ToUnicode mapping if healthy (non-empty, no FFFD, no NUL, no PUA).
             if let Some(mapped) = to_unicode_map.get(&cid)
                 && is_healthy_to_unicode_value(mapped)
             {
-                if self.is_devanagari_font {
-                    push_normalized_cmap_glyph(&mut run.text, mapped);
-                } else {
-                    run.text.push_str(mapped);
-                }
+                self.push_to_unicode_value(&mut run.text, mapped);
                 continue;
             }
 
@@ -144,7 +254,11 @@ impl Type0CmapRepair {
             if let Some(gid) = self.cid_to_gid.map(cid)
                 && let Some(recovered) = self.gid_to_unicode.get(&gid)
             {
-                run.text.push_str(recovered);
+                if self.ascii_digits_are_devanagari {
+                    push_with_devanagari_digits(&mut run.text, recovered);
+                } else {
+                    run.text.push_str(recovered);
+                }
                 run.recovered_cids += 1;
                 continue;
             }
@@ -155,6 +269,22 @@ impl Type0CmapRepair {
         }
 
         run
+    }
+
+    fn push_to_unicode_value(&self, out: &mut String, mapped: &str) {
+        if self.ascii_digits_are_devanagari && mapped.bytes().any(|b| b.is_ascii_digit()) {
+            let mut remapped = String::with_capacity(mapped.len() * 3);
+            push_with_devanagari_digits(&mut remapped, mapped);
+            if self.is_devanagari_font {
+                push_normalized_cmap_glyph(out, &remapped);
+            } else {
+                out.push_str(&remapped);
+            }
+        } else if self.is_devanagari_font {
+            push_normalized_cmap_glyph(out, mapped);
+        } else {
+            out.push_str(mapped);
+        }
     }
 
     /// Compute the `CmapHealth` summary for a font given cumulative recovered/unresolved counts.
@@ -259,6 +389,92 @@ fn push_normalized_cmap_glyph(out: &mut String, val: &str) {
     out.push_str(val);
 }
 
+/// Compare a TTF-recovered glyph string (which may carry `PRE_I_MARK`/`REPH_MARK`)
+/// against a `/ToUnicode` value to detect whether the TTF overrode a contradicting entry.
+fn ttf_and_to_unicode_agree(ttf_val: &str, to_unicode_val: &str) -> bool {
+    let mut normalized = String::with_capacity(ttf_val.len() + 4);
+    for c in ttf_val.chars() {
+        if c == PRE_I_MARK {
+            normalized.push('\u{093F}');
+        } else if c == REPH_MARK {
+            normalized.push_str("\u{0930}\u{094D}");
+        } else {
+            normalized.push(c);
+        }
+    }
+    normalized == to_unicode_val
+}
+
+/// Append `s` to `out`, converting ASCII digits `0..=9` to Devanagari digits `०..=९`.
+pub(crate) fn push_with_devanagari_digits(out: &mut String, s: &str) {
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            let dev = char::from_u32('०' as u32 + (c as u32 - '0' as u32)).unwrap_or(c);
+            out.push(dev);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Detect whether a TrueType font's ASCII digit slots (`U+0030..=U+0039`) visually draw the
+/// same Devanagari numerals as its Devanagari digit slots (`U+0966..=U+096F`) — as in `Kalimati`
+/// — by comparing glyph bounding boxes directly in the embedded TTF.
+///
+/// Fonts with genuine Latin numerals at `0..=9` (like `NotoSansDevanagari`, `Mangal`, `Times`)
+/// have completely distinct glyph widths, heights, and descenders and return `false`.
+pub(crate) fn ttf_ascii_digits_are_devanagari(ttf_bytes: &[u8]) -> bool {
+    let Ok(face) = Face::parse(ttf_bytes, 0) else {
+        return false;
+    };
+    face_ascii_digits_are_devanagari(&face)
+}
+
+fn face_ascii_digits_are_devanagari(face: &Face<'_>) -> bool {
+    let mut compared = 0usize;
+    let mut matched = 0usize;
+    for d in 0u32..10 {
+        let Some(ascii_gid) = face.glyph_index(char::from_u32('0' as u32 + d).unwrap()) else {
+            continue;
+        };
+        let Some(deva_gid) = face.glyph_index(char::from_u32('०' as u32 + d).unwrap()) else {
+            continue;
+        };
+        if ascii_gid.0 == 0 || deva_gid.0 == 0 {
+            continue;
+        }
+        let (Some(ab), Some(db)) = (
+            face.glyph_bounding_box(ascii_gid),
+            face.glyph_bounding_box(deva_gid),
+        ) else {
+            continue;
+        };
+        compared += 1;
+        let aw = (ab.x_max - ab.x_min).abs() as i32;
+        let dw = (db.x_max - db.x_min).abs() as i32;
+        let ah = (ab.y_max - ab.y_min).abs() as i32;
+        let dh = (db.y_max - db.y_min).abs() as i32;
+        let w_tol = (dw / 40).max(12);
+        let h_tol = (dh / 40).max(12);
+        let y_tol = (dh / 25).max(20);
+        if (aw - dw).abs() <= w_tol
+            && (ah - dh).abs() <= h_tol
+            && (ab.y_min as i32 - db.y_min as i32).abs() <= y_tol
+            && (ab.y_max as i32 - db.y_max as i32).abs() <= y_tol
+        {
+            matched += 1;
+        }
+    }
+    compared >= 3 && matched * 2 >= compared && matched >= 3
+}
+
+struct TtfUnicodeTables {
+    direct_cmap: HashMap<u16, char>,
+    gid_to_unicode: HashMap<u16, String>,
+    has_devanagari: bool,
+    ascii_digits_are_devanagari: bool,
+}
+
 /// Build an inverse `GID -> Unicode` lookup table from an embedded TrueType (`FontFile2`) binary
 /// by combining:
 /// 1. Direct `cmap` Unicode mappings (`iMatra` `U+093F` tagged with `PRE_I_MARK` for Devanagari),
@@ -268,8 +484,18 @@ fn push_normalized_cmap_glyph(out: &mut String, val: &str) {
 ///
 /// Returns `(gid_to_unicode, has_devanagari_coverage)`.
 pub fn build_gid_to_unicode_from_ttf(ttf_bytes: &[u8]) -> (HashMap<u16, String>, bool) {
+    let tables = build_ttf_unicode_tables(ttf_bytes);
+    (tables.gid_to_unicode, tables.has_devanagari)
+}
+
+fn build_ttf_unicode_tables(ttf_bytes: &[u8]) -> TtfUnicodeTables {
     let Ok(face) = Face::parse(ttf_bytes, 0) else {
-        return (HashMap::new(), false);
+        return TtfUnicodeTables {
+            direct_cmap: HashMap::new(),
+            gid_to_unicode: HashMap::new(),
+            has_devanagari: false,
+            ascii_digits_are_devanagari: false,
+        };
     };
 
     let mut direct_cmap: HashMap<u16, char> = HashMap::new();
@@ -479,8 +705,14 @@ pub fn build_gid_to_unicode_from_ttf(ttf_bytes: &[u8]) -> (HashMap<u16, String>,
         || gid_to_unicode
             .values()
             .any(|v| contains_devanagari(v) || v.contains(PRE_I_MARK) || v.contains(REPH_MARK));
+    let ascii_digits_are_devanagari = final_has_dev && face_ascii_digits_are_devanagari(&face);
 
-    (gid_to_unicode, final_has_dev)
+    TtfUnicodeTables {
+        direct_cmap,
+        gid_to_unicode,
+        has_devanagari: final_has_dev,
+        ascii_digits_are_devanagari,
+    }
 }
 
 fn is_null_mark_glyph_name(name: &str) -> bool {
@@ -1152,11 +1384,22 @@ pub fn normalize_kalimati_devanagari(input: &str) -> String {
     // when preceded by >= 2 consonants (preserving 1-consonant words like `हेर्`, `फेर्`).
     chars = repair_word_final_matra_reph(&chars);
 
-    // Pass 6: Final cleanup of duplicate halants or double subjoined ra (`्र्र` -> `्र`).
+    // Pass 6: Final cleanup of duplicate halants, double subjoined ra (`्र्र` -> `्र`),
+    // and OpenType `ccmp`-decomposed independent vowels (`एे` -> `ऐ`, `अाे` -> `ओ`,
+    // `अाै` -> `औ`, `अा` -> `आ`).
     collapse_duplicate_halants(&mut chars);
     let mut out: String = chars.into_iter().collect();
     while out.contains("\u{094D}\u{0930}\u{094D}\u{0930}") {
         out = out.replace("\u{094D}\u{0930}\u{094D}\u{0930}", "\u{094D}\u{0930}");
+    }
+    if out.contains('\u{090F}') || out.contains('\u{0905}') {
+        out = out
+            .replace("\u{090F}\u{0947}", "\u{0910}") // ए + े -> ऐ
+            .replace("\u{0905}\u{093E}\u{0947}", "\u{0913}") // अ + ा + े -> ओ
+            .replace("\u{0905}\u{093E}\u{0948}", "\u{0914}") // अ + ा + ै -> औ
+            .replace("\u{0905}\u{094B}", "\u{0913}") // अ + ो -> ओ
+            .replace("\u{0905}\u{094C}", "\u{0914}") // अ + ौ -> औ
+            .replace("\u{0905}\u{093E}", "\u{0906}"); // अ + ा -> आ
     }
     out
 }
@@ -1263,7 +1506,11 @@ fn reorder_reph_marks(chars: &[char]) -> Vec<char> {
     let mut out = Vec::with_capacity(chars.len() + 4);
     for &c in chars {
         if c == REPH_MARK {
-            if let Some(insert_pos) = find_host_cluster_start(&out) {
+            // In Kalimati/Preeti-converted PDFs, long independent vowel `ई` (U+0908) is often
+            // encoded visually as `इ` (U+0907) + reph glyph (`REPH_MARK`), e.g. `लगाई`, `दुई`.
+            if out.last() == Some(&'\u{0907}') {
+                *out.last_mut().unwrap() = '\u{0908}';
+            } else if let Some(insert_pos) = find_host_cluster_start(&out) {
                 out.insert(insert_pos, '\u{094D}');
                 out.insert(insert_pos, '\u{0930}');
             } else {
