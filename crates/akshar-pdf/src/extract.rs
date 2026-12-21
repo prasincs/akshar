@@ -1,10 +1,11 @@
+use crate::kalimati_cmap::{Type0CmapRepair, finalize_decoded_cid_text};
 use akshar_transcode::{
     compute_font_fingerprint, contains_devanagari, lint_unicode_confidence, strip_subset_prefix,
     transcode_span,
 };
 use akshar_types::{
-    BBox, BlockStyle, BsDateMention, ConfidenceReport, FontAuditEntry, FontResolutionTier,
-    LegacyFont, extract_bs_dates,
+    BBox, BlockStyle, BsDateMention, CmapHealth, ConfidenceReport, FontAuditEntry,
+    FontResolutionTier, LegacyFont, extract_bs_dates,
 };
 use anyhow::{Context, Result};
 use lopdf::content::Content;
@@ -80,6 +81,7 @@ struct PdfFontMeta {
     cid_default_width: f32,
     /// Width of the space character (`U+0020`) in 1/1000 text-space units, if known.
     space_width_1000: Option<f32>,
+    cmap_repair: Option<Type0CmapRepair>,
 }
 
 impl PdfFontMeta {
@@ -349,6 +351,7 @@ pub fn extract_document_from_bytes(
         let font_table = collect_page_fonts(&doc, page_id);
 
         // Extract exact per-font spans from lopdf content streams
+        let mut cmap_stats: HashMap<(String, String), (usize, usize)> = HashMap::new();
         let lopdf_entries = extract_lopdf_page_spans(
             &doc,
             page_id,
@@ -358,6 +361,7 @@ pub fn extract_document_from_bytes(
             width_pt,
             height_pt,
             &font_table,
+            &mut cmap_stats,
         );
 
         // Decide whether to use lopdf spans directly or merge with pdf-extract collector spans
@@ -365,10 +369,15 @@ pub fn extract_document_from_bytes(
         let any_cid_to_unicode = font_table
             .values()
             .any(|f| f.is_type0_cid && f.has_to_unicode);
+        let any_cid_repaired = cmap_stats.values().any(|&(rec, _)| rec > 0);
+        let any_cid_unresolved = cmap_stats.values().any(|&(_, unres)| unres > 0);
         let lopdf_has_unicode = lopdf_entries
             .iter()
             .any(|(s, _)| contains_devanagari(&s.raw_text));
-        let needs_collector = !lopdf_has_unicode && (any_cid_to_unicode || lopdf_entries.is_empty());
+        let needs_collector = !lopdf_has_unicode
+            && !any_cid_repaired
+            && !any_cid_unresolved
+            && (any_cid_to_unicode || lopdf_entries.is_empty());
         let collector_spans = if needs_collector {
             let c = collector.get_or_insert_with(|| {
                 let mut dev = SpanCollectorDev::new();
@@ -382,8 +391,9 @@ pub fn extract_document_from_bytes(
             None
         };
 
-        let span_entries: Vec<(RawSpan, SpanGapHint)> = if lopdf_has_unicode {
-            lopdf_entries
+        let span_entries: Vec<(RawSpan, SpanGapHint)> =
+            if lopdf_has_unicode || any_cid_repaired || any_cid_unresolved {
+                lopdf_entries
         } else if any_cid_to_unicode
             && collector_spans.is_some_and(|cs| {
                 cs.iter().any(|s| contains_devanagari(&s.text) || !s.text.trim().is_empty())
@@ -447,11 +457,23 @@ pub fn extract_document_from_bytes(
 
         let extraction_mode = if raw_spans.is_empty() {
             "scanned_image".to_string()
+        } else if any_cid_repaired || any_cid_unresolved {
+            "unicode_cmap_repaired".to_string()
         } else if any_cid_to_unicode {
             "unicode_cmap".to_string()
         } else {
             "native_spans".to_string()
         };
+
+        // Map (raw_base_font, fingerprint) -> CmapHealth for font_audit telemetry
+        let font_repair_meta: HashMap<(String, String), &Type0CmapRepair> = font_table
+            .values()
+            .filter_map(|f| {
+                f.cmap_repair
+                    .as_ref()
+                    .map(|r| ((f.raw_base_font.clone(), f.fingerprint.clone()), r))
+            })
+            .collect();
 
         // Transcode spans and build font audit
         let mut audit_map: HashMap<(String, String), FontAuditEntry> = HashMap::new();
@@ -471,6 +493,12 @@ pub fn extract_document_from_bytes(
             );
 
             let key = (span.raw_font_name.clone(), span.font_fingerprint.clone());
+            let (recovered_cid_count, unresolved_cid_count) =
+                cmap_stats.get(&key).copied().unwrap_or((0, 0));
+            let cmap_health = font_repair_meta
+                .get(&key)
+                .map(|r| r.classify_health(recovered_cid_count, unresolved_cid_count))
+                .unwrap_or(CmapHealth::Ok);
             audit_map
                 .entry(key)
                 .and_modify(|e| e.span_count += 1)
@@ -480,6 +508,9 @@ pub fn extract_document_from_bytes(
                     resolved_font: res.font,
                     tier: res.tier,
                     span_count: 1,
+                    cmap_health,
+                    recovered_cid_count,
+                    unresolved_cid_count,
                 });
 
             transcoded_spans.push((span.clone(), unicode, res.font, res.tier, *hint));
@@ -883,6 +914,16 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
         } else {
             CidWidthMetrics::default()
         };
+        let cmap_repair = if is_type0_cid {
+            Some(Type0CmapRepair::from_type0_dict(
+                doc,
+                fdict,
+                &base_font,
+                has_to_unicode,
+            ))
+        } else {
+            None
+        };
 
         let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
         let has_simple_metrics = !is_type0_cid
@@ -910,6 +951,7 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
             cid_width_ranges: cid_metrics.ranges,
             cid_default_width: cid_metrics.default_width,
             space_width_1000: None,
+            cmap_repair,
         };
         if meta.has_width_metrics {
             meta.space_width_1000 = if meta.is_type0_cid {
@@ -1044,6 +1086,7 @@ fn extract_lopdf_page_spans(
     page_width: f32,
     page_height: f32,
     font_table: &HashMap<String, PdfFontMeta>,
+    cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
 ) -> Vec<(RawSpan, SpanGapHint)> {
     let Ok(content_bytes) = doc.get_page_content(page_id) else {
         return Vec::new();
@@ -1299,9 +1342,27 @@ fn extract_lopdf_page_spans(
                     }
                     continue;
                 }
-
                 if let Some(bytes) = raw_bytes {
-                    let raw = decode_with_font(bytes, fmeta);
+                    let mut recovered = 0usize;
+                    let mut unresolved = 0usize;
+                    let mut raw =
+                        decode_with_font_tracked(bytes, fmeta, &mut recovered, &mut unresolved);
+                    if let Some(f) = fmeta {
+                        if recovered > 0 || unresolved > 0 {
+                            let entry = cmap_stats
+                                .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
+                                .or_insert((0, 0));
+                            entry.0 += recovered;
+                            entry.1 += unresolved;
+                        }
+                        if f.is_type0_cid {
+                            let is_dev = f
+                                .cmap_repair
+                                .as_ref()
+                                .is_some_and(|r| r.is_devanagari_font);
+                            raw = finalize_decoded_cid_text(&raw, is_dev);
+                        }
+                    }
                     if !raw.trim().is_empty() {
                         let text = apply_pending_space(raw, &mut pending_space, &spans);
                         let (_idx, advance) = push_span(
@@ -1345,12 +1406,19 @@ fn extract_lopdf_page_spans(
                     let mut seen_string = false;
                     let mut body_exact_advance = Some(0.0f32);
                     let mut combined = String::new();
+                    let mut recovered = 0usize;
+                    let mut unresolved = 0usize;
 
                     for item in items {
                         match item {
                             Object::String(bytes, _) => {
                                 seen_string = true;
-                                combined.push_str(&decode_with_font(bytes, fmeta));
+                                combined.push_str(&decode_with_font_tracked(
+                                    bytes,
+                                    fmeta,
+                                    &mut recovered,
+                                    &mut unresolved,
+                                ));
                                 if let Some(acc) = body_exact_advance.as_mut() {
                                     if let Some(adv) = fmeta.and_then(|f| {
                                         f.string_advance_text_space(
@@ -1404,7 +1472,6 @@ fn extract_lopdf_page_spans(
                             _ => {}
                         }
                     }
-
                     if leading_adj_text.abs() > f32::EPSILON {
                         advance_tm(&mut tm, leading_adj_text);
                     }
@@ -1473,6 +1540,22 @@ fn extract_lopdf_page_spans(
                         continue;
                     }
 
+                    if let Some(f) = fmeta {
+                        if recovered > 0 || unresolved > 0 {
+                            let entry = cmap_stats
+                                .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
+                                .or_insert((0, 0));
+                            entry.0 += recovered;
+                            entry.1 += unresolved;
+                        }
+                        if f.is_type0_cid {
+                            let is_dev = f
+                                .cmap_repair
+                                .as_ref()
+                                .is_some_and(|r| r.is_devanagari_font);
+                            combined = finalize_decoded_cid_text(&combined, is_dev);
+                        }
+                    }
                     if !combined.trim().is_empty() {
                         let text = apply_pending_space(combined, &mut pending_space, &spans);
                         let (_idx, advance) = push_span(
@@ -1625,35 +1708,56 @@ fn push_span(
 }
 
 /// Decode PDF string bytes using the font's `/ToUnicode` CMap when present (handling both
-/// 2-byte Type0 CID glyph IDs and 1-byte simple font codes), falling back to WinAnsi/CP1252.
-fn decode_with_font(bytes: &[u8], font: Option<&PdfFontMeta>) -> String {
-    if let Some(f) = font
-        && !f.to_unicode_map.is_empty()
-    {
-        if f.is_type0_cid && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
-            let mut out = String::new();
-            for chunk in bytes.as_chunks::<2>().0 {
-                let code = u16::from_be_bytes([chunk[0], chunk[1]]);
-                if let Some(mapped) = f.to_unicode_map.get(&code) {
-                    out.push_str(mapped);
+/// 2-byte Type0 CID glyph IDs with embedded-TTF fallback recovery and 1-byte simple font codes),
+/// falling back to MacRoman or WinAnsi/CP1252.
+fn decode_with_font_tracked(
+    bytes: &[u8],
+    font: Option<&PdfFontMeta>,
+    recovered_out: &mut usize,
+    unresolved_out: &mut usize,
+) -> String {
+    if let Some(f) = font {
+        if f.is_type0_cid
+            && bytes.len() >= 2
+            && bytes.len().is_multiple_of(2)
+            && let Some(ref repair) = f.cmap_repair
+            && (!f.to_unicode_map.is_empty()
+                || repair.has_ttf_fallback()
+                || repair.is_devanagari_font)
+        {
+            let run = repair.decode_cid_bytes(bytes, &f.to_unicode_map);
+            *recovered_out += run.recovered_cids;
+            *unresolved_out += run.unresolved_cids;
+            if !run.text.is_empty() {
+                return run.text;
+            }
+        }
+        if !f.to_unicode_map.is_empty() {
+            if f.is_type0_cid && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+                let mut out = String::new();
+                for chunk in bytes.as_chunks::<2>().0 {
+                    let code = u16::from_be_bytes([chunk[0], chunk[1]]);
+                    if let Some(mapped) = f.to_unicode_map.get(&code) {
+                        out.push_str(mapped);
+                    }
                 }
-            }
-            if !out.is_empty() {
-                return out;
-            }
-        } else {
-            let mut out = String::new();
-            let mut matched = false;
-            for &b in bytes {
-                if let Some(mapped) = f.to_unicode_map.get(&(b as u16)) {
-                    out.push_str(mapped);
-                    matched = true;
-                } else {
-                    out.push(char::from(b));
+                if !out.is_empty() {
+                    return out;
                 }
-            }
-            if matched {
-                return out;
+            } else {
+                let mut out = String::new();
+                let mut matched = false;
+                for &b in bytes {
+                    if let Some(mapped) = f.to_unicode_map.get(&(b as u16)) {
+                        out.push_str(mapped);
+                        matched = true;
+                    } else {
+                        out.push(char::from(b));
+                    }
+                }
+                if matched {
+                    return out;
+                }
             }
         }
     }

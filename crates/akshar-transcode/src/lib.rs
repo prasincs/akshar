@@ -1551,6 +1551,7 @@ pub fn lint_unicode_confidence(text: &str) -> ConfidenceReport {
     }
 
     let mut pua_count = 0usize;
+    let mut unresolved_cid_count = 0usize;
     let mut has_dup_halant = false;
     let mut orphaned_matra_count = 0usize;
     let mut thrash_count = 0usize;
@@ -1565,6 +1566,9 @@ pub fn lint_unicode_confidence(text: &str) -> ConfidenceReport {
     for c in trimmed.chars() {
         if ('\u{E000}'..='\u{F8FF}').contains(&c) {
             pua_count += 1;
+        }
+        if c == '\u{FFFD}' {
+            unresolved_cid_count += 1;
         }
         if prev_any == Some('\u{094D}') && c == '\u{094D}' {
             has_dup_halant = true;
@@ -1619,6 +1623,19 @@ pub fn lint_unicode_confidence(text: &str) -> ConfidenceReport {
         issues.push(ConfidenceIssue {
             kind: ConfidenceIssueKind::UnresolvedPua,
             message: format!("Found {pua_count} unresolved PUA codepoint(s)"),
+            penalty: p,
+        });
+    }
+
+    // 1b. Unresolved Type0 CID glyphs (`\u{FFFD}`) from missing or broken `/ToUnicode` CMaps
+    if unresolved_cid_count > 0 {
+        let p = (0.35 * unresolved_cid_count as f32).min(0.75);
+        penalty += p;
+        issues.push(ConfidenceIssue {
+            kind: ConfidenceIssueKind::UnresolvedCid,
+            message: format!(
+                "Found {unresolved_cid_count} unresolved Type0 CID glyph(s) (missing or broken /ToUnicode CMap)"
+            ),
             penalty: p,
         });
     }
@@ -1806,6 +1823,16 @@ mod tests {
                 .issues
                 .iter()
                 .any(|i| i.kind == ConfidenceIssueKind::UnresolvedPua)
+        );
+
+        let bad_cid = lint_unicode_confidence("नेपाल\u{FFFD}सरकार");
+        assert!(bad_cid.needs_review);
+        assert!(bad_cid.score < 0.85);
+        assert!(
+            bad_cid
+                .issues
+                .iter()
+                .any(|i| i.kind == ConfidenceIssueKind::UnresolvedCid)
         );
     }
 }

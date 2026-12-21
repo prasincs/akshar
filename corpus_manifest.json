@@ -61,6 +61,46 @@
       "sha256": null,
       "is_gold_honeypot_doc": false,
       "notes": "Malpot land area units (रोपनी-आना-पैसा-दाम), form blanks, and scan/OCR artifacts."
+    },
+    {
+      "id": "oag-annual-audit-report-kalimati",
+      "title": "Office of the Auditor General — Annual Audit Report (महालेखापरीक्षकको वार्षिक प्रतिवेदन)",
+      "domain_tag": "rajpatra",
+      "source_url": "https://oag.gov.np/",
+      "pdf_url": "https://oag.gov.np/uploads/publications/61st-Annual-Report-Summary-2081.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Public-domain OAG annual audit report with Kalimati Type0 CIDFont subsets, audit tables, and broken/missing ToUnicode CMap stress cases."
+    },
+    {
+      "id": "mof-budget-speech-2081-82-kalimati",
+      "title": "Ministry of Finance — FY 2081/82 Budget Speech & Matching Grant Directive (आर्थिक वर्ष २०८१/८२ को बजेट वक्तव्य)",
+      "domain_tag": "nrb_directive",
+      "source_url": "https://mof.gov.np/site/publication-category/21",
+      "pdf_url": "https://mof.gov.np/uploads/document/file/Budget_Speech_2081_82.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Ministry of Finance Kalimati Unicode tables, Devanagari fiscal numerals (अर्ब/करोड), e-matra+repha conjuncts, and matching grant directive schedules."
+    },
+    {
+      "id": "parliament-national-assembly-committee-report",
+      "title": "Federal Parliament — National Assembly Committee Annual Report (राष्ट्रिय सभा समितिको वार्षिक प्रतिवेदन)",
+      "domain_tag": "civil_code",
+      "source_url": "https://na.parliament.gov.np/np/publications",
+      "pdf_url": "https://na.parliament.gov.np/uploads/attachments/national-assembly-committee-annual-report-2081.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Federal Parliament National Assembly committee annual report in Kalimati Unicode prose, statutory citations, and complex Devanagari conjuncts."
+    },
+    {
+      "id": "nepal-rajpatra-kalimati-gazette-notice",
+      "title": "Nepal Rajpatra — Modern Kalimati Unicode Gazette Notice (नेपाल राजपत्र — कालिमाटी युनिकोड सूचना)",
+      "domain_tag": "rajpatra",
+      "source_url": "https://rajpatra.dop.gov.np/",
+      "pdf_url": "https://rajpatra.dop.gov.np/welcome/book/?ref=26000",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "Modern Nepal Rajpatra gazette notice authored in Kalimati Type0 CIDFont with Devanagari ligature and ToUnicode CMap edge cases."
     }
   ]
 }
