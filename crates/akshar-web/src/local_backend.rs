@@ -7,10 +7,10 @@ use akshar_transcode::{CompiledSearchQuery, SearchOptions, unicode_to_preeti};
 use akshar_types::{
     ApiFormat, AppConfigDto, ArenaVoteRequest, ArenaVoteResponse, AvailableModelDto, BlockDto,
     DocumentDetail, DocumentSummary, DomainTag, DownloadLocalModelRequest, FetchModelsRequest,
-    FetchModelsResponse, LlmActionResponse, LocalLlamaStatus, LocalModelInfo, PageDetail,
-    PageSummary, RevisionDto, SearchHitDto, SettingsDto, StartLocalLlamaRequest, TestLlmResponse,
-    UpdateBlockRequest, UpdateDocumentMetaRequest, VerificationState, aggregate_document_fonts,
-    extract_bs_dates,
+    FetchModelsResponse, LlmActionResponse, LocalLlamaStatus, LocalModelInfo,
+    PORTABLE_STATE_SCHEMA_VERSION, PageDetail, PageSummary, PortableDocumentState, RevisionDto,
+    SearchHitDto, SettingsDto, StartLocalLlamaRequest, TestLlmResponse, UpdateBlockRequest,
+    UpdateDocumentMetaRequest, VerificationState, aggregate_document_fonts, extract_bs_dates,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -653,7 +653,11 @@ pub async fn fetch_documents(domain: Option<&str>) -> Result<Vec<DocumentSummary
     Ok(docs)
 }
 
-pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<DocumentSummary, String> {
+pub async fn upload_pdf_with_source(
+    file: web_sys::File,
+    domain_tag: &str,
+    source_url: Option<&str>,
+) -> Result<DocumentSummary, String> {
     let filename = {
         let n = file.name();
         if n.trim().is_empty() {
@@ -664,11 +668,36 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
     };
     let ab = JsFuture::from(file.array_buffer()).await.map_err(js_err)?;
     let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+    ingest_pdf_bytes_local(filename, bytes, domain_tag, source_url).await
+}
+
+async fn ingest_pdf_bytes_local(
+    filename: String,
+    bytes: Vec<u8>,
+    domain_tag: &str,
+    source_url: Option<&str>,
+) -> Result<DocumentSummary, String> {
     if !bytes.starts_with(b"%PDF-") {
-        return Err("Uploaded file is not a valid PDF (%PDF- header missing).".to_string());
+        return Err("File is not a valid PDF (%PDF- header missing).".to_string());
     }
 
     let sha256 = hex::encode(Sha256::digest(&bytes));
+    let clean_source = source_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // If a state-only document with the same SHA-256 already exists, attach the PDF cleanly
+    // so all imported edits remain intact!
+    if let Ok(all_docs) = load_all_document_details().await
+        && let Some(existing) = all_docs
+            .into_iter()
+            .find(|d| !d.document.has_pdf && d.document.sha256 == sha256)
+    {
+        return attach_pdf_bytes_to_document(&existing.document.id, bytes, clean_source.as_deref())
+            .await;
+    }
+
     let extracted = extract_document_from_bytes(&bytes, None)
         .map_err(|e| format!("In-browser PDF extraction failed: {e}"))?;
 
@@ -737,6 +766,8 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
         id: doc_id.clone(),
         filename,
         sha256,
+        source_url: clean_source,
+        has_pdf: true,
         domain_tag: DomainTag::from_str_lossy(domain_tag),
         is_gold_honeypot_doc: false,
         page_count: extracted.page_count,
@@ -787,6 +818,433 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
     done.wait().await?;
 
     Ok(summary)
+}
+
+pub async fn import_pdf_from_url(
+    url: &str,
+    domain_tag: Option<&str>,
+) -> Result<crate::api::RemotePdfImportOutcome, String> {
+    let valid_url = crate::share_state::validate_public_pdf_url(url)?;
+    let host = crate::share_state::extract_url_host(&valid_url)
+        .unwrap_or_else(|| "remote server".to_string());
+
+    // Fast path: already cached in browser IndexedDB with matching source_url
+    if let Ok(all_docs) = load_all_document_details().await
+        && let Some(existing) = all_docs
+            .into_iter()
+            .find(|d| d.document.has_pdf && d.document.source_url.as_deref() == Some(valid_url.as_str()))
+    {
+        return Ok(crate::api::RemotePdfImportOutcome::Loaded(Box::new(
+            existing.document,
+        )));
+    }
+
+    let resp = match Request::get(&valid_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(crate::api::RemotePdfImportOutcome::CorsBlocked {
+                url: valid_url,
+                host,
+                detail: e.to_string(),
+            });
+        }
+    };
+
+    if !resp.ok() {
+        return Err(format!(
+            "Remote server returned HTTP {} for {}",
+            resp.status(),
+            valid_url
+        ));
+    }
+
+    let bytes = resp
+        .binary()
+        .await
+        .map_err(|e| format!("Failed reading remote PDF bytes: {e}"))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("Remote URL did not return a valid PDF (%PDF- header missing).".to_string());
+    }
+
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    if let Ok(all_docs) = load_all_document_details().await
+        && let Some(mut existing) = all_docs.into_iter().find(|d| d.document.sha256 == sha256)
+    {
+        if !existing.document.has_pdf {
+            let updated =
+                attach_pdf_bytes_to_document(&existing.document.id, bytes, Some(&valid_url))
+                    .await?;
+            return Ok(crate::api::RemotePdfImportOutcome::Loaded(Box::new(updated)));
+        }
+        if existing.document.source_url.is_none() {
+            existing.document.source_url = Some(valid_url);
+            existing.document.updated_at = now_iso();
+            save_document_detail(&existing).await?;
+        }
+        return Ok(crate::api::RemotePdfImportOutcome::Loaded(Box::new(
+            existing.document,
+        )));
+    }
+
+    let filename = crate::share_state::derive_filename_from_url(&valid_url);
+    let summary = ingest_pdf_bytes_local(
+        filename,
+        bytes,
+        domain_tag.unwrap_or("private"),
+        Some(&valid_url),
+    )
+    .await?;
+    Ok(crate::api::RemotePdfImportOutcome::Loaded(Box::new(summary)))
+}
+
+pub async fn attach_pdf_file_to_document(
+    doc_id: &str,
+    file: web_sys::File,
+) -> Result<DocumentSummary, String> {
+    let ab = JsFuture::from(file.array_buffer()).await.map_err(js_err)?;
+    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+    attach_pdf_bytes_to_document(doc_id, bytes, None).await
+}
+
+pub async fn attach_pdf_url_to_document(
+    doc_id: &str,
+    url: &str,
+) -> Result<crate::api::RemotePdfImportOutcome, String> {
+    let valid_url = crate::share_state::validate_public_pdf_url(url)?;
+    let host = crate::share_state::extract_url_host(&valid_url)
+        .unwrap_or_else(|| "remote server".to_string());
+
+    let resp = match Request::get(&valid_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(crate::api::RemotePdfImportOutcome::CorsBlocked {
+                url: valid_url,
+                host,
+                detail: e.to_string(),
+            });
+        }
+    };
+    if !resp.ok() {
+        return Err(format!(
+            "Remote server returned HTTP {} for {}",
+            resp.status(),
+            valid_url
+        ));
+    }
+    let bytes = resp
+        .binary()
+        .await
+        .map_err(|e| format!("Failed reading remote PDF bytes: {e}"))?;
+    let updated = attach_pdf_bytes_to_document(doc_id, bytes, Some(&valid_url)).await?;
+    Ok(crate::api::RemotePdfImportOutcome::Loaded(Box::new(updated)))
+}
+
+async fn attach_pdf_bytes_to_document(
+    doc_id: &str,
+    bytes: Vec<u8>,
+    source_url: Option<&str>,
+) -> Result<DocumentSummary, String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("Attached file is not a valid PDF (%PDF- header missing).".to_string());
+    }
+    let mut detail = fetch_document(doc_id).await?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    if detail.document.sha256.trim().is_empty() {
+        detail.document.sha256 = sha256;
+    }
+    if let Some(src) = source_url.map(str::trim).filter(|s| !s.is_empty()) {
+        detail.document.source_url = Some(src.to_string());
+    }
+    detail.document.has_pdf = true;
+    detail.document.updated_at = now_iso();
+
+    let doc_json = serde_json::to_string(&detail).map_err(|e| e.to_string())?;
+    let tx = begin_tx(
+        &[STORE_DOCUMENTS, STORE_PDFS],
+        IdbTransactionMode::Readwrite,
+    )
+    .await?;
+    let done = TxWatcher::new(&tx);
+
+    tx.object_store(STORE_DOCUMENTS)
+        .map_err(js_err)?
+        .put_with_key(&JsValue::from_str(&doc_json), &JsValue::from_str(doc_id))
+        .map_err(js_err)?;
+
+    let pdf_u8 = js_sys::Uint8Array::from(bytes.as_slice());
+    tx.object_store(STORE_PDFS)
+        .map_err(js_err)?
+        .put_with_key(&pdf_u8.into(), &JsValue::from_str(doc_id))
+        .map_err(js_err)?;
+
+    done.wait().await?;
+
+    // Evict stale caches so hayro renders the newly attached PDF immediately
+    ACTIVE_PDF_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if slot.as_ref().is_some_and(|entry| entry.doc_id == doc_id) {
+            *slot = None;
+        }
+    });
+    PAGE_IMAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let keys: Vec<(String, usize)> = map
+            .keys()
+            .filter(|(did, _)| did == doc_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(url) = map.remove(&k) {
+                let _ = Url::revoke_object_url(&url);
+            }
+        }
+    });
+
+    Ok(detail.document)
+}
+
+pub async fn export_portable_state(doc_id: &str) -> Result<String, String> {
+    let detail = fetch_document(doc_id).await?;
+    let base_name = detail
+        .document
+        .filename
+        .trim_end_matches(".pdf")
+        .trim_end_matches(".PDF");
+    let portable = PortableDocumentState::from_detail(&detail, now_iso());
+    let body = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
+    let download_name = format!("{base_name}.akshar.json");
+    trigger_blob_download(
+        body.as_bytes(),
+        "application/json; charset=utf-8",
+        &download_name,
+    )?;
+    Ok(download_name)
+}
+
+pub async fn import_document_state(
+    state: &PortableDocumentState,
+    target_doc_id: Option<&str>,
+) -> Result<DocumentSummary, String> {
+    if state.schema_version == 0 || state.schema_version > PORTABLE_STATE_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported portable state schema_version {} (supported: 1..={})",
+            state.schema_version, PORTABLE_STATE_SCHEMA_VERSION
+        ));
+    }
+
+    let now = now_iso();
+    let existing = if let Some(tid) = target_doc_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fetch_document(tid).await?)
+    } else if !state.sha256.trim().is_empty() {
+        load_all_document_details()
+            .await?
+            .into_iter()
+            .find(|d| d.document.sha256 == state.sha256.trim())
+    } else {
+        None
+    };
+
+    if let Some(mut detail) = existing {
+        // Overlay edits, styles, approvals, notes, tags, status & source_url onto existing doc
+        detail.document.domain_tag = DomainTag::from_str_lossy(&state.domain_tag);
+        if !state.status.trim().is_empty() {
+            detail.document.status = state.status.trim().to_string();
+        }
+        detail.document.tags = state.tags.clone();
+        detail.document.notes = state.notes.clone();
+        if let Some(src) = state
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail.document.source_url = Some(src.to_string());
+        }
+
+        let mut pending_revs: Vec<(String, RevisionDto)> = Vec::new();
+        for p_state in &state.pages {
+            if let Some(page_detail) = detail
+                .pages
+                .iter_mut()
+                .find(|p| p.page.page_number == p_state.page_number)
+            {
+                page_detail.page.approved = p_state.approved;
+                for b_state in &p_state.blocks {
+                    if let Some(blk) = page_detail
+                        .blocks
+                        .iter_mut()
+                        .find(|b| b.block_order == b_state.block_order)
+                    {
+                        if blk.current_unicode_text != b_state.current_unicode_text {
+                            pending_revs.push((
+                                blk.id.clone(),
+                                RevisionDto {
+                                    id: new_uuid(),
+                                    block_id: blk.id.clone(),
+                                    previous_text: blk.current_unicode_text.clone(),
+                                    new_text: b_state.current_unicode_text.clone(),
+                                    font_override: None,
+                                    reason: "import_state_json".to_string(),
+                                    created_at: now.clone(),
+                                },
+                            ));
+                        }
+                        blk.current_unicode_text = b_state.current_unicode_text.clone();
+                        blk.english_text = b_state.english_text.clone();
+                        blk.style = b_state.style.clone();
+                        blk.verification_state = b_state.verification_state;
+                    }
+                }
+            }
+        }
+
+        recompute_document_stats(&mut detail);
+        save_document_detail(&detail).await?;
+
+        for (bid, rev) in pending_revs {
+            let mut revs = fetch_revisions(&bid).await.unwrap_or_default();
+            revs.insert(0, rev);
+            let revs_json = serde_json::to_string(&revs).map_err(|e| e.to_string())?;
+            let tx = begin_tx(&[STORE_REVISIONS], IdbTransactionMode::Readwrite).await?;
+            let done = TxWatcher::new(&tx);
+            tx.object_store(STORE_REVISIONS)
+                .map_err(js_err)?
+                .put_with_key(&JsValue::from_str(&revs_json), &JsValue::from_str(&bid))
+                .map_err(js_err)?;
+            done.wait().await?;
+        }
+
+        return Ok(detail.document);
+    }
+
+    // Create a new state-only editable document (has_pdf = false)
+    let doc_id = new_uuid();
+    let filename = if state.filename.trim().is_empty() {
+        "imported-state.pdf".to_string()
+    } else {
+        state.filename.trim().to_string()
+    };
+    let clean_source = state
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut font_names: Vec<String> = Vec::new();
+    let mut seen_fonts: HashSet<String> = HashSet::new();
+    let mut pages = Vec::with_capacity(state.pages.len());
+    let mut block_ids = Vec::new();
+
+    for p_state in &state.pages {
+        let page_id = new_uuid();
+        let mut blocks = Vec::with_capacity(p_state.blocks.len());
+        for b_state in &p_state.blocks {
+            if !b_state.font_name.trim().is_empty()
+                && seen_fonts.insert(b_state.font_name.clone())
+            {
+                font_names.push(b_state.font_name.clone());
+            }
+            let block_id = new_uuid();
+            block_ids.push(block_id.clone());
+            let transcoded = if b_state.transcoded_text.is_empty() {
+                b_state.current_unicode_text.clone()
+            } else {
+                b_state.transcoded_text.clone()
+            };
+            blocks.push(BlockDto {
+                id: block_id,
+                page_id: page_id.clone(),
+                block_order: b_state.block_order,
+                bbox: b_state.bbox,
+                raw_text: b_state.raw_text.clone(),
+                font_name: b_state.font_name.clone(),
+                font_fingerprint: b_state.font_fingerprint.clone(),
+                transcoded_text: transcoded,
+                vision_ocr_text: None,
+                current_unicode_text: b_state.current_unicode_text.clone(),
+                english_text: b_state.english_text.clone(),
+                confidence_score: b_state.confidence,
+                verification_state: b_state.verification_state,
+                is_honeypot: false,
+                style: b_state.style.clone(),
+            });
+        }
+        pages.push(PageDetail {
+            page: PageSummary {
+                id: page_id,
+                document_id: doc_id.clone(),
+                page_number: p_state.page_number,
+                width_pt: p_state.width_pt,
+                height_pt: p_state.height_pt,
+                extraction_mode: if p_state.extraction_mode.trim().is_empty() {
+                    "portable_state_json".to_string()
+                } else {
+                    p_state.extraction_mode.clone()
+                },
+                font_audit: p_state.font_audit.clone(),
+                approved: p_state.approved,
+            },
+            blocks,
+        });
+    }
+
+    let summary = DocumentSummary {
+        id: doc_id.clone(),
+        filename,
+        sha256: state.sha256.trim().to_string(),
+        source_url: clean_source,
+        has_pdf: false,
+        domain_tag: DomainTag::from_str_lossy(&state.domain_tag),
+        is_gold_honeypot_doc: false,
+        page_count: pages.len(),
+        status: if state.status.trim().is_empty() {
+            "ingested".to_string()
+        } else {
+            state.status.trim().to_string()
+        },
+        bs_dates: Vec::new(),
+        tags: state.tags.clone(),
+        fonts: font_names,
+        font_provenance: aggregate_document_fonts(
+            pages.iter().flat_map(|p| p.page.font_audit.iter()),
+        ),
+        notes: state.notes.clone(),
+        total_blocks: block_ids.len(),
+        verified_blocks: 0,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    let mut detail = DocumentDetail {
+        document: summary,
+        pages,
+    };
+    recompute_document_stats(&mut detail);
+
+    let doc_json = serde_json::to_string(&detail).map_err(|e| e.to_string())?;
+    let tx = begin_tx(
+        &[STORE_DOCUMENTS, STORE_BLOCK_DOC_MAP],
+        IdbTransactionMode::Readwrite,
+    )
+    .await?;
+    let done = TxWatcher::new(&tx);
+
+    tx.object_store(STORE_DOCUMENTS)
+        .map_err(js_err)?
+        .put_with_key(&JsValue::from_str(&doc_json), &JsValue::from_str(&doc_id))
+        .map_err(js_err)?;
+
+    let map_store = tx.object_store(STORE_BLOCK_DOC_MAP).map_err(js_err)?;
+    let doc_id_js = JsValue::from_str(&doc_id);
+    for bid in &block_ids {
+        map_store
+            .put_with_key(&doc_id_js, &JsValue::from_str(bid))
+            .map_err(js_err)?;
+    }
+
+    done.wait().await?;
+    Ok(detail.document)
 }
 
 pub async fn fetch_document(id: &str) -> Result<DocumentDetail, String> {
@@ -886,6 +1344,14 @@ pub async fn update_document_meta(
     }
     if let Some(ref notes) = payload.notes {
         detail.document.notes = notes.clone();
+    }
+    if let Some(ref src) = payload.source_url {
+        let trimmed = src.trim();
+        detail.document.source_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
     }
     detail.document.updated_at = now_iso();
     save_document_detail(&detail).await?;
@@ -1182,6 +1648,15 @@ pub async fn export_document(doc_id: &str, format: &str) -> Result<String, Strin
                 body.into_bytes(),
                 "application/json; charset=utf-8",
                 format!("{base_name}.json"),
+            )
+        }
+        "state-json" => {
+            let portable = PortableDocumentState::from_detail(&detail, now_iso());
+            let body = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
+            (
+                body.into_bytes(),
+                "application/json; charset=utf-8",
+                format!("{base_name}.akshar.json"),
             )
         }
         "preeti-txt" => {

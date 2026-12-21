@@ -734,6 +734,10 @@ pub struct DocumentSummary {
     pub id: String,
     pub filename: String,
     pub sha256: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub has_pdf: bool,
     pub domain_tag: DomainTag,
     pub is_gold_honeypot_doc: bool,
     pub page_count: usize,
@@ -987,6 +991,160 @@ pub struct UpdateDocumentMetaRequest {
     pub domain_tag: Option<DomainTag>,
     pub tags: Option<Vec<String>>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+}
+
+/// Request payload for `POST /api/documents/import-url` and PDF URL attachment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportUrlRequest {
+    pub url: String,
+    #[serde(default)]
+    pub domain_tag: Option<DomainTag>,
+}
+
+pub const PORTABLE_STATE_SCHEMA_VERSION: u32 = 1;
+
+pub type DocumentStatus = String;
+
+fn default_portable_schema_version() -> u32 {
+    PORTABLE_STATE_SCHEMA_VERSION
+}
+
+fn default_domain_tag_str() -> String {
+    DomainTag::Private.as_str().to_string()
+}
+
+fn default_document_status() -> DocumentStatus {
+    "ingested".to_string()
+}
+
+fn default_extraction_mode() -> String {
+    "native_spans".to_string()
+}
+
+fn default_confidence() -> f32 {
+    1.0
+}
+
+fn default_verification_state() -> VerificationState {
+    VerificationState::Unverified
+}
+
+/// Versioned portable document state (`.akshar.json`) for exporting, sharing, and overlaying
+/// edited Devanagari blocks, styles, notes, tags, and page approvals across browser & native instances.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortableDocumentState {
+    #[serde(default = "default_portable_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    pub filename: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default = "default_domain_tag_str")]
+    pub domain_tag: String,
+    #[serde(default = "default_document_status")]
+    pub status: DocumentStatus,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub pages: Vec<PortablePageState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortablePageState {
+    pub page_number: usize,
+    #[serde(default = "default_page_width")]
+    pub width_pt: f32,
+    #[serde(default = "default_page_height")]
+    pub height_pt: f32,
+    #[serde(default = "default_extraction_mode")]
+    pub extraction_mode: String,
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub font_audit: Vec<FontAuditEntry>,
+    #[serde(default)]
+    pub blocks: Vec<PortableBlockState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortableBlockState {
+    pub block_order: usize,
+    pub bbox: BBox,
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub font_name: String,
+    #[serde(default)]
+    pub font_fingerprint: String,
+    #[serde(default)]
+    pub transcoded_text: String,
+    pub current_unicode_text: String,
+    #[serde(default)]
+    pub english_text: Option<String>,
+    #[serde(default)]
+    pub style: BlockStyle,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default = "default_verification_state")]
+    pub verification_state: VerificationState,
+    #[serde(default)]
+    pub edited: bool,
+}
+
+impl PortableDocumentState {
+    /// Build a versioned `.akshar.json` snapshot from a full `DocumentDetail`.
+    pub fn from_detail(detail: &DocumentDetail, exported_at: String) -> Self {
+        let pages = detail
+            .pages
+            .iter()
+            .map(|pd| PortablePageState {
+                page_number: pd.page.page_number,
+                width_pt: pd.page.width_pt,
+                height_pt: pd.page.height_pt,
+                extraction_mode: pd.page.extraction_mode.clone(),
+                approved: pd.page.approved,
+                font_audit: pd.page.font_audit.clone(),
+                blocks: pd
+                    .blocks
+                    .iter()
+                    .map(|b| PortableBlockState {
+                        block_order: b.block_order,
+                        bbox: b.bbox,
+                        raw_text: b.raw_text.clone(),
+                        font_name: b.font_name.clone(),
+                        font_fingerprint: b.font_fingerprint.clone(),
+                        transcoded_text: b.transcoded_text.clone(),
+                        current_unicode_text: b.current_unicode_text.clone(),
+                        english_text: b.english_text.clone(),
+                        style: b.style.clone(),
+                        confidence: b.confidence_score,
+                        verification_state: b.verification_state,
+                        edited: b.current_unicode_text.trim() != b.transcoded_text.trim(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        Self {
+            schema_version: PORTABLE_STATE_SCHEMA_VERSION,
+            exported_at,
+            filename: detail.document.filename.clone(),
+            sha256: detail.document.sha256.clone(),
+            source_url: detail.document.source_url.clone(),
+            domain_tag: detail.document.domain_tag.as_str().to_string(),
+            status: detail.document.status.clone(),
+            tags: detail.document.tags.clone(),
+            notes: detail.document.notes.clone(),
+            pages,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

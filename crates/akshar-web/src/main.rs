@@ -4,6 +4,7 @@ mod issue_report;
 #[cfg(feature = "static-wasm")]
 mod local_backend;
 mod pages;
+mod share_state;
 mod vim;
 mod webmcp;
 
@@ -479,6 +480,8 @@ fn App() -> impl IntoView {
     };
 
     let router_base = detect_router_base();
+    let share_trigger = RwSignal::new(Option::<(u64, share_state::PdfShareTarget)>::None);
+    provide_context(share_trigger);
 
     view! {
         <Router base=router_base>
@@ -584,6 +587,7 @@ fn App() -> impl IntoView {
             </header>
 
             <GlobalVimChords />
+            <ShareHashHandler toast=toast trigger=share_trigger />
 
             <main id="main-content" tabindex="-1">
                 <Routes fallback=|| view! {
@@ -1485,6 +1489,366 @@ fn App() -> impl IntoView {
                 </div>
             })}
         </Router>
+    }
+}
+
+#[derive(Clone)]
+enum ShareLoadUiState {
+    Idle,
+    Loading {
+        url: String,
+        host: String,
+        page: Option<usize>,
+        block: Option<usize>,
+    },
+    CorsFallback {
+        url: String,
+        host: String,
+        detail: String,
+        page: Option<usize>,
+        block: Option<usize>,
+    },
+    Error {
+        url: String,
+        message: String,
+    },
+}
+
+fn build_doc_nav_route(doc_id: &str, page: Option<usize>, block: Option<usize>) -> String {
+    let mut query_parts = Vec::new();
+    if let Some(p) = page
+        && p >= 1
+    {
+        query_parts.push(format!("page={p}"));
+    }
+    if let Some(b) = block
+        && b >= 1
+    {
+        query_parts.push(format!("block={b}"));
+    }
+    if query_parts.is_empty() {
+        api::app_route(&format!("/doc/{doc_id}"))
+    } else {
+        api::app_route(&format!("/doc/{doc_id}?{}", query_parts.join("&")))
+    }
+}
+
+fn clear_share_hash_from_url() {
+    if let Some(win) = web_sys::window()
+        && let Ok(hash) = win.location().hash()
+        && share_state::parse_share_hash(&hash).is_some()
+        && let Ok(history) = win.history()
+    {
+        let pathname = win.location().pathname().unwrap_or_else(|_| "/".to_string());
+        let search = win.location().search().unwrap_or_default();
+        let clean = format!("{pathname}{search}");
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean));
+    }
+}
+
+#[component]
+fn ShareHashHandler(
+    toast: RwSignal<Option<String>>,
+    trigger: RwSignal<Option<(u64, share_state::PdfShareTarget)>>,
+) -> impl IntoView {
+    let navigate = use_navigate();
+    let ui_state = RwSignal::new(ShareLoadUiState::Idle);
+    let cors_dragging = RwSignal::new(false);
+    let cors_uploading = RwSignal::new(false);
+    let active_req_id = StoredValue::new_local(0u64);
+
+    let nav_for_import = navigate.clone();
+    let start_import = move |target: share_state::PdfShareTarget| {
+        let req_id = active_req_id.get_value().wrapping_add(1);
+        active_req_id.set_value(req_id);
+        let host = share_state::extract_url_host(&target.pdf_url)
+            .unwrap_or_else(|| "remote host".to_string());
+        let url_clone = target.pdf_url.clone();
+        let page = target.page;
+        let block = target.block;
+
+        ui_state.set(ShareLoadUiState::Loading {
+            url: url_clone.clone(),
+            host: host.clone(),
+            page,
+            block,
+        });
+
+        let nav = nav_for_import.clone();
+        spawn_local(async move {
+            match api::import_pdf_from_url(&url_clone, None).await {
+                Ok(api::RemotePdfImportOutcome::Loaded(doc)) => {
+                    if active_req_id.get_value() != req_id {
+                        return;
+                    }
+                    ui_state.set(ShareLoadUiState::Idle);
+                    clear_share_hash_from_url();
+                    toast.set(Some(format!("Opened shared PDF: {}", doc.filename)));
+                    let dest = build_doc_nav_route(&doc.id, page, block);
+                    nav(
+                        &dest,
+                        NavigateOptions {
+                            resolve: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(api::RemotePdfImportOutcome::CorsBlocked { url, host, detail }) => {
+                    if active_req_id.get_value() != req_id {
+                        return;
+                    }
+                    ui_state.set(ShareLoadUiState::CorsFallback {
+                        url,
+                        host,
+                        detail,
+                        page,
+                        block,
+                    });
+                }
+                Err(err) => {
+                    if active_req_id.get_value() != req_id {
+                        return;
+                    }
+                    ui_state.set(ShareLoadUiState::Error {
+                        url: url_clone,
+                        message: err,
+                    });
+                }
+            }
+        });
+    };
+
+    // Inspect initial URL hash on mount
+    {
+        let start_init = start_import.clone();
+        Effect::new(move |_| {
+            if let Some(win) = web_sys::window()
+                && let Ok(hash) = win.location().hash()
+                && let Some(target) = share_state::parse_share_hash(&hash)
+            {
+                start_init(target);
+            }
+        });
+    }
+
+    // React to programmatic "Open PDF from URL" triggers from Library/Dashboard
+    {
+        let start_trig = start_import.clone();
+        let last_seen = StoredValue::new_local(0u64);
+        Effect::new(move |_| {
+            if let Some((seq, target)) = trigger.get()
+                && seq != last_seen.get_value()
+            {
+                last_seen.set_value(seq);
+                start_trig(target);
+            }
+        });
+    }
+
+    // Listen to browser hashchange events
+    {
+        let start_hash = start_import.clone();
+        let hash_handle = window_event_listener(ev::hashchange, move |_| {
+            if let Some(win) = web_sys::window()
+                && let Ok(hash) = win.location().hash()
+                && let Some(target) = share_state::parse_share_hash(&hash)
+            {
+                start_hash(target);
+            }
+        });
+        on_cleanup(move || hash_handle.remove());
+    }
+
+    let handle_cors_file = move |file: web_sys::File,
+                                 source_url: String,
+                                 page: Option<usize>,
+                                 block: Option<usize>| {
+        cors_uploading.set(true);
+        let nav = navigate.clone();
+        spawn_local(async move {
+            match api::upload_pdf_with_source(file, "private", Some(&source_url)).await {
+                Ok(doc) => {
+                    ui_state.set(ShareLoadUiState::Idle);
+                    clear_share_hash_from_url();
+                    toast.set(Some(format!(
+                        "Loaded {} with shareable source URL attached",
+                        doc.filename
+                    )));
+                    let dest = build_doc_nav_route(&doc.id, page, block);
+                    nav(
+                        &dest,
+                        NavigateOptions {
+                            resolve: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+                Err(e) => toast.set(Some(e)),
+            }
+            cors_uploading.set(false);
+        });
+    };
+
+    view! {
+        {move || match ui_state.get() {
+            ShareLoadUiState::Idle => ().into_any(),
+            ShareLoadUiState::Loading { url, host, page, block } => view! {
+                <div class="container" style="padding-bottom: 0;">
+                    <div class="card share-banner" data-testid="share-hash-loading">
+                        <div class="row" style="justify-content: space-between; align-items: center;">
+                            <div class="row" style="gap: 0.6rem;">
+                                <span class="badge badge-blue">"🔗 Shared PDF"</span>
+                                <strong>{format!("Loading shared PDF from {host}...")}</strong>
+                                {page.map(|p| view! { <span class="badge">{format!("Page {p}")}</span> })}
+                                {block.map(|b| view! { <span class="badge">{format!("Block #{b}")}</span> })}
+                            </div>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                on:click=move |_| {
+                                    active_req_id.set_value(active_req_id.get_value().wrapping_add(1));
+                                    ui_state.set(ShareLoadUiState::Idle);
+                                }
+                            >
+                                "Cancel"
+                            </button>
+                        </div>
+                        <div class="mono" style="margin-top: 0.35rem; font-size: 0.76rem; color: var(--ink-muted); word-break: break-all;">
+                            {url}
+                        </div>
+                    </div>
+                </div>
+            }.into_any(),
+            ShareLoadUiState::CorsFallback { url, host, detail, page, block } => {
+                let url_for_drop = url.clone();
+                let url_for_pick = url.clone();
+                let handle_drop_fn = handle_cors_file.clone();
+                let handle_pick_fn = handle_cors_file.clone();
+                view! {
+                    <div class="container" style="padding-bottom: 0;">
+                        <div class="card share-cors-card" data-testid="share-cors-fallback">
+                            <div class="row" style="justify-content: space-between; align-items: flex-start; margin-bottom: 0.55rem;">
+                                <div>
+                                    <div class="row" style="gap: 0.45rem; margin-bottom: 0.25rem;">
+                                        <span class="badge badge-warn">"Browser CORS Restriction"</span>
+                                        <strong>{format!("Could not fetch PDF directly from {host}")}</strong>
+                                    </div>
+                                    <div style="font-size: 0.84rem; color: var(--ink-muted); line-height: 1.5;">
+                                        {format!(
+                                            "{host} does not send an Access-Control-Allow-Origin header, so your browser blocked direct in-browser download ({detail}). Download the file in one click and drop it below — akshar will tag it with the original source URL so sharing links still work."
+                                        )}
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    data-testid="cors-dismiss-btn"
+                                    on:click=move |_| {
+                                        ui_state.set(ShareLoadUiState::Idle);
+                                        clear_share_hash_from_url();
+                                    }
+                                >
+                                    "✕"
+                                </button>
+                            </div>
+
+                            <div class="row" style="gap: 0.55rem; margin-bottom: 0.65rem; flex-wrap: wrap;">
+                                <a
+                                    href=url.clone()
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="btn btn-primary"
+                                    data-testid="cors-download-source-btn"
+                                >
+                                    "1. Download PDF from Source ↗"
+                                </a>
+                                <label class="btn btn-emerald" style="cursor: pointer;" data-testid="cors-choose-pdf-btn">
+                                    {move || if cors_uploading.get() { "Ingesting PDF..." } else { "2. Choose Downloaded PDF" }}
+                                    <input
+                                        type="file"
+                                        accept=".pdf,application/pdf"
+                                        style="display: none;"
+                                        disabled=move || cors_uploading.get()
+                                        on:change=move |ev: web_sys::Event| {
+                                            if let Some(target) = ev.target()
+                                                && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
+                                                && let Some(files) = input.files()
+                                                && let Some(file) = files.get(0)
+                                            {
+                                                handle_pick_fn(file, url_for_pick.clone(), page, block);
+                                                input.set_value("");
+                                            }
+                                        }
+                                    />
+                                </label>
+                            </div>
+
+                            <div
+                                class=move || if cors_dragging.get() { "dropzone dragging" } else { "dropzone" }
+                                style="padding: 0.85rem; font-size: 0.84rem;"
+                                data-testid="cors-dropzone"
+                                on:dragover=move |ev: web_sys::DragEvent| {
+                                    ev.prevent_default();
+                                    cors_dragging.set(true);
+                                }
+                                on:dragleave=move |_| cors_dragging.set(false)
+                                on:drop=move |ev: web_sys::DragEvent| {
+                                    ev.prevent_default();
+                                    cors_dragging.set(false);
+                                    if let Some(dt) = ev.data_transfer()
+                                        && let Some(files) = dt.files()
+                                        && let Some(file) = files.get(0)
+                                    {
+                                        handle_drop_fn(file, url_for_drop.clone(), page, block);
+                                    }
+                                }
+                            >
+                                "Drop the downloaded PDF here to open it directly at the shared page"
+                            </div>
+
+                            <div style="margin-top: 0.55rem; font-size: 0.78rem; color: var(--ink-muted);">
+                                <strong>"Tip: "</strong>
+                                "Running "
+                                <code>"akshar serve"</code>
+                                " locally fetches remote PDFs server-side without browser CORS limits."
+                            </div>
+                        </div>
+                    </div>
+                }.into_any()
+            }
+            ShareLoadUiState::Error { url, message } => view! {
+                <div class="container" style="padding-bottom: 0;">
+                    <div class="card share-error-card" data-testid="share-hash-error">
+                        <div class="row" style="justify-content: space-between; align-items: center;">
+                            <div>
+                                <span class="badge badge-red" style="margin-right: 0.45rem;">"Shared PDF Error"</span>
+                                <span style="font-size: 0.86rem; font-weight: 600;">{message}</span>
+                            </div>
+                            <div class="row" style="gap: 0.35rem;">
+                                <a
+                                    href=url
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="btn btn-sm"
+                                >
+                                    "Open Source URL ↗"
+                                </a>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    on:click=move |_| {
+                                        ui_state.set(ShareLoadUiState::Idle);
+                                        clear_share_hash_from_url();
+                                    }
+                                >
+                                    "✕"
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            }.into_any(),
+        }}
     }
 }
 

@@ -1748,3 +1748,69 @@ table.doc-table th {
     scroll-behavior: auto !important;
   }
 }
+
+/* CyberChef-style #pdf=... Share Banner, CORS Fallback, Share Popover & State-Only Placeholder */
+.share-banner {
+  background: var(--blue-soft);
+  border-color: #93c5fd;
+  margin-bottom: 0.75rem;
+}
+
+.share-cors-card {
+  background: var(--amber-soft);
+  border: 1.5px solid #f59e0b;
+  margin-bottom: 0.75rem;
+}
+
+.share-error-card {
+  background: var(--accent-soft);
+  border: 1.5px solid #fca5a5;
+  margin-bottom: 0.75rem;
+}
+
+.url-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.8rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--border-strong);
+  max-width: 760px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.share-popover {
+  min-width: 360px;
+  max-width: 440px;
+  padding: 0.8rem 0.9rem;
+}
+
+.share-url-box {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  padding: 0.45rem 0.55rem;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  word-break: break-all;
+  max-height: 92px;
+  overflow-y: auto;
+  user-select: all;
+}
+
+.missing-pdf-card {
+  padding: 2rem 1.35rem;
+  border-radius: 10px;
+  border: 1.5px dashed rgba(148, 163, 184, 0.45);
+  background: rgba(15, 23, 42, 0.65);
+  text-align: center;
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}

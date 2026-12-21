@@ -11,9 +11,10 @@ use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
     AppConfigDto, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest, ArenaVoteResponse, BlockDto,
     DocumentDetail, DocumentSummary, DomainTag, DownloadLocalModelRequest, FetchModelsRequest,
-    FetchModelsResponse, LlmActionResponse, LocalLlamaStatus, LocalModelInfo, PageSummary,
-    RevisionDto, SearchHitDto, SettingsDto, StartLocalLlamaRequest, TestLlmResponse,
-    UpdateBlockRequest, UpdateDocumentMetaRequest, UpdatePageRequest, UpdateSettingsRequest,
+    FetchModelsResponse, ImportUrlRequest, LlmActionResponse, LocalLlamaStatus, LocalModelInfo,
+    PORTABLE_STATE_SCHEMA_VERSION, PageSummary, PortableDocumentState, RevisionDto, SearchHitDto,
+    SettingsDto, StartLocalLlamaRequest, TestLlmResponse, UpdateBlockRequest,
+    UpdateDocumentMetaRequest, UpdatePageRequest, UpdateSettingsRequest,
 };
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -83,10 +84,32 @@ impl AppState {
         domain_tag: DomainTag,
         is_gold_honeypot_doc: bool,
     ) -> anyhow::Result<DocumentSummary> {
-        let sha256 = hex::encode(Sha256::digest(bytes));
-        let pdf_filename = format!("{}-{}.pdf", Uuid::new_v4(), &sha256[..12]);
-        let pdf_path = self.data_dir.join("pdfs").join(&pdf_filename);
-        std::fs::write(&pdf_path, bytes)?;
+        self.ingest_pdf_bytes_with_source(filename, bytes, domain_tag, is_gold_honeypot_doc, None)
+    }
+
+    pub fn ingest_pdf_bytes_with_source(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        domain_tag: DomainTag,
+        is_gold_honeypot_doc: bool,
+        source_url: Option<&str>,
+    ) -> anyhow::Result<DocumentSummary> {
+        let (sha256, pdf_path) = self.store_pdf_file(bytes)?;
+
+        // If a state-only document with the same SHA-256 already exists, attach the PDF cleanly
+        // so all imported edits and page approvals are preserved.
+        if let Some(existing) = self.db.find_document_by_sha256(&sha256)?
+            && !existing.has_pdf
+            && let Some(attached) = self.db.attach_pdf_to_document(
+                &existing.id,
+                pdf_path.to_string_lossy().as_ref(),
+                &sha256,
+                source_url,
+            )?
+        {
+            return Ok(attached);
+        }
 
         let learned_fps = self.db.load_verified_fingerprints().unwrap_or_default();
         let extracted = extract_document_from_bytes(
@@ -98,14 +121,23 @@ impl AppState {
             },
         )?;
 
-        self.db.insert_extracted_document(
+        self.db.insert_extracted_document_with_source(
             filename,
             &sha256,
             domain_tag,
             is_gold_honeypot_doc,
             pdf_path.to_string_lossy().as_ref(),
+            source_url,
             &extracted,
         )
+    }
+
+    pub fn store_pdf_file(&self, bytes: &[u8]) -> anyhow::Result<(String, PathBuf)> {
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        let pdf_filename = format!("{}-{}.pdf", Uuid::new_v4(), &sha256[..12]);
+        let pdf_path = self.data_dir.join("pdfs").join(&pdf_filename);
+        std::fs::write(&pdf_path, bytes)?;
+        Ok((sha256, pdf_path))
     }
 }
 
@@ -120,7 +152,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/local-models/start", post(start_local_llama))
         .route("/api/local-models/stop", post(stop_local_llama))
         .route("/api/documents", get(list_documents).post(upload_document))
+        .route("/api/documents/import-url", post(import_document_from_url))
+        .route("/api/documents/import-state", post(import_document_state))
         .route("/api/documents/{id}", get(get_document).patch(patch_document))
+        .route("/api/documents/{id}/state.json", get(export_document_state))
+        .route("/api/documents/{id}/attach-pdf", post(attach_document_pdf))
+        .route(
+            "/api/documents/{id}/attach-pdf-url",
+            post(attach_document_pdf_url),
+        )
         .route("/api/documents/{id}/pages/{page_num}", patch(patch_page))
         .route("/api/documents/{id}/pages/{page_num}/image", get(get_page_image))
         .route("/api/documents/{id}/export", get(export_document))
@@ -300,6 +340,7 @@ async fn upload_document(
     let mut filename = "document.pdf".to_string();
     let mut pdf_bytes: Option<Vec<u8>> = None;
     let mut domain_tag = DomainTag::Private;
+    let mut source_url: Option<String> = None;
 
     while let Some(field) = multipart
         .next_field()
@@ -307,19 +348,31 @@ async fn upload_document(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("multipart error: {e}")))?
     {
         let name = field.name().unwrap_or("").to_string();
-        if name == "file" {
-            if let Some(fname) = field.file_name() {
-                filename = fname.to_string();
+        match name.as_str() {
+            "file" => {
+                if let Some(fname) = field.file_name() {
+                    filename = fname.to_string();
+                }
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to read upload: {e}")))?;
+                pdf_bytes = Some(data.to_vec());
             }
-            let data = field
-                .bytes()
-                .await
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to read upload: {e}")))?;
-            pdf_bytes = Some(data.to_vec());
-        } else if name == "domain_tag"
-            && let Ok(val) = field.text().await
-        {
-            domain_tag = DomainTag::from_str_lossy(&val);
+            "domain_tag" => {
+                if let Ok(val) = field.text().await {
+                    domain_tag = DomainTag::from_str_lossy(&val);
+                }
+            }
+            "source_url" => {
+                if let Ok(val) = field.text().await {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        source_url = Some(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -333,9 +386,415 @@ async fn upload_document(
     }
 
     let summary = state
-        .ingest_pdf_bytes(&filename, &bytes, domain_tag, false)
+        .ingest_pdf_bytes_with_source(&filename, &bytes, domain_tag, false, source_url.as_deref())
         .map_err(internal_err)?;
     Ok((StatusCode::CREATED, Json(summary)))
+}
+
+const MAX_REMOTE_PDF_BYTES: usize = 50 * 1024 * 1024;
+const MAX_REMOTE_REDIRECTS: usize = 5;
+
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let is_reserved = o[0] >= 240;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_unicast_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_unicast_link_local
+        }
+    }
+}
+
+fn derive_filename_from_remote_url(url: &reqwest::Url) -> String {
+    if let Some(segments) = url.path_segments()
+        && let Some(last) = segments.rev().find(|s| !s.trim().is_empty())
+    {
+        let cleaned: String = last
+            .chars()
+            .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+            .collect();
+        let trimmed = cleaned.trim().trim_matches('.');
+        if !trimmed.is_empty() {
+            return if trimmed.to_ascii_lowercase().ends_with(".pdf") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.pdf")
+            };
+        }
+    }
+    "document.pdf".to_string()
+}
+
+/// Download a remote PDF over `http://` or `https://` with SSRF protection (blocking private,
+/// loopback, link-local, CGNAT, and reserved IP ranges on every hop), redirect cap, 50 MB size
+/// limit, and `%PDF-` magic header validation.
+async fn fetch_remote_pdf_ssrf_safe(raw_url: &str) -> Result<(String, Vec<u8>, String), (StatusCode, String)> {
+    let mut current_url = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid URL: {e}")))?;
+
+    for _hop in 0..=MAX_REMOTE_REDIRECTS {
+        let scheme = current_url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Only http:// and https:// URLs are allowed.".to_string(),
+            ));
+        }
+        if !current_url.username().is_empty() || current_url.password().is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "URLs with embedded credentials are not allowed.".to_string(),
+            ));
+        }
+        let host = current_url
+            .host_str()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "URL is missing a host.".to_string()))?
+            .to_string();
+        let port = current_url
+            .port_or_known_default()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "URL is missing a port.".to_string()))?;
+
+        // Resolve DNS and block any private/loopback/link-local addresses (SSRF protection)
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to resolve host `{host}`: {e}"),
+                )
+            })?
+            .collect();
+
+        if resolved.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Host `{host}` resolved to no IP addresses."),
+            ));
+        }
+        for addr in &resolved {
+            if is_blocked_ip(addr.ip()) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Blocked remote URL: host `{host}` resolves to private/loopback/link-local address."
+                    ),
+                ));
+            }
+        }
+        let pinned_addr = resolved[0];
+
+        let client = reqwest::Client::builder()
+            .user_agent("akshar/0.1 (pure-rust nepali pdf workbench)")
+            .timeout(std::time::Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(&host, pinned_addr)
+            .build()
+            .map_err(internal_err)?;
+
+        let mut resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to fetch remote PDF: {e}")))?;
+
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "Remote server returned redirect without Location header.".to_string(),
+                    )
+                })?;
+            current_url = current_url
+                .join(loc)
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid redirect URL: {e}")))?;
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Remote server returned HTTP {} for {}",
+                    resp.status(),
+                    current_url
+                ),
+            ));
+        }
+
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_REMOTE_PDF_BYTES
+        {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Remote PDF exceeds maximum allowed size of {} MB.",
+                    MAX_REMOTE_PDF_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reading remote PDF stream: {e}")))?
+        {
+            if bytes.len() + chunk.len() > MAX_REMOTE_PDF_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Remote PDF exceeds maximum allowed size of {} MB.",
+                        MAX_REMOTE_PDF_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if !bytes.starts_with(b"%PDF-") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Remote URL did not return a valid PDF (%PDF- header missing).".to_string(),
+            ));
+        }
+
+        let filename = derive_filename_from_remote_url(&current_url);
+        return Ok((filename, bytes, current_url.to_string()));
+    }
+
+    Err((
+        StatusCode::BAD_GATEWAY,
+        "Too many redirects while fetching remote PDF.".to_string(),
+    ))
+}
+
+async fn import_document_from_url(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ImportUrlRequest>,
+) -> Result<(StatusCode, Json<DocumentSummary>), (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+
+    let trimmed_url = req.url.trim();
+    if let Some(existing) = state
+        .db
+        .find_document_by_source_url(trimmed_url)
+        .map_err(internal_err)?
+        && existing.has_pdf
+    {
+        return Ok((StatusCode::OK, Json(existing)));
+    }
+
+    let (filename, bytes, final_url) = fetch_remote_pdf_ssrf_safe(trimmed_url).await?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+
+    if let Some(existing) = state
+        .db
+        .find_document_by_sha256(&sha256)
+        .map_err(internal_err)?
+    {
+        if !existing.has_pdf {
+            let (_, pdf_path) = state.store_pdf_file(&bytes).map_err(internal_err)?;
+            let updated = state
+                .db
+                .attach_pdf_to_document(
+                    &existing.id,
+                    pdf_path.to_string_lossy().as_ref(),
+                    &sha256,
+                    Some(&final_url),
+                )
+                .map_err(internal_err)?
+                .unwrap_or(existing);
+            return Ok((StatusCode::OK, Json(updated)));
+        }
+        if existing.source_url.is_none()
+            && let Some(updated) = state
+                .db
+                .set_document_source_url(&existing.id, Some(&final_url))
+                .map_err(internal_err)?
+        {
+            return Ok((StatusCode::OK, Json(updated)));
+        }
+        return Ok((StatusCode::OK, Json(existing)));
+    }
+
+    let domain = req.domain_tag.unwrap_or(DomainTag::Private);
+    let summary = state
+        .ingest_pdf_bytes_with_source(&filename, &bytes, domain, false, Some(&final_url))
+        .map_err(internal_err)?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn export_document_state(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let portable = state
+        .db
+        .export_portable_state(&id)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "document not found".to_string()))?;
+
+    let base_name = portable
+        .filename
+        .trim_end_matches(".pdf")
+        .trim_end_matches(".PDF");
+    let body = serde_json::to_string_pretty(&portable).map_err(internal_err)?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/json; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                safe_content_disposition(base_name, ".akshar.json"),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ImportStateQuery {
+    target_doc_id: Option<String>,
+}
+
+async fn import_document_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ImportStateQuery>,
+    Json(payload): Json<PortableDocumentState>,
+) -> Result<(StatusCode, Json<DocumentSummary>), (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    if payload.schema_version == 0 || payload.schema_version > PORTABLE_STATE_SCHEMA_VERSION {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unsupported schema_version {} (expected 1)",
+                payload.schema_version
+            ),
+        ));
+    }
+    let summary = state
+        .db
+        .import_portable_state(&payload, q.target_doc_id.as_deref())
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("not found") {
+                (StatusCode::NOT_FOUND, msg)
+            } else {
+                (StatusCode::BAD_REQUEST, msg)
+            }
+        })?;
+    Ok((StatusCode::OK, Json(summary)))
+}
+
+async fn attach_document_pdf(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    mut multipart: Multipart,
+) -> Result<Json<DocumentSummary>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let mut pdf_bytes: Option<Vec<u8>> = None;
+    let mut source_url: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("multipart error: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to read upload: {e}")))?;
+                pdf_bytes = Some(data.to_vec());
+            }
+            "source_url" => {
+                if let Ok(val) = field.text().await {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        source_url = Some(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = pdf_bytes
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `file` multipart field".to_string()))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "uploaded file is not a valid PDF".to_string(),
+        ));
+    }
+
+    let (sha256, pdf_path) = state.store_pdf_file(&bytes).map_err(internal_err)?;
+    let updated = state
+        .db
+        .attach_pdf_to_document(
+            &id,
+            pdf_path.to_string_lossy().as_ref(),
+            &sha256,
+            source_url.as_deref(),
+        )
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "document not found".to_string()))?;
+    Ok(Json(updated))
+}
+
+async fn attach_document_pdf_url(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ImportUrlRequest>,
+) -> Result<Json<DocumentSummary>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let (_filename, bytes, final_url) = fetch_remote_pdf_ssrf_safe(req.url.trim()).await?;
+    let (sha256, pdf_path) = state.store_pdf_file(&bytes).map_err(internal_err)?;
+    let updated = state
+        .db
+        .attach_pdf_to_document(
+            &id,
+            pdf_path.to_string_lossy().as_ref(),
+            &sha256,
+            Some(&final_url),
+        )
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "document not found".to_string()))?;
+    Ok(Json(updated))
 }
 
 async fn get_document(
@@ -398,6 +857,12 @@ async fn get_page_image(
         .get_document_pdf_path(&id)
         .map_err(internal_err)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "document not found".to_string()))?;
+    if pdf_path.trim().is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "source PDF not attached yet".to_string(),
+        ));
+    }
 
     let pdf_bytes = std::fs::read(&pdf_path).map_err(internal_err)?;
     let png = tokio::task::spawn_blocking(move || render_page_png(&pdf_bytes, page_num, 150.0))
@@ -427,6 +892,12 @@ async fn get_block_crop(
         .get_block_crop_context(&block_id)
         .map_err(internal_err)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "block not found".to_string()))?;
+    if pdf_path.trim().is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "source PDF not attached yet".to_string(),
+        ));
+    }
 
     let pdf_bytes = std::fs::read(&pdf_path).map_err(internal_err)?;
     let png = tokio::task::spawn_blocking(move || {
@@ -526,6 +997,12 @@ async fn export_document(
                 .get_document_pdf_path(&id)
                 .map_err(internal_err)?
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "source PDF not found".to_string()))?;
+            if pdf_path.trim().is_empty() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "source PDF not attached yet — attach the original PDF first".to_string(),
+                ));
+            }
             let source_pdf_bytes = std::fs::read(&pdf_path).map_err(internal_err)?;
             let blocks: Vec<ExportPdfBlock> = detail
                 .pages
@@ -689,6 +1166,12 @@ async fn block_vision_ocr(
         .get_block_crop_context(&block_id)
         .map_err(internal_err)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "block not found".to_string()))?;
+    if pdf_path.trim().is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "source PDF not attached yet".to_string(),
+        ));
+    }
 
     let pdf_bytes = std::fs::read(&pdf_path).map_err(internal_err)?;
     let crop_png = tokio::task::spawn_blocking(move || {

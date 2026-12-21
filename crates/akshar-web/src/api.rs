@@ -2,15 +2,27 @@ use akshar_transcode::SearchOptions;
 use akshar_types::{
     AppConfigDto, ArenaVoteRequest, ArenaVoteResponse, BlockDto, DocumentDetail, DocumentSummary,
     DownloadLocalModelRequest, FetchModelsRequest, FetchModelsResponse, LlmActionResponse,
-    LocalLlamaStatus, LocalModelInfo, PageSummary, RevisionDto, SearchHitDto, SettingsDto,
-    StartLocalLlamaRequest, TestLlmResponse, UpdateBlockRequest, UpdateDocumentMetaRequest,
-    UpdateSettingsRequest,
+    LocalLlamaStatus, LocalModelInfo, PageSummary, PortableDocumentState, RevisionDto,
+    SearchHitDto, SettingsDto, StartLocalLlamaRequest, TestLlmResponse, UpdateBlockRequest,
+    UpdateDocumentMetaRequest, UpdateSettingsRequest,
 };
 #[cfg(not(feature = "static-wasm"))]
-use akshar_types::UpdatePageRequest;
+use akshar_types::{DomainTag, ImportUrlRequest, UpdatePageRequest};
 #[cfg(not(feature = "static-wasm"))]
 use gloo_net::http::Request;
 use wasm_bindgen::JsCast;
+
+/// Outcome of attempting to load a remote PDF by URL (handles browser CORS blocks gracefully in static-wasm mode).
+#[derive(Debug, Clone)]
+pub enum RemotePdfImportOutcome {
+    Loaded(Box<DocumentSummary>),
+    #[cfg_attr(not(feature = "static-wasm"), allow(dead_code))]
+    CorsBlocked {
+        url: String,
+        host: String,
+        detail: String,
+    },
+}
 
 pub const IS_STATIC_WASM: bool = cfg!(feature = "static-wasm");
 
@@ -142,9 +154,17 @@ pub async fn fetch_documents(domain: Option<&str>) -> Result<Vec<DocumentSummary
 }
 
 pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<DocumentSummary, String> {
+    upload_pdf_with_source(file, domain_tag, None).await
+}
+
+pub async fn upload_pdf_with_source(
+    file: web_sys::File,
+    domain_tag: &str,
+    source_url: Option<&str>,
+) -> Result<DocumentSummary, String> {
     #[cfg(feature = "static-wasm")]
     {
-        crate::local_backend::upload_pdf(file, domain_tag).await
+        crate::local_backend::upload_pdf_with_source(file, domain_tag, source_url).await
     }
     #[cfg(not(feature = "static-wasm"))]
     {
@@ -153,6 +173,10 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
             .map_err(|e| format!("{e:?}"))?;
         form.append_with_str("domain_tag", domain_tag)
             .map_err(|e| format!("{e:?}"))?;
+        if let Some(src) = source_url.map(str::trim).filter(|s| !s.is_empty()) {
+            form.append_with_str("source_url", src)
+                .map_err(|e| format!("{e:?}"))?;
+        }
 
         let req = with_auth(Request::post("/api/documents"))
             .body(form)
@@ -166,6 +190,181 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
             .await
             .map_err(|e| e.to_string())
     }
+}
+
+pub async fn import_pdf_from_url(
+    url: &str,
+    domain_tag: Option<&str>,
+) -> Result<RemotePdfImportOutcome, String> {
+    let valid_url = crate::share_state::validate_public_pdf_url(url)?;
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::import_pdf_from_url(&valid_url, domain_tag).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let payload = ImportUrlRequest {
+            url: valid_url,
+            domain_tag: domain_tag.map(DomainTag::from_str_lossy),
+        };
+        let resp = with_auth(Request::post("/api/documents/import-url"))
+            .json(&payload)
+            .map_err(|e| e.to_string())?
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.ok() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("URL import failed ({}): {body}", resp.status()));
+        }
+        let doc = resp
+            .json::<DocumentSummary>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(RemotePdfImportOutcome::Loaded(Box::new(doc)))
+    }
+}
+
+pub async fn export_portable_state(doc_id: &str) -> Result<String, String> {
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::export_portable_state(doc_id).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let url = format!("/api/documents/{doc_id}/state.json");
+        let win = web_sys::window().ok_or_else(|| "Browser window unavailable".to_string())?;
+        let doc = win
+            .document()
+            .ok_or_else(|| "Browser document unavailable".to_string())?;
+        let anchor: web_sys::HtmlAnchorElement = doc
+            .create_element("a")
+            .map_err(|e| format!("{e:?}"))?
+            .dyn_into()
+            .map_err(|_| "Unexpected anchor element".to_string())?;
+        anchor.set_href(&url);
+        anchor.set_download("");
+        let _ = anchor.set_attribute("style", "display: none;");
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&anchor);
+            anchor.click();
+            let _ = body.remove_child(&anchor);
+        } else {
+            anchor.click();
+        }
+        Ok("state.akshar.json".to_string())
+    }
+}
+
+pub async fn import_portable_state(
+    state: &PortableDocumentState,
+    target_doc_id: Option<&str>,
+) -> Result<DocumentSummary, String> {
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::import_document_state(state, target_doc_id).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let url = match target_doc_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => format!(
+                "/api/documents/import-state?target_doc_id={}",
+                crate::share_state::percent_encode_uri_component(tid)
+            ),
+            None => "/api/documents/import-state".to_string(),
+        };
+        let resp = with_auth(Request::post(&url))
+            .json(state)
+            .map_err(|e| e.to_string())?
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.ok() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("State import failed ({}): {body}", resp.status()));
+        }
+        resp.json::<DocumentSummary>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub async fn attach_pdf_file_to_document(
+    doc_id: &str,
+    file: web_sys::File,
+) -> Result<DocumentSummary, String> {
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::attach_pdf_file_to_document(doc_id, file).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let form = web_sys::FormData::new().map_err(|e| format!("{e:?}"))?;
+        form.append_with_blob_and_filename("file", &file, &file.name())
+            .map_err(|e| format!("{e:?}"))?;
+        let req = with_auth(Request::post(&format!("/api/documents/{doc_id}/attach-pdf")))
+            .body(form)
+            .map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if !resp.ok() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Attach PDF failed ({}): {body}", resp.status()));
+        }
+        resp.json::<DocumentSummary>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub async fn attach_pdf_url_to_document(
+    doc_id: &str,
+    url: &str,
+) -> Result<RemotePdfImportOutcome, String> {
+    let valid_url = crate::share_state::validate_public_pdf_url(url)?;
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::attach_pdf_url_to_document(doc_id, &valid_url).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let payload = ImportUrlRequest {
+            url: valid_url,
+            domain_tag: None,
+        };
+        let resp = with_auth(Request::post(&format!(
+            "/api/documents/{doc_id}/attach-pdf-url"
+        )))
+        .json(&payload)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+        if !resp.ok() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Fetch source PDF failed ({}): {body}",
+                resp.status()
+            ));
+        }
+        let doc = resp
+            .json::<DocumentSummary>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(RemotePdfImportOutcome::Loaded(Box::new(doc)))
+    }
+}
+
+pub fn current_app_base_url() -> String {
+    if let Some(win) = web_sys::window()
+        && let Ok(origin) = win.location().origin()
+    {
+        let base = app_base_path();
+        if base.is_empty() {
+            return format!("{origin}/");
+        }
+        return format!("{origin}{base}/");
+    }
+    crate::share_state::PUBLIC_PLAYGROUND_BASE_URL.to_string()
 }
 
 pub async fn fetch_document(id: &str) -> Result<DocumentDetail, String> {

@@ -1,10 +1,11 @@
 use crate::a11y;
 use crate::api;
+use crate::share_state;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::{SearchOptions, resolve_font, romanized_to_devanagari};
 use akshar_types::{
     AppConfigDto, CmapHealth, DocumentFontInfo, DocumentSummary, DomainTag, FontEncodingKind,
-    SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
+    PortableDocumentState, SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -13,6 +14,7 @@ use leptos_router::NavigateOptions;
 use leptos_router::components::A;
 use leptos_router::hooks::use_navigate;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 #[component]
 pub fn DashboardPage(
@@ -40,9 +42,14 @@ pub fn DashboardPage(
     let selected_doc_idx = RwSignal::new(0usize);
     let dash_vim_prefix = RwSignal::new(VimPrefixState::default());
     let dash_prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
+    let state_input_ref = NodeRef::<leptos::html::Input>::new();
+    let url_input = RwSignal::new(String::new());
+    let url_trigger_seq = StoredValue::new_local(0u64);
+    let share_trigger = use_context::<RwSignal<Option<(u64, share_state::PdfShareTarget)>>>();
     let navigate = use_navigate();
 
     // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
+    let nav_for_keys = navigate.clone();
     let dash_key_handle = window_event_listener(ev::keydown, move |ev| {
         if a11y::is_any_dialog_open() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
@@ -146,7 +153,7 @@ pub fn DashboardPage(
                 let idx = selected_doc_idx.get_untracked().min(docs.len().saturating_sub(1));
                 if let Some(doc) = docs.get(idx) {
                     ev.prevent_default();
-                    navigate(
+                    nav_for_keys(
                         &api::app_route(&format!("/doc/{}", doc.id)),
                         NavigateOptions {
                             resolve: false,
@@ -187,7 +194,53 @@ pub fn DashboardPage(
         reload_docs(d);
     });
 
+    let nav_for_state = navigate.clone();
     let handle_file_upload = move |file: web_sys::File| {
+        let lower_name = file.name().to_ascii_lowercase();
+        let nav = nav_for_state.clone();
+        if lower_name.ends_with(".akshar.json") || lower_name.ends_with(".json") {
+            uploading.set(true);
+            spawn_local(async move {
+                let text_res = JsFuture::from(file.text())
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string());
+                match text_res {
+                    Some(raw_json) => match serde_json::from_str::<PortableDocumentState>(&raw_json)
+                    {
+                        Ok(state) => match api::import_portable_state(&state, None).await {
+                            Ok(doc) => {
+                                toast.set(Some(if doc.has_pdf {
+                                    format!(
+                                        "Overlaid edited state onto {} (PDF preserved)",
+                                        doc.filename
+                                    )
+                                } else {
+                                    format!(
+                                        "Loaded edited state for {} (attach matching PDF to view scan)",
+                                        doc.filename
+                                    )
+                                }));
+                                reload_docs(domain_filter.get_untracked());
+                                nav(
+                                    &api::app_route(&format!("/doc/{}", doc.id)),
+                                    NavigateOptions {
+                                        resolve: false,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            Err(e) => toast.set(Some(format!("State import failed: {e}"))),
+                        },
+                        Err(e) => toast.set(Some(format!("Invalid .akshar.json file: {e}"))),
+                    },
+                    None => toast.set(Some("Could not read JSON file contents.".to_string())),
+                }
+                uploading.set(false);
+            });
+            return;
+        }
+
         let domain = upload_domain.get_untracked();
         uploading.set(true);
         spawn_local(async move {
@@ -205,13 +258,52 @@ pub fn DashboardPage(
         });
     };
 
+    let on_open_url_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        let raw = url_input.get_untracked();
+        match share_state::validate_public_pdf_url(&raw) {
+            Ok(valid_url) => {
+                url_input.set(String::new());
+                if let Some(trig) = share_trigger {
+                    let seq = url_trigger_seq.get_value().wrapping_add(1);
+                    url_trigger_seq.set_value(seq);
+                    trig.set(Some((
+                        seq,
+                        share_state::PdfShareTarget {
+                            pdf_url: valid_url,
+                            page: None,
+                            block: None,
+                        },
+                    )));
+                } else if let Some(win) = web_sys::window() {
+                    let hash = share_state::build_share_hash(&valid_url, None, None);
+                    let _ = win.location().set_hash(&hash);
+                }
+            }
+            Err(e) => toast.set(Some(e)),
+        }
+    };
+
+    let handle_file_for_input = handle_file_upload.clone();
     let on_file_input = move |ev: web_sys::Event| {
         if let Some(target) = ev.target()
             && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
             && let Some(files) = input.files()
             && let Some(file) = files.get(0)
         {
-            handle_file_upload(file);
+            handle_file_for_input(file);
+            input.set_value("");
+        }
+    };
+
+    let handle_file_for_state = handle_file_upload.clone();
+    let on_state_file_input = move |ev: web_sys::Event| {
+        if let Some(target) = ev.target()
+            && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
+            && let Some(files) = input.files()
+            && let Some(file) = files.get(0)
+        {
+            handle_file_for_state(file);
             input.set_value("");
         }
     };
@@ -506,8 +598,12 @@ pub fn DashboardPage(
                 </Show>
             </div>
 
-            // Upload dropzone (Private mode) or Public Corpus lock notice
-            {move || {
+            // Upload dropzone + Open PDF from URL + Import State JSON (Private mode) or Public Corpus lock notice
+            {
+                let on_file_input = on_file_input.clone();
+                let on_state_file_input = on_state_file_input.clone();
+                let on_drop = on_drop.clone();
+                move || {
                 let is_public = app_config.get().public_corpus;
                 if is_public {
                     view! {
@@ -523,6 +619,9 @@ pub fn DashboardPage(
                         </div>
                     }.into_any()
                 } else {
+                    let on_file_input = on_file_input.clone();
+                    let on_state_file_input = on_state_file_input.clone();
+                    let on_drop = on_drop.clone();
                     view! {
                         <div
                             class=move || if dragging.get() { "dropzone dragging" } else { "dropzone" }
@@ -575,7 +674,7 @@ pub fn DashboardPage(
                                 {move || if uploading.get() {
                                     "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
                                 } else {
-                                    "Drop a Nepali PDF here or click to upload"
+                                    "Drop a Nepali PDF or .akshar.json state file here, or paste a public PDF URL"
                                 }}
                             </div>
                             <div class="row" style="justify-content: center; margin-top: 0.5rem;">
@@ -617,7 +716,52 @@ pub fn DashboardPage(
                                     disabled=move || uploading.get()
                                     on:change=on_file_input
                                 />
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    data-testid="import-state-btn"
+                                    title="Import or overlay an exported .akshar.json state file"
+                                    disabled=move || uploading.get()
+                                    on:click=move |ev: web_sys::MouseEvent| {
+                                        ev.stop_propagation();
+                                        if let Some(inp) = state_input_ref.get() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
+                                    "Import State (.akshar.json)"
+                                </button>
+                                <input
+                                    node_ref=state_input_ref
+                                    type="file"
+                                    accept=".json,.akshar.json,application/json"
+                                    aria-label="Import .akshar.json state file"
+                                    tabindex="-1"
+                                    class="sr-only"
+                                    disabled=move || uploading.get()
+                                    on:change=on_state_file_input
+                                />
                             </div>
+
+                            <form on:submit=on_open_url_submit class="url-import-bar">
+                                <input
+                                    type="url"
+                                    class="input mono"
+                                    style="flex: 1; min-width: 240px; font-size: 0.84rem; padding: 0.42rem 0.65rem;"
+                                    data-testid="import-url-input"
+                                    placeholder="Paste a public PDF URL (e.g. https://www.moljpa.gov.np/public/uploads/...pdf)"
+                                    prop:value=move || url_input.get()
+                                    on:input=move |ev| url_input.set(api::event_target_value(&ev))
+                                />
+                                <button
+                                    type="submit"
+                                    class="btn btn-sm btn-emerald"
+                                    data-testid="import-url-btn"
+                                    disabled=move || uploading.get() || url_input.get().trim().is_empty()
+                                >
+                                    "🔗 Open PDF from URL"
+                                </button>
+                            </form>
                         </div>
                     }.into_any()
                 }
@@ -764,6 +908,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: None,
                 notes: None,
+                source_url: None,
             },
             "Document renamed",
         );
@@ -783,6 +928,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: None,
                 notes: Some(note),
+                source_url: None,
             },
             "Notes saved",
         );
@@ -806,6 +952,7 @@ fn DocumentRow(
                     domain_tag: None,
                     tags: Some(next),
                     notes: None,
+                    source_url: None,
                 },
                 "Tag added",
             );
@@ -823,6 +970,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: Some(next),
                 notes: None,
+                source_url: None,
             },
             "Tag removed",
         );
@@ -888,8 +1036,14 @@ fn DocumentRow(
                     </div>
                 </Show>
 
-                <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.15rem;">
-                    {format!("{} page(s) · sha256:{}", doc.page_count, sha_short)}
+                <div class="row" style="gap: 0.35rem; font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.15rem;">
+                    <span>{format!("{} page(s) · sha256:{}", doc.page_count, sha_short)}</span>
+                    {doc.source_url.as_ref().map(|u| view! {
+                        <span class="badge badge-blue" title=u.clone()>"🔗 URL"</span>
+                    })}
+                    {(!doc.has_pdf).then(|| view! {
+                        <span class="badge badge-warn" title="Loaded from .akshar.json — open to attach matching PDF">"State Only"</span>
+                    })}
                 </div>
 
                 // Inline Tags & Notes row
@@ -1022,6 +1176,7 @@ fn DocumentRow(
                                     domain_tag: Some(DomainTag::from_str_lossy(&d)),
                                     tags: None,
                                     notes: None,
+                                    source_url: None,
                                 },
                                 "Domain updated",
                             );
@@ -1172,6 +1327,7 @@ fn DocumentRow(
                                     domain_tag: None,
                                     tags: None,
                                     notes: None,
+                                    source_url: None,
                                 },
                                 "Status updated",
                             );
