@@ -12,6 +12,7 @@ pub enum LegacyFont {
     Sagarmatha,
     Kanchan,
     PcsNepali,
+    Siddhi,
     Unicode,
     Latin,
     Unknown,
@@ -26,6 +27,7 @@ impl LegacyFont {
             Self::Sagarmatha => "Sagarmatha",
             Self::Kanchan => "Kanchan",
             Self::PcsNepali => "PCS NEPALI",
+            Self::Siddhi => "Siddhi",
             Self::Unicode => "Unicode",
             Self::Latin => "Latin",
             Self::Unknown => "Unknown",
@@ -42,7 +44,10 @@ impl LegacyFont {
             }
             "sagarmatha" => Some(Self::Sagarmatha),
             "kanchan" => Some(Self::Kanchan),
-            "pcs nepali" | "pcs_nepali" | "pcsnepali" => Some(Self::PcsNepali),
+            "pcs nepali" | "pcs_nepali" | "pcsnepali" | "pcs nepal" | "pcs_nepal" | "pcsnepal" => {
+                Some(Self::PcsNepali)
+            }
+            "siddhi" => Some(Self::Siddhi),
             "unicode" => Some(Self::Unicode),
             "latin" => Some(Self::Latin),
             "unknown" => Some(Self::Unknown),
@@ -59,6 +64,7 @@ impl LegacyFont {
                 | Self::Sagarmatha
                 | Self::Kanchan
                 | Self::PcsNepali
+                | Self::Siddhi
         )
     }
 
@@ -70,6 +76,7 @@ impl LegacyFont {
             LegacyFont::Sagarmatha,
             LegacyFont::Kanchan,
             LegacyFont::PcsNepali,
+            LegacyFont::Siddhi,
             LegacyFont::Unicode,
             LegacyFont::Latin,
         ]

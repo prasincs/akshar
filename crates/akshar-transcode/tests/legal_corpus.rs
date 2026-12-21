@@ -139,7 +139,7 @@ proptest! {
     #[test]
     fn fuzz_transcode_invariants_never_panic_or_emit_invalid_sequences(
         input in "\\PC{0,120}",
-        font_idx in 0usize..6usize,
+        font_idx in 0usize..7usize,
     ) {
         let fonts = [
             LegacyFont::Preeti,
@@ -148,6 +148,7 @@ proptest! {
             LegacyFont::Sagarmatha,
             LegacyFont::Kanchan,
             LegacyFont::PcsNepali,
+            LegacyFont::Siddhi,
         ];
         let font = fonts[font_idx];
         let out = transcode(&input, font);
