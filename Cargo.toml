@@ -40,8 +40,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # PDF stack
-hayro = { version = "0.9", features = ["embed-fonts"] }
-krilla = "0.8"
+hayro = { version = "0.9", default-features = false, features = ["embed-fonts"] }
+krilla = { version = "0.8", default-features = false, features = ["simple-text"] }
 lopdf = "0.42"
 pdf-extract = "0.12"
 rayon = "1.10"
@@ -100,3 +100,16 @@ console_error_panic_hook = "0.1"
 # Dev / testing
 proptest = "1.6"
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

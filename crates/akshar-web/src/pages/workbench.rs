@@ -1859,9 +1859,21 @@ pub fn WorkbenchPage(
                                                     let w = ((bbox.x1 - bbox.x0) * 1000.0).max(8.0);
                                                     let h = ((bbox.y1 - bbox.y0) * 1000.0).max(8.0);
                                                     let bar_x = (x - 10.0).max(2.0);
-                                                    let is_mod = move || modified_block_ids.get().contains(&bid_sv.get_value());
-                                                    let is_active = move || active_block_id.get().as_deref() == Some(bid_sv.get_value().as_str());
-                                                    let is_search_hit = move || matched_block_ids.get().contains(&bid_sv.get_value());
+                                                    let is_mod = move || {
+                                                        bid_sv.with_value(|id| {
+                                                            modified_block_ids.with(|s| s.contains(id))
+                                                        })
+                                                    };
+                                                    let is_active = move || {
+                                                        bid_sv.with_value(|id| {
+                                                            active_block_id.with(|a| a.as_deref() == Some(id.as_str()))
+                                                        })
+                                                    };
+                                                    let is_search_hit = move || {
+                                                        bid_sv.with_value(|id| {
+                                                            matched_block_ids.with(|s| s.contains(id))
+                                                        })
+                                                    };
                                                     view! {
                                                         <g>
                                                             <rect
@@ -2453,10 +2465,14 @@ fn ProseBlockItem(
             data-testid="prose-block"
             class=move || {
                 let mut cls = String::from("prose-line");
-                let bid = block_id_sv.get_value();
-                if active_block_id.get().as_deref() == Some(bid.as_str()) {
+                let is_active = block_id_sv.with_value(|bid| {
+                    active_block_id.with(|a| a.as_deref() == Some(bid.as_str()))
+                });
+                let is_search_match = !is_active
+                    && block_id_sv.with_value(|bid| matched_block_ids.with(|s| s.contains(bid)));
+                if is_active {
                     cls.push_str(" active");
-                } else if matched_block_ids.get().contains(&bid) {
+                } else if is_search_match {
                     cls.push_str(" search-match");
                 } else if is_modified() {
                     cls.push_str(" is-modified");

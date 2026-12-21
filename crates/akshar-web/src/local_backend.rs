@@ -1,6 +1,6 @@
 use akshar_pdf::{
     EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
-    extract_document_from_bytes, render_block_crop, render_page_png,
+    extract_document_from_bytes, render_block_crop,
 };
 use akshar_transcode::{fuzzy_match_block, unicode_to_preeti};
 use akshar_types::{
@@ -13,6 +13,10 @@ use akshar_types::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gloo_net::http::Request;
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf as HayroPdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,8 +45,16 @@ const TYPO_CLEANUP_SYSTEM_PROMPT: &str = "You fix Devanagari OCR/scan typos in N
 
 const TRANSLATE_SYSTEM_PROMPT: &str = "You are a certified Nepali-to-English legal and regulatory translator. Produce a faithful, formal English translation of the provided Nepali clause. Preserve all statutory references, Bikram Sambat dates, docket numbers, currency amounts, and land area measurements accurately. Output ONLY the English translation.";
 
+struct CachedActivePdf {
+    doc_id: String,
+    pdf_bytes: Arc<Vec<u8>>,
+    pdf: Arc<HayroPdf>,
+}
+
 thread_local! {
+    static DB_CACHE: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) };
     static PAGE_IMAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
+    static ACTIVE_PDF_CACHE: RefCell<Option<CachedActivePdf>> = const { RefCell::new(None) };
     static FONT_CACHE: RefCell<Option<EmbeddedFontBytes>> = const { RefCell::new(None) };
 }
 
@@ -188,7 +200,19 @@ fn resolve_asset_url(rel_path: &str) -> String {
 // IndexedDB Layer
 // ---------------------------------------------------------------------------
 
+fn invalidate_db_cache() {
+    DB_CACHE.with(|c| {
+        if let Some(db) = c.borrow_mut().take() {
+            db.close();
+        }
+    });
+}
+
 async fn open_db() -> Result<IdbDatabase, String> {
+    if let Some(db) = DB_CACHE.with(|c| c.borrow().clone()) {
+        return Ok(db);
+    }
+
     let win = web_sys::window().ok_or_else(|| "Browser window unavailable".to_string())?;
     let factory = win
         .indexed_db()
@@ -218,10 +242,11 @@ async fn open_db() -> Result<IdbDatabase, String> {
         }
     });
     open_req.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
-    on_upgrade.forget();
 
     let req_ok = open_req.clone();
     let req_err = open_req.clone();
+    let mut on_success_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+    let mut on_error_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
         let r_ok = req_ok.clone();
         let reject_ok = reject.clone();
@@ -245,17 +270,76 @@ async fn open_db() -> Result<IdbDatabase, String> {
         });
         req_ok.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
         req_ok.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        on_success.forget();
-        on_error.forget();
+        on_success_slot = Some(on_success);
+        on_error_slot = Some(on_error);
     });
 
-    let val = JsFuture::from(promise).await.map_err(js_err)?;
-    val.dyn_into::<IdbDatabase>().map_err(js_err)
+    let res = JsFuture::from(promise).await.map_err(js_err);
+    open_req.set_onupgradeneeded(None);
+    open_req.set_onsuccess(None);
+    open_req.set_onerror(None);
+    drop(on_upgrade);
+    drop(on_success_slot);
+    drop(on_error_slot);
+
+    let db = res?.dyn_into::<IdbDatabase>().map_err(js_err)?;
+
+    let cached = DB_CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            db.close();
+            return existing.clone();
+        }
+        let db_for_ver = db.clone();
+        let on_versionchange = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            DB_CACHE.with(|cache| {
+                *cache.borrow_mut() = None;
+            });
+            db_for_ver.close();
+        });
+        db.set_onversionchange(Some(on_versionchange.as_ref().unchecked_ref()));
+        on_versionchange.forget();
+
+        let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            DB_CACHE.with(|cache| {
+                *cache.borrow_mut() = None;
+            });
+        });
+        db.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        on_close.forget();
+
+        *slot = Some(db.clone());
+        db
+    });
+
+    Ok(cached)
+}
+
+async fn begin_tx(stores: &[&str], mode: IdbTransactionMode) -> Result<IdbTransaction, String> {
+    let create = |db: &IdbDatabase| -> Result<IdbTransaction, JsValue> {
+        if stores.len() == 1 {
+            db.transaction_with_str_and_mode(stores[0], mode)
+        } else {
+            db.transaction_with_str_sequence_and_mode(&store_names_array(stores), mode)
+        }
+    };
+
+    let db = open_db().await?;
+    match create(&db) {
+        Ok(tx) => Ok(tx),
+        Err(_) => {
+            invalidate_db_cache();
+            let fresh = open_db().await?;
+            create(&fresh).map_err(js_err)
+        }
+    }
 }
 
 async fn idb_request_result(req: &IdbRequest) -> Result<JsValue, String> {
     let req_ok = req.clone();
     let req_err = req.clone();
+    let mut on_success_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+    let mut on_error_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
         let r_ok = req_ok.clone();
         let reject_ok = reject.clone();
@@ -279,44 +363,77 @@ async fn idb_request_result(req: &IdbRequest) -> Result<JsValue, String> {
         });
         req_ok.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
         req_ok.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        on_success.forget();
-        on_error.forget();
+        on_success_slot = Some(on_success);
+        on_error_slot = Some(on_error);
     });
-    JsFuture::from(promise).await.map_err(js_err)
+    let res = JsFuture::from(promise).await.map_err(js_err);
+    req.set_onsuccess(None);
+    req.set_onerror(None);
+    drop(on_success_slot);
+    drop(on_error_slot);
+    res
 }
 
-fn tx_completion_promise(tx: &IdbTransaction) -> js_sys::Promise {
-    let tx_ok = tx.clone();
-    let tx_err = tx.clone();
-    let tx_abort = tx.clone();
-    js_sys::Promise::new(&mut |resolve, reject| {
-        let on_complete = Closure::once(move |_: web_sys::Event| {
-            let _ = resolve.call1(&JsValue::NULL, &JsValue::UNDEFINED);
+struct TxWatcher {
+    tx: IdbTransaction,
+    promise: js_sys::Promise,
+    _on_complete: Option<Closure<dyn FnMut(web_sys::Event)>>,
+    _on_error: Option<Closure<dyn FnMut(web_sys::Event)>>,
+    _on_abort: Option<Closure<dyn FnMut(web_sys::Event)>>,
+}
+
+impl TxWatcher {
+    fn new(tx: &IdbTransaction) -> Self {
+        let tx_ok = tx.clone();
+        let tx_err = tx.clone();
+        let tx_abort = tx.clone();
+        let mut on_complete_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut on_error_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut on_abort_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let on_complete = Closure::once(move |_: web_sys::Event| {
+                let _ = resolve.call1(&JsValue::NULL, &JsValue::UNDEFINED);
+            });
+            let reject_err = reject.clone();
+            let t_err = tx_err.clone();
+            let on_error = Closure::once(move |_: web_sys::Event| {
+                let err = t_err
+                    .error()
+                    .map(JsValue::from)
+                    .unwrap_or_else(|| JsValue::from_str("IndexedDB transaction error"));
+                let _ = reject_err.call1(&JsValue::NULL, &err);
+            });
+            let t_abort = tx_abort.clone();
+            let on_abort = Closure::once(move |_: web_sys::Event| {
+                let err = t_abort
+                    .error()
+                    .map(JsValue::from)
+                    .unwrap_or_else(|| JsValue::from_str("IndexedDB transaction aborted"));
+                let _ = reject.call1(&JsValue::NULL, &err);
+            });
+            tx_ok.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+            tx_ok.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            tx_ok.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+            on_complete_slot = Some(on_complete);
+            on_error_slot = Some(on_error);
+            on_abort_slot = Some(on_abort);
         });
-        let reject_err = reject.clone();
-        let t_err = tx_err.clone();
-        let on_error = Closure::once(move |_: web_sys::Event| {
-            let err = t_err
-                .error()
-                .map(JsValue::from)
-                .unwrap_or_else(|| JsValue::from_str("IndexedDB transaction error"));
-            let _ = reject_err.call1(&JsValue::NULL, &err);
-        });
-        let t_abort = tx_abort.clone();
-        let on_abort = Closure::once(move |_: web_sys::Event| {
-            let err = t_abort
-                .error()
-                .map(JsValue::from)
-                .unwrap_or_else(|| JsValue::from_str("IndexedDB transaction aborted"));
-            let _ = reject.call1(&JsValue::NULL, &err);
-        });
-        tx_ok.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
-        tx_ok.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        tx_ok.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
-        on_complete.forget();
-        on_error.forget();
-        on_abort.forget();
-    })
+        Self {
+            tx: tx.clone(),
+            promise,
+            _on_complete: on_complete_slot,
+            _on_error: on_error_slot,
+            _on_abort: on_abort_slot,
+        }
+    }
+
+    async fn wait(self) -> Result<(), String> {
+        let res = JsFuture::from(self.promise).await.map_err(js_err);
+        self.tx.set_oncomplete(None);
+        self.tx.set_onerror(None);
+        self.tx.set_onabort(None);
+        res.map(|_| ())
+    }
 }
 
 fn store_names_array(stores: &[&str]) -> js_sys::Array {
@@ -328,14 +445,10 @@ fn store_names_array(stores: &[&str]) -> js_sys::Array {
 }
 
 async fn idb_get(store_name: &str, key: &str) -> Result<Option<JsValue>, String> {
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_and_mode(store_name, IdbTransactionMode::Readonly)
-        .map_err(js_err)?;
+    let tx = begin_tx(&[store_name], IdbTransactionMode::Readonly).await?;
     let store: IdbObjectStore = tx.object_store(store_name).map_err(js_err)?;
     let req = store.get(&JsValue::from_str(key)).map_err(js_err)?;
     let val = idb_request_result(&req).await?;
-    db.close();
     if val.is_undefined() || val.is_null() {
         Ok(None)
     } else {
@@ -344,14 +457,10 @@ async fn idb_get(store_name: &str, key: &str) -> Result<Option<JsValue>, String>
 }
 
 async fn idb_get_all_values(store_name: &str) -> Result<Vec<JsValue>, String> {
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_and_mode(store_name, IdbTransactionMode::Readonly)
-        .map_err(js_err)?;
+    let tx = begin_tx(&[store_name], IdbTransactionMode::Readonly).await?;
     let store: IdbObjectStore = tx.object_store(store_name).map_err(js_err)?;
     let req = store.get_all().map_err(js_err)?;
     let val = idb_request_result(&req).await?;
-    db.close();
     let arr: js_sys::Array = val.dyn_into().map_err(js_err)?;
     let mut out = Vec::with_capacity(arr.length() as usize);
     for i in 0..arr.length() {
@@ -385,11 +494,8 @@ async fn load_document_detail(id: &str) -> Result<Option<DocumentDetail>, String
 }
 
 async fn save_document_detail(detail: &DocumentDetail) -> Result<(), String> {
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_and_mode(STORE_DOCUMENTS, IdbTransactionMode::Readwrite)
-        .map_err(js_err)?;
-    let done = tx_completion_promise(&tx);
+    let tx = begin_tx(&[STORE_DOCUMENTS], IdbTransactionMode::Readwrite).await?;
+    let done = TxWatcher::new(&tx);
     let store = tx.object_store(STORE_DOCUMENTS).map_err(js_err)?;
     let json_str = serde_json::to_string(detail).map_err(|e| e.to_string())?;
     store
@@ -398,9 +504,7 @@ async fn save_document_detail(detail: &DocumentDetail) -> Result<(), String> {
             &JsValue::from_str(&detail.document.id),
         )
         .map_err(js_err)?;
-    JsFuture::from(done).await.map_err(js_err)?;
-    db.close();
-    Ok(())
+    done.wait().await
 }
 
 async fn load_pdf_bytes(doc_id: &str) -> Result<Vec<u8>, String> {
@@ -409,6 +513,42 @@ async fn load_pdf_bytes(doc_id: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "Source PDF bytes not found in browser IndexedDB".to_string())?;
     let arr = js_sys::Uint8Array::new(&val);
     Ok(arr.to_vec())
+}
+
+async fn load_pdf_bytes_cached(doc_id: &str) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(bytes) = ACTIVE_PDF_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|entry| entry.doc_id == doc_id)
+            .map(|entry| Arc::clone(&entry.pdf_bytes))
+    }) {
+        return Ok(bytes);
+    }
+    Ok(Arc::new(load_pdf_bytes(doc_id).await?))
+}
+
+async fn ensure_active_pdf_cached(doc_id: &str) -> Result<(), String> {
+    let already_cached = ACTIVE_PDF_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.doc_id == doc_id)
+    });
+    if already_cached {
+        return Ok(());
+    }
+    let pdf_bytes = Arc::new(load_pdf_bytes(doc_id).await?);
+    let pdf = Arc::new(
+        HayroPdf::new(Arc::clone(&pdf_bytes))
+            .map_err(|e| format!("In-browser PDF parse failed: {e:?}"))?,
+    );
+    ACTIVE_PDF_CACHE.with(|c| {
+        *c.borrow_mut() = Some(CachedActivePdf {
+            doc_id: doc_id.to_string(),
+            pdf_bytes,
+            pdf,
+        });
+    });
+    Ok(())
 }
 
 async fn find_doc_id_for_block(block_id: &str) -> Result<Option<String>, String> {
@@ -587,14 +727,12 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
     };
 
     let doc_json = serde_json::to_string(&detail).map_err(|e| e.to_string())?;
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_sequence_and_mode(
-            &store_names_array(&[STORE_DOCUMENTS, STORE_PDFS, STORE_BLOCK_DOC_MAP]),
-            IdbTransactionMode::Readwrite,
-        )
-        .map_err(js_err)?;
-    let done = tx_completion_promise(&tx);
+    let tx = begin_tx(
+        &[STORE_DOCUMENTS, STORE_PDFS, STORE_BLOCK_DOC_MAP],
+        IdbTransactionMode::Readwrite,
+    )
+    .await?;
+    let done = TxWatcher::new(&tx);
 
     let docs_store = tx.object_store(STORE_DOCUMENTS).map_err(js_err)?;
     docs_store
@@ -615,8 +753,7 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
             .map_err(js_err)?;
     }
 
-    JsFuture::from(done).await.map_err(js_err)?;
-    db.close();
+    done.wait().await?;
 
     Ok(summary)
 }
@@ -638,19 +775,17 @@ pub async fn delete_document(id: &str) -> Result<(), String> {
         })
         .unwrap_or_default();
 
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_sequence_and_mode(
-            &store_names_array(&[
-                STORE_DOCUMENTS,
-                STORE_PDFS,
-                STORE_BLOCK_DOC_MAP,
-                STORE_REVISIONS,
-            ]),
-            IdbTransactionMode::Readwrite,
-        )
-        .map_err(js_err)?;
-    let done = tx_completion_promise(&tx);
+    let tx = begin_tx(
+        &[
+            STORE_DOCUMENTS,
+            STORE_PDFS,
+            STORE_BLOCK_DOC_MAP,
+            STORE_REVISIONS,
+        ],
+        IdbTransactionMode::Readwrite,
+    )
+    .await?;
+    let done = TxWatcher::new(&tx);
 
     let key = JsValue::from_str(id);
     tx.object_store(STORE_DOCUMENTS)
@@ -670,8 +805,15 @@ pub async fn delete_document(id: &str) -> Result<(), String> {
         rev_store.delete(&bk).map_err(js_err)?;
     }
 
-    JsFuture::from(done).await.map_err(js_err)?;
-    db.close();
+    done.wait().await?;
+
+    // Evict parsed active PDF cache if this document was active
+    ACTIVE_PDF_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if slot.as_ref().is_some_and(|entry| entry.doc_id == id) {
+            *slot = None;
+        }
+    });
 
     // Evict & revoke any cached page image blob URLs for this document
     PAGE_IMAGE_CACHE.with(|cache| {
@@ -797,14 +939,12 @@ pub async fn update_block(
     let doc_json = serde_json::to_string(&detail).map_err(|e| e.to_string())?;
     let revs_json = serde_json::to_string(&revs).map_err(|e| e.to_string())?;
 
-    let db = open_db().await?;
-    let tx = db
-        .transaction_with_str_sequence_and_mode(
-            &store_names_array(&[STORE_DOCUMENTS, STORE_REVISIONS]),
-            IdbTransactionMode::Readwrite,
-        )
-        .map_err(js_err)?;
-    let done = tx_completion_promise(&tx);
+    let tx = begin_tx(
+        &[STORE_DOCUMENTS, STORE_REVISIONS],
+        IdbTransactionMode::Readwrite,
+    )
+    .await?;
+    let done = TxWatcher::new(&tx);
 
     tx.object_store(STORE_DOCUMENTS)
         .map_err(js_err)?
@@ -818,8 +958,7 @@ pub async fn update_block(
         )
         .map_err(js_err)?;
 
-    JsFuture::from(done).await.map_err(js_err)?;
-    db.close();
+    done.wait().await?;
 
     Ok(updated)
 }
@@ -901,14 +1040,42 @@ pub async fn submit_arena_vote(_payload: &ArenaVoteRequest) -> Result<ArenaVoteR
 // ---------------------------------------------------------------------------
 
 pub async fn load_page_image_src(doc_id: &str, page_num: usize) -> Result<String, String> {
+    if page_num == 0 {
+        return Err("Page number must be >= 1".to_string());
+    }
     let key = (doc_id.to_string(), page_num);
     if let Some(cached) = PAGE_IMAGE_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Ok(cached);
     }
 
-    let pdf_bytes = load_pdf_bytes(doc_id).await?;
-    let png = render_page_png(&pdf_bytes, page_num, 150.0)
-        .map_err(|e| format!("In-browser page render failed: {e}"))?;
+    ensure_active_pdf_cached(doc_id).await?;
+    let png = ACTIVE_PDF_CACHE.with(|cache| -> Result<Vec<u8>, String> {
+        let borrow = cache.borrow();
+        let active = borrow
+            .as_ref()
+            .filter(|entry| entry.doc_id == doc_id)
+            .ok_or_else(|| "Active PDF cache unexpectedly empty".to_string())?;
+        let pages = active.pdf.pages();
+        let page = pages.get(page_num - 1).ok_or_else(|| {
+            format!("Page {page_num} out of range (total {})", pages.len())
+        })?;
+        let scale = (150.0_f32 / 72.0).clamp(0.5, 6.0);
+        let render_cache = RenderCache::new();
+        let pixmap = hayro::render(
+            page,
+            &render_cache,
+            &InterpreterSettings::default(),
+            &RenderSettings::default(),
+            &PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: WHITE,
+            },
+        );
+        pixmap
+            .into_png()
+            .map_err(|e| format!("In-browser page PNG encoding failed: {e}"))
+    })?;
 
     let blob_url = bytes_to_blob_url(&png, "image/png")?;
     PAGE_IMAGE_CACHE.with(|c| {
@@ -1004,7 +1171,7 @@ pub async fn export_document(doc_id: &str, format: &str) -> Result<String, Strin
             )
         }
         "original-ttf-pdf" => {
-            let source_pdf_bytes = load_pdf_bytes(doc_id).await?;
+            let source_pdf_bytes = load_pdf_bytes_cached(doc_id).await?;
             let fonts = load_embedded_fonts().await?;
             let blocks = build_export_blocks(&detail);
             let pdf_bytes =
@@ -1380,7 +1547,7 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
         }
         "vision-ocr" => {
             let model = resolve_vision_model(&cfg)?;
-            let pdf_bytes = load_pdf_bytes(&doc_id).await?;
+            let pdf_bytes = load_pdf_bytes_cached(&doc_id).await?;
             let crop_png = render_block_crop(&pdf_bytes, page_num, block.bbox, 0.015, 300.0)
                 .map_err(|e| format!("Failed to render block crop for Vision OCR: {e}"))?;
             let text = vision_ocr_direct(&cfg, &model, &crop_png).await?;
