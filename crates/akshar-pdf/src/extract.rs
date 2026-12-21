@@ -67,6 +67,124 @@ struct PdfFontMeta {
     is_mac_roman: bool,
     has_to_unicode: bool,
     to_unicode_map: HashMap<u16, String>,
+    /// True when reliable PDF width metrics (`/W`+`/DW` for Type0, `/Widths`+`/FirstChar`
+    /// for simple fonts) were parsed from the font dictionary.
+    has_width_metrics: bool,
+    /// Simple font `/FirstChar` and `/Widths` (1/1000 text-space units).
+    first_char: Option<u8>,
+    simple_widths: Vec<f32>,
+    missing_width: f32,
+    /// Type0 CIDFont `/W` per-CID widths, large ranges, and `/DW` default width (1/1000 units).
+    cid_widths: HashMap<u16, f32>,
+    cid_width_ranges: Vec<(u16, u16, f32)>,
+    cid_default_width: f32,
+    /// Width of the space character (`U+0020`) in 1/1000 text-space units, if known.
+    space_width_1000: Option<f32>,
+}
+
+impl PdfFontMeta {
+    fn cid_width(&self, cid: u16) -> f32 {
+        if let Some(&w) = self.cid_widths.get(&cid) {
+            return w;
+        }
+        for &(start, end, w) in &self.cid_width_ranges {
+            if cid >= start && cid <= end {
+                return w;
+            }
+        }
+        self.cid_default_width
+    }
+
+    fn simple_width(&self, b: u8) -> Option<f32> {
+        let fc = self.first_char?;
+        if b >= fc {
+            let idx = (b - fc) as usize;
+            if let Some(&w) = self.simple_widths.get(idx) {
+                return Some(w);
+            }
+        }
+        if self.missing_width > 0.0 {
+            Some(self.missing_width)
+        } else {
+            None
+        }
+    }
+
+    /// Compute exact horizontal advance (in unscaled text-space units) for a PDF string using
+    /// font glyph widths (`/W`+`/DW` or `/Widths`), returning `None` if reliable metrics are
+    /// unavailable so callers fall back to character-count heuristics.
+    fn string_advance_text_space(
+        &self,
+        bytes: &[u8],
+        font_size: f32,
+        char_spacing: f32,
+        word_spacing: f32,
+        horiz_scale: f32,
+    ) -> Option<f32> {
+        if !self.has_width_metrics || bytes.is_empty() {
+            return None;
+        }
+        if self.is_type0_cid {
+            if !bytes.len().is_multiple_of(2) {
+                return None;
+            }
+            let mut total = 0.0f32;
+            for chunk in bytes.as_chunks::<2>().0 {
+                let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
+                let w = self.cid_width(cid);
+                total += (w / 1000.0 * font_size + char_spacing) * horiz_scale;
+            }
+            Some(total)
+        } else {
+            let mut total = 0.0f32;
+            for &b in bytes {
+                let w = self.simple_width(b)?;
+                // Guard against malformed/zeroed `/Widths` arrays on legacy Nepali PDFs.
+                if b != b' ' && w <= 0.0 {
+                    return None;
+                }
+                let tw = if b == b' ' { word_spacing } else { 0.0 };
+                total += (w / 1000.0 * font_size + char_spacing + tw) * horiz_scale;
+            }
+            Some(total)
+        }
+    }
+
+    /// Negative `TJ` kerning adjustment threshold (in 1/1000 text-space units) below which
+    /// a horizontal gap denotes a word space.
+    fn tj_space_threshold(&self) -> f32 {
+        match self.space_width_1000 {
+            Some(sw) if sw > 0.0 => -(sw * 0.60).clamp(140.0, 220.0),
+            _ => -160.0,
+        }
+    }
+
+    /// Minimum horizontal gap (in page points) between two adjacent exact-width spans that
+    /// indicates a word space.
+    fn geometric_space_gap_pt(&self, eff_fs: f32) -> f32 {
+        match self.space_width_1000 {
+            Some(sw) if sw > 0.0 => {
+                (sw / 1000.0 * eff_fs * 0.70).clamp(eff_fs * 0.16, eff_fs * 0.35)
+            }
+            _ => eff_fs * 0.20,
+        }
+    }
+}
+
+/// Internal horizontal-extent precision metadata paired with each extracted `RawSpan`.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpanGapHint {
+    /// True when `bbox.x1` came from real PDF glyph widths (`/W`+`/DW` or `/Widths`).
+    exact_width: bool,
+    /// Minimum horizontal gap (in page points) denoting a word break when `exact_width` is true.
+    space_gap_pt: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ActualTextEntry {
+    text: String,
+    emitted: bool,
+    span_idx: Option<usize>,
 }
 
 /// Custom `pdf_extract::OutputDev` capturing positioned character/word spans with full
@@ -231,7 +349,7 @@ pub fn extract_document_from_bytes(
         let font_table = collect_page_fonts(&doc, page_id);
 
         // Extract exact per-font spans from lopdf content streams
-        let lopdf_spans = extract_lopdf_page_spans(
+        let lopdf_entries = extract_lopdf_page_spans(
             &doc,
             page_id,
             page_number,
@@ -247,8 +365,10 @@ pub fn extract_document_from_bytes(
         let any_cid_to_unicode = font_table
             .values()
             .any(|f| f.is_type0_cid && f.has_to_unicode);
-        let lopdf_has_unicode = lopdf_spans.iter().any(|s| contains_devanagari(&s.raw_text));
-        let needs_collector = !lopdf_has_unicode && (any_cid_to_unicode || lopdf_spans.is_empty());
+        let lopdf_has_unicode = lopdf_entries
+            .iter()
+            .any(|(s, _)| contains_devanagari(&s.raw_text));
+        let needs_collector = !lopdf_has_unicode && (any_cid_to_unicode || lopdf_entries.is_empty());
         let collector_spans = if needs_collector {
             let c = collector.get_or_insert_with(|| {
                 let mut dev = SpanCollectorDev::new();
@@ -262,8 +382,8 @@ pub fn extract_document_from_bytes(
             None
         };
 
-        let raw_spans = if lopdf_has_unicode {
-            lopdf_spans
+        let span_entries: Vec<(RawSpan, SpanGapHint)> = if lopdf_has_unicode {
+            lopdf_entries
         } else if any_cid_to_unicode
             && collector_spans.is_some_and(|cs| {
                 cs.iter().any(|s| contains_devanagari(&s.text) || !s.text.trim().is_empty())
@@ -281,37 +401,49 @@ pub fn extract_document_from_bytes(
             collector_spans
                 .unwrap()
                 .iter()
-                .map(|cs| RawSpan {
-                    page_number,
-                    bbox: cs.bbox,
-                    raw_font_name: fname.clone(),
-                    font_fingerprint: ffp.clone(),
-                    font_size: cs.font_size,
-                    raw_text: cs.text.clone(),
-                    is_faux_bold: false,
+                .map(|cs| {
+                    (
+                        RawSpan {
+                            page_number,
+                            bbox: cs.bbox,
+                            raw_font_name: fname.clone(),
+                            font_fingerprint: ffp.clone(),
+                            font_size: cs.font_size,
+                            raw_text: cs.text.clone(),
+                            is_faux_bold: false,
+                        },
+                        SpanGapHint::default(),
+                    )
                 })
                 .collect()
-        } else if !lopdf_spans.is_empty() {
-            lopdf_spans
+        } else if !lopdf_entries.is_empty() {
+            lopdf_entries
         } else if let Some(cs) = collector_spans {
             let primary_font = font_table.values().next();
             let (fname, ffp) = primary_font
                 .map(|f| (f.raw_base_font.clone(), f.fingerprint.clone()))
                 .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
             cs.iter()
-                .map(|s| RawSpan {
-                    page_number,
-                    bbox: s.bbox,
-                    raw_font_name: fname.clone(),
-                    font_fingerprint: ffp.clone(),
-                    font_size: s.font_size,
-                    raw_text: s.text.clone(),
-                    is_faux_bold: false,
+                .map(|s| {
+                    (
+                        RawSpan {
+                            page_number,
+                            bbox: s.bbox,
+                            raw_font_name: fname.clone(),
+                            font_fingerprint: ffp.clone(),
+                            font_size: s.font_size,
+                            raw_text: s.text.clone(),
+                            is_faux_bold: false,
+                        },
+                        SpanGapHint::default(),
+                    )
                 })
                 .collect()
         } else {
             Vec::new()
         };
+
+        let raw_spans: Vec<RawSpan> = span_entries.iter().map(|(s, _)| s.clone()).collect();
 
         let extraction_mode = if raw_spans.is_empty() {
             "scanned_image".to_string()
@@ -323,10 +455,10 @@ pub fn extract_document_from_bytes(
 
         // Transcode spans and build font audit
         let mut audit_map: HashMap<(String, String), FontAuditEntry> = HashMap::new();
-        let mut transcoded_spans: Vec<(RawSpan, String, LegacyFont, FontResolutionTier)> =
-            Vec::with_capacity(raw_spans.len());
+        let mut transcoded_spans: Vec<(RawSpan, String, LegacyFont, FontResolutionTier, SpanGapHint)> =
+            Vec::with_capacity(span_entries.len());
 
-        for span in &raw_spans {
+        for (span, hint) in &span_entries {
             let (unicode, res, _) = transcode_span(
                 &span.raw_text,
                 &span.raw_font_name,
@@ -350,7 +482,7 @@ pub fn extract_document_from_bytes(
                     span_count: 1,
                 });
 
-            transcoded_spans.push((span.clone(), unicode, res.font, res.tier));
+            transcoded_spans.push((span.clone(), unicode, res.font, res.tier, *hint));
         }
 
         let blocks = group_spans_into_blocks(&transcoded_spans, width_pt, height_pt);
@@ -384,7 +516,7 @@ pub fn extract_document_from_bytes(
 /// Group spans sitting on the same visual line into logical blocks while preserving
 /// exact normalized `[x0, y0, x1, y1]` bounds and per-span transcoded output.
 fn group_spans_into_blocks(
-    spans: &[(RawSpan, String, LegacyFont, FontResolutionTier)],
+    spans: &[(RawSpan, String, LegacyFont, FontResolutionTier, SpanGapHint)],
     page_width: f32,
     page_height: f32,
 ) -> Vec<ExtractedBlock> {
@@ -457,7 +589,7 @@ fn group_spans_into_blocks(
 
         let mut prev_x1: Option<f32> = None;
         for (pos, &i) in group.iter().enumerate() {
-            let (ref sp, ref uni, _, _) = spans[i];
+            let (ref sp, ref uni, _, _, _) = spans[i];
             x0 = x0.min(sp.bbox.x0);
             y0 = y0.min(sp.bbox.y0);
             x1 = x1.max(sp.bbox.x1);
@@ -469,9 +601,17 @@ fn group_spans_into_blocks(
             }
 
             if pos > 0 {
+                let prev_idx = group[pos - 1];
+                let prev_sp = &spans[prev_idx].0;
+                let prev_hint = spans[prev_idx].4;
                 let gap = prev_x1.map(|px1| sp.bbox.x0 - px1).unwrap_or(0.0);
-                let prev_font = &spans[group[pos - 1]].0.raw_font_name;
-                let needs_space = gap > 0.015 || prev_font != &sp.raw_font_name;
+                let gap_pt = gap * page_width;
+                let geometric_space = if prev_hint.exact_width && prev_hint.space_gap_pt > 0.0 {
+                    gap_pt > prev_hint.space_gap_pt
+                } else {
+                    gap > 0.015
+                };
+                let needs_space = geometric_space || prev_sp.raw_font_name != sp.raw_font_name;
                 if needs_space && !raw_text.ends_with(' ') && !sp.raw_text.starts_with(' ') {
                     raw_text.push(' ');
                 }
@@ -479,9 +619,19 @@ fn group_spans_into_blocks(
                     transcoded_text.push(' ');
                 }
             }
-            raw_text.push_str(&sp.raw_text);
-            transcoded_text.push_str(uni);
-            prev_x1 = Some(sp.bbox.x1);
+            let raw_piece = if raw_text.ends_with(' ') {
+                sp.raw_text.trim_start_matches(' ')
+            } else {
+                sp.raw_text.as_str()
+            };
+            let uni_piece = if transcoded_text.ends_with(' ') {
+                uni.trim_start_matches(' ')
+            } else {
+                uni.as_str()
+            };
+            raw_text.push_str(raw_piece);
+            transcoded_text.push_str(uni_piece);
+            prev_x1 = Some(prev_x1.map_or(sp.bbox.x1, |px| px.max(sp.bbox.x1)));
         }
 
         let confidence = lint_unicode_confidence(&transcoded_text);
@@ -653,11 +803,13 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
         let first_char = fdict.get(b"FirstChar").ok().and_then(|o| o.as_i64().ok());
         let last_char = fdict.get(b"LastChar").ok().and_then(|o| o.as_i64().ok());
 
-        let widths: Vec<i64> = fdict
+        let widths_obj = fdict
             .get(b"Widths")
             .ok()
             .and_then(|o| deref_obj(doc, o))
-            .and_then(|o| o.as_array().ok())
+            .and_then(|o| o.as_array().ok());
+
+        let widths: Vec<i64> = widths_obj
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| match v {
@@ -668,6 +820,20 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
                     .collect()
             })
             .unwrap_or_default();
+
+        let simple_widths: Vec<f32> = widths_obj
+            .map(|arr| arr.iter().filter_map(obj_as_f32).collect())
+            .unwrap_or_default();
+
+        let missing_width = fdict
+            .get(b"FontDescriptor")
+            .ok()
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"MissingWidth").ok())
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(obj_as_f32)
+            .unwrap_or(0.0);
 
         let has_to_unicode = fdict.has(b"ToUnicode");
         let to_unicode_bytes = fdict
@@ -712,20 +878,160 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
             .unwrap_or(false);
 
         let is_type0_cid = subtype.eq_ignore_ascii_case("Type0");
-        fonts.insert(
-            resource_name,
-            PdfFontMeta {
-                raw_base_font: base_font,
-                fingerprint,
-                is_type0_cid,
-                is_mac_roman,
-                has_to_unicode,
-                to_unicode_map,
-            },
-        );
+        let cid_metrics = if is_type0_cid {
+            parse_type0_cid_widths(doc, fdict)
+        } else {
+            CidWidthMetrics::default()
+        };
+
+        let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
+        let has_simple_metrics = !is_type0_cid
+            && !subtype.eq_ignore_ascii_case("Type3")
+            && first_char_u8.is_some()
+            && !simple_widths.is_empty();
+        let has_width_metrics = if is_type0_cid {
+            cid_metrics.has_metrics
+        } else {
+            has_simple_metrics
+        };
+
+        let mut meta = PdfFontMeta {
+            raw_base_font: base_font,
+            fingerprint,
+            is_type0_cid,
+            is_mac_roman,
+            has_to_unicode,
+            to_unicode_map,
+            has_width_metrics,
+            first_char: first_char_u8,
+            simple_widths,
+            missing_width,
+            cid_widths: cid_metrics.widths,
+            cid_width_ranges: cid_metrics.ranges,
+            cid_default_width: cid_metrics.default_width,
+            space_width_1000: None,
+        };
+        if meta.has_width_metrics {
+            meta.space_width_1000 = if meta.is_type0_cid {
+                meta.to_unicode_map
+                    .iter()
+                    .find_map(|(&cid, s)| {
+                        if s == " " {
+                            let w = meta.cid_width(cid);
+                            (w > 0.0).then_some(w)
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                meta.simple_width(b' ').filter(|&w| w > 0.0)
+            };
+        }
+
+        fonts.insert(resource_name, meta);
     }
 
     fonts
+}
+
+#[derive(Debug, Clone)]
+struct CidWidthMetrics {
+    widths: HashMap<u16, f32>,
+    ranges: Vec<(u16, u16, f32)>,
+    default_width: f32,
+    has_metrics: bool,
+}
+
+impl Default for CidWidthMetrics {
+    fn default() -> Self {
+        Self {
+            widths: HashMap::new(),
+            ranges: Vec::new(),
+            default_width: 1000.0,
+            has_metrics: false,
+        }
+    }
+}
+
+/// Parse `/DW` and `/W` glyph width metrics from a Type0 font's `/DescendantFonts` CIDFont.
+fn parse_type0_cid_widths(doc: &Document, type0_dict: &Dictionary) -> CidWidthMetrics {
+    let mut metrics = CidWidthMetrics::default();
+
+    let Some(cid_dict) = type0_dict
+        .get(b"DescendantFonts")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_array().ok())
+        .and_then(|arr| arr.first())
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_dict().ok())
+    else {
+        return metrics;
+    };
+
+    let dw_opt = cid_dict
+        .get(b"DW")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(obj_as_f32);
+    metrics.default_width = dw_opt.unwrap_or(1000.0);
+
+    let mut has_w = false;
+    if let Some(w_arr) = cid_dict
+        .get(b"W")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_array().ok())
+    {
+        let mut i = 0usize;
+        while i < w_arr.len() {
+            let Some(c_start) = deref_obj(doc, &w_arr[i]).and_then(obj_as_u16) else {
+                i += 1;
+                continue;
+            };
+            match w_arr.get(i + 1).and_then(|o| deref_obj(doc, o)) {
+                Some(Object::Array(widths_list)) => {
+                    for (offset, w_obj) in widths_list.iter().enumerate() {
+                        if let (Some(cid), Some(w)) = (
+                            u16::try_from(offset).ok().and_then(|off| c_start.checked_add(off)),
+                            deref_obj(doc, w_obj).and_then(obj_as_f32),
+                        ) {
+                            metrics.widths.insert(cid, w);
+                            has_w = true;
+                        }
+                    }
+                    i += 2;
+                }
+                Some(next_obj) => {
+                    if let (Some(c_end), Some(w)) = (
+                        obj_as_u16(next_obj),
+                        w_arr
+                            .get(i + 2)
+                            .and_then(|o| deref_obj(doc, o))
+                            .and_then(obj_as_f32),
+                    ) {
+                        if c_start <= c_end {
+                            if c_end - c_start <= 1024 {
+                                for cid in c_start..=c_end {
+                                    metrics.widths.insert(cid, w);
+                                }
+                            } else {
+                                metrics.ranges.push((c_start, c_end, w));
+                            }
+                            has_w = true;
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    metrics.has_metrics = has_w || dw_opt.is_some();
+    metrics
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,7 +1044,7 @@ fn extract_lopdf_page_spans(
     page_width: f32,
     page_height: f32,
     font_table: &HashMap<String, PdfFontMeta>,
-) -> Vec<RawSpan> {
+) -> Vec<(RawSpan, SpanGapHint)> {
     let Ok(content_bytes) = doc.get_page_content(page_id) else {
         return Vec::new();
     };
@@ -746,20 +1052,26 @@ fn extract_lopdf_page_spans(
         return Vec::new();
     };
 
-    let mut spans = Vec::new();
+    let mut spans: Vec<(RawSpan, SpanGapHint)> = Vec::new();
     let mut cur_font_key = String::new();
     let mut cur_font_size: f32 = 12.0;
     let mut leading: f32 = 14.0;
+    let mut char_spacing: f32 = 0.0;
+    let mut word_spacing: f32 = 0.0;
+    let mut horiz_scale: f32 = 1.0;
     // Text matrix [a, b, c, d, tx, ty]
     let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut line_tm = tm;
-    // Graphics CTM + text rendering mode (`Tr`, where 2 = fill+stroke faux bold) stack
+    // Graphics CTM + text state stack
     let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut cur_tr: i64 = 0;
-    let mut gs_stack: Vec<([f32; 6], i64)> = Vec::new();
-    // Marked-content /ActualText stack (used by krilla & modern PDF writers for shaped Devanagari)
-    let mut actual_text_stack: Vec<Option<String>> = Vec::new();
-    let mut actual_text_emitted = false;
+    let mut gs_stack: Vec<([f32; 6], i64, f32, f32, f32)> = Vec::new();
+    // Marked-content /ActualText stack (used by Chromium/Skia, krilla, & modern PDF writers)
+    let mut actual_text_stack: Vec<Option<ActualTextEntry>> = Vec::new();
+    // Tracks standalone whitespace `Tj`/`TJ` operators (e.g. Chromium/Skia `<0003> Tj`) so the
+    // explicit word space is preserved onto the next non-empty span on the same line.
+    let mut pending_space = false;
+    let mut line_has_span = false;
 
     for op in &content.operations {
         match op.operator.as_str() {
@@ -768,33 +1080,53 @@ fn extract_lopdf_page_spans(
                     Object::Dictionary(d) => d
                         .get(b"ActualText")
                         .ok()
+                        .and_then(|v| deref_obj(doc, v))
                         .and_then(|v| v.as_str().ok())
-                        .map(decode_pdf_string_bytes),
+                        .map(|bytes| ActualTextEntry {
+                            text: decode_pdf_string_bytes(bytes),
+                            emitted: false,
+                            span_idx: None,
+                        }),
                     _ => None,
                 });
-                if actual.is_some() {
-                    actual_text_emitted = false;
-                }
                 actual_text_stack.push(actual);
             }
             "BMC" => {
                 actual_text_stack.push(None);
             }
             "EMC" => {
-                if actual_text_stack.pop().flatten().is_some() {
-                    actual_text_emitted = false;
-                }
+                actual_text_stack.pop();
             }
-            "q" => gs_stack.push((ctm, cur_tr)),
+            "q" => gs_stack.push((ctm, cur_tr, char_spacing, word_spacing, horiz_scale)),
             "Q" => {
-                if let Some((prev_ctm, prev_tr)) = gs_stack.pop() {
+                if let Some((prev_ctm, prev_tr, prev_tc, prev_tw, prev_tz)) = gs_stack.pop() {
                     ctm = prev_ctm;
                     cur_tr = prev_tr;
+                    char_spacing = prev_tc;
+                    word_spacing = prev_tw;
+                    horiz_scale = prev_tz;
                 }
             }
             "Tr" => {
                 if let Some(Object::Integer(mode)) = op.operands.first() {
                     cur_tr = *mode;
+                }
+            }
+            "Tc" => {
+                if let Some(tc) = op.operands.first().and_then(obj_as_f32) {
+                    char_spacing = tc;
+                }
+            }
+            "Tw" => {
+                if let Some(tw) = op.operands.first().and_then(obj_as_f32) {
+                    word_spacing = tw;
+                }
+            }
+            "Tz" => {
+                if let Some(tz) = op.operands.first().and_then(obj_as_f32)
+                    && tz.abs() >= 1.0
+                {
+                    horiz_scale = tz / 100.0;
                 }
             }
             "cm" => {
@@ -807,8 +1139,13 @@ fn extract_lopdf_page_spans(
             "BT" => {
                 tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 line_tm = tm;
+                pending_space = false;
+                line_has_span = false;
             }
-            "ET" => {}
+            "ET" => {
+                pending_space = false;
+                line_has_span = false;
+            }
             "Tf" => {
                 if op.operands.len() >= 2 {
                     if let Ok(name) = op.operands[0].as_name() {
@@ -828,6 +1165,14 @@ fn extract_lopdf_page_spans(
                 if op.operands.len() == 6
                     && let Some(m) = parse_matrix(&op.operands)
                 {
+                    let vertical_move = (m[5] - tm[5]).abs() > 0.5;
+                    let backward_jump = m[4] < tm[4] - cur_font_size * 0.5;
+                    if vertical_move || backward_jump {
+                        pending_space = false;
+                    }
+                    if vertical_move {
+                        line_has_span = false;
+                    }
                     tm = m;
                     line_tm = m;
                 }
@@ -840,49 +1185,126 @@ fn extract_lopdf_page_spans(
                     if op.operator == "TD" {
                         leading = -ty;
                     }
+                    let vertical_move = ty.abs() > 0.5;
+                    let backward_jump = tx < -cur_font_size * 0.5;
+                    if vertical_move || backward_jump {
+                        pending_space = false;
+                    }
+                    if vertical_move {
+                        line_has_span = false;
+                    }
                     let t = [1.0, 0.0, 0.0, 1.0, tx, ty];
                     line_tm = mul_matrix(t, line_tm);
                     tm = line_tm;
                 }
             }
             "T*" => {
+                pending_space = false;
+                line_has_span = false;
                 let t = [1.0, 0.0, 0.0, 1.0, 0.0, -leading];
                 line_tm = mul_matrix(t, line_tm);
                 tm = line_tm;
             }
             "Tj" | "'" | "\"" => {
+                if op.operator == "\"" {
+                    if let Some(aw) = op.operands.first().and_then(obj_as_f32) {
+                        word_spacing = aw;
+                    }
+                    if let Some(ac) = op.operands.get(1).and_then(obj_as_f32) {
+                        char_spacing = ac;
+                    }
+                }
                 if op.operator == "'" || op.operator == "\"" {
+                    pending_space = false;
+                    line_has_span = false;
                     let t = [1.0, 0.0, 0.0, 1.0, 0.0, -leading];
                     line_tm = mul_matrix(t, line_tm);
                     tm = line_tm;
                 }
-                if let Some(actual) = actual_text_stack.iter().rev().find_map(|x| x.as_ref()) {
-                    if !actual_text_emitted && !actual.trim().is_empty() {
-                        let advance = push_span(
-                            &mut spans,
-                            page_number,
-                            llx,
-                            lly,
-                            page_width,
-                            page_height,
-                            tm,
-                            ctm,
+
+                let str_idx = if op.operator == "\"" { 2 } else { 0 };
+                let fmeta = font_table.get(&cur_font_key);
+                let raw_bytes = match op.operands.get(str_idx) {
+                    Some(Object::String(bytes, _)) => Some(bytes.as_slice()),
+                    _ => None,
+                };
+                let exact_advance = raw_bytes.and_then(|bytes| {
+                    fmeta.and_then(|f| {
+                        f.string_advance_text_space(
+                            bytes,
                             cur_font_size,
-                            &cur_font_key,
-                            font_table,
-                            actual.clone(),
-                            cur_tr == 2,
-                        );
-                        tm[4] += advance;
-                        actual_text_emitted = true;
+                            char_spacing,
+                            word_spacing,
+                            horiz_scale,
+                        )
+                    })
+                });
+
+                if let Some(entry) = actual_text_stack.iter_mut().rev().find_map(|x| x.as_mut()) {
+                    if !entry.emitted {
+                        entry.emitted = true;
+                        if !entry.text.trim().is_empty() {
+                            let text = apply_pending_space(
+                                entry.text.clone(),
+                                &mut pending_space,
+                                &spans,
+                            );
+                            let (idx, advance) = push_span(
+                                &mut spans,
+                                page_number,
+                                llx,
+                                lly,
+                                page_width,
+                                page_height,
+                                tm,
+                                ctm,
+                                cur_font_size,
+                                &cur_font_key,
+                                font_table,
+                                text,
+                                cur_tr == 2,
+                                exact_advance,
+                            );
+                            entry.span_idx = Some(idx);
+                            line_has_span = true;
+                            advance_tm(&mut tm, advance);
+                        } else if !entry.text.is_empty() {
+                            if line_has_span
+                                && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
+                            {
+                                pending_space = true;
+                            }
+                            let adv = exact_advance
+                                .unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                            advance_tm(&mut tm, adv);
+                        }
+                    } else {
+                        // Subsequent glyph(s) belonging to the same /ActualText span: keep bbox.x1
+                        // and `tm` accurate so intra-word glyphs never leave artificial gaps.
+                        if let Some(dx) = exact_advance {
+                            if let Some(idx) = entry.span_idx {
+                                extend_span_x(
+                                    &mut spans[idx].0,
+                                    tm,
+                                    ctm,
+                                    dx,
+                                    llx,
+                                    page_width,
+                                );
+                            }
+                            advance_tm(&mut tm, dx);
+                        } else if let Some(idx) = entry.span_idx {
+                            extend_span_x(&mut spans[idx].0, tm, ctm, 0.0, llx, page_width);
+                        }
                     }
                     continue;
                 }
-                let str_idx = if op.operator == "\"" { 2 } else { 0 };
-                if let Some(Object::String(bytes, _)) = op.operands.get(str_idx) {
-                    let raw = decode_with_font(bytes, font_table.get(&cur_font_key));
+
+                if let Some(bytes) = raw_bytes {
+                    let raw = decode_with_font(bytes, fmeta);
                     if !raw.trim().is_empty() {
-                        let advance = push_span(
+                        let text = apply_pending_space(raw, &mut pending_space, &spans);
+                        let (_idx, advance) = push_span(
                             &mut spans,
                             page_number,
                             llx,
@@ -894,63 +1316,166 @@ fn extract_lopdf_page_spans(
                             cur_font_size,
                             &cur_font_key,
                             font_table,
-                            raw,
+                            text,
                             cur_tr == 2,
+                            exact_advance,
                         );
-                        tm[4] += advance;
+                        line_has_span = true;
+                        advance_tm(&mut tm, advance);
+                    } else if !raw.is_empty() && raw.chars().any(char::is_whitespace) {
+                        if line_has_span
+                            && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
+                        {
+                            pending_space = true;
+                        }
+                        let adv =
+                            exact_advance.unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                        advance_tm(&mut tm, adv);
                     }
                 }
             }
             "TJ" => {
-                if let Some(actual) = actual_text_stack.iter().rev().find_map(|x| x.as_ref()) {
-                    if !actual_text_emitted && !actual.trim().is_empty() {
-                        let advance = push_span(
-                            &mut spans,
-                            page_number,
-                            llx,
-                            lly,
-                            page_width,
-                            page_height,
-                            tm,
-                            ctm,
-                            cur_font_size,
-                            &cur_font_key,
-                            font_table,
-                            actual.clone(),
-                            cur_tr == 2,
-                        );
-                        tm[4] += advance;
-                        actual_text_emitted = true;
-                    }
-                    continue;
-                }
                 if let Some(Object::Array(items)) = op.operands.first() {
-                    let mut combined = String::new();
                     let fmeta = font_table.get(&cur_font_key);
+                    let tj_thresh = fmeta.map_or(-160.0, PdfFontMeta::tj_space_threshold);
+
+                    // Compute leading numeric adjustments before the first string so `tm` sits
+                    // at the true start of the first glyph, and compute exact total advance.
+                    let mut leading_adj_text = 0.0f32;
+                    let mut seen_string = false;
+                    let mut body_exact_advance = Some(0.0f32);
+                    let mut combined = String::new();
+
                     for item in items {
                         match item {
                             Object::String(bytes, _) => {
+                                seen_string = true;
                                 combined.push_str(&decode_with_font(bytes, fmeta));
+                                if let Some(acc) = body_exact_advance.as_mut() {
+                                    if let Some(adv) = fmeta.and_then(|f| {
+                                        f.string_advance_text_space(
+                                            bytes,
+                                            cur_font_size,
+                                            char_spacing,
+                                            word_spacing,
+                                            horiz_scale,
+                                        )
+                                    }) {
+                                        *acc += adv;
+                                    } else {
+                                        body_exact_advance = None;
+                                    }
+                                }
                             }
-                            Object::Integer(adj)
-                                if *adj < -180
-                                    && !combined.is_empty()
-                                    && !combined.ends_with(' ') =>
-                            {
-                                combined.push(' ');
+                            Object::Integer(adj) => {
+                                let adj_f = *adj as f32;
+                                let delta = -adj_f / 1000.0 * cur_font_size * horiz_scale;
+                                if !seen_string {
+                                    leading_adj_text += delta;
+                                } else {
+                                    if let Some(acc) = body_exact_advance.as_mut() {
+                                        *acc += delta;
+                                    }
+                                    if adj_f < tj_thresh
+                                        && !combined.is_empty()
+                                        && !combined.ends_with(' ')
+                                    {
+                                        combined.push(' ');
+                                    }
+                                }
                             }
-                            Object::Real(adj)
-                                if *adj < -180.0
-                                    && !combined.is_empty()
-                                    && !combined.ends_with(' ') =>
-                            {
-                                combined.push(' ');
+                            Object::Real(adj) => {
+                                let adj_f = *adj;
+                                let delta = -adj_f / 1000.0 * cur_font_size * horiz_scale;
+                                if !seen_string {
+                                    leading_adj_text += delta;
+                                } else {
+                                    if let Some(acc) = body_exact_advance.as_mut() {
+                                        *acc += delta;
+                                    }
+                                    if adj_f < tj_thresh
+                                        && !combined.is_empty()
+                                        && !combined.ends_with(' ')
+                                    {
+                                        combined.push(' ');
+                                    }
+                                }
                             }
                             _ => {}
                         }
                     }
+
+                    if leading_adj_text.abs() > f32::EPSILON {
+                        advance_tm(&mut tm, leading_adj_text);
+                    }
+                    let exact_advance = if seen_string {
+                        body_exact_advance
+                    } else {
+                        Some(0.0)
+                    };
+
+                    if let Some(entry) = actual_text_stack.iter_mut().rev().find_map(|x| x.as_mut())
+                    {
+                        if !entry.emitted {
+                            entry.emitted = true;
+                            if !entry.text.trim().is_empty() {
+                                let text = apply_pending_space(
+                                    entry.text.clone(),
+                                    &mut pending_space,
+                                    &spans,
+                                );
+                                let (idx, advance) = push_span(
+                                    &mut spans,
+                                    page_number,
+                                    llx,
+                                    lly,
+                                    page_width,
+                                    page_height,
+                                    tm,
+                                    ctm,
+                                    cur_font_size,
+                                    &cur_font_key,
+                                    font_table,
+                                    text,
+                                    cur_tr == 2,
+                                    exact_advance,
+                                );
+                                entry.span_idx = Some(idx);
+                                line_has_span = true;
+                                advance_tm(&mut tm, advance);
+                            } else if !entry.text.is_empty() {
+                                if line_has_span
+                                    && !spans
+                                        .last()
+                                        .is_some_and(|(s, _)| s.raw_text.ends_with(' '))
+                                {
+                                    pending_space = true;
+                                }
+                                let adv = exact_advance
+                                    .unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                                advance_tm(&mut tm, adv);
+                            }
+                        } else if let Some(dx) = exact_advance {
+                            if let Some(idx) = entry.span_idx {
+                                extend_span_x(
+                                    &mut spans[idx].0,
+                                    tm,
+                                    ctm,
+                                    dx,
+                                    llx,
+                                    page_width,
+                                );
+                            }
+                            advance_tm(&mut tm, dx);
+                        } else if let Some(idx) = entry.span_idx {
+                            extend_span_x(&mut spans[idx].0, tm, ctm, 0.0, llx, page_width);
+                        }
+                        continue;
+                    }
+
                     if !combined.trim().is_empty() {
-                        let advance = push_span(
+                        let text = apply_pending_space(combined, &mut pending_space, &spans);
+                        let (_idx, advance) = push_span(
                             &mut spans,
                             page_number,
                             llx,
@@ -962,10 +1487,25 @@ fn extract_lopdf_page_spans(
                             cur_font_size,
                             &cur_font_key,
                             font_table,
-                            combined,
+                            text,
                             cur_tr == 2,
+                            exact_advance,
                         );
-                        tm[4] += advance;
+                        line_has_span = true;
+                        advance_tm(&mut tm, advance);
+                    } else if !combined.is_empty() && combined.chars().any(char::is_whitespace) {
+                        if line_has_span
+                            && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
+                        {
+                            pending_space = true;
+                        }
+                        let adv =
+                            exact_advance.unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                        advance_tm(&mut tm, adv);
+                    } else if let Some(dx) = exact_advance
+                        && dx.abs() > f32::EPSILON
+                    {
+                        advance_tm(&mut tm, dx);
                     }
                 }
             }
@@ -976,9 +1516,46 @@ fn extract_lopdf_page_spans(
     spans
 }
 
+fn apply_pending_space(
+    mut text: String,
+    pending_space: &mut bool,
+    spans: &[(RawSpan, SpanGapHint)],
+) -> String {
+    if *pending_space {
+        *pending_space = false;
+        let prev_ends_ws = spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '));
+        if !prev_ends_ws && !text.starts_with(' ') {
+            text.insert(0, ' ');
+        }
+    }
+    text
+}
+
+fn advance_tm(tm: &mut [f32; 6], dx_text: f32) {
+    *tm = mul_matrix([1.0, 0.0, 0.0, 1.0, dx_text, 0.0], *tm);
+}
+
+fn extend_span_x(
+    span: &mut RawSpan,
+    tm: [f32; 6],
+    ctm: [f32; 6],
+    dx_text: f32,
+    llx: f32,
+    page_width: f32,
+) {
+    let combined = mul_matrix(tm, ctm);
+    let x_pt = combined[4];
+    let scale_x = combined[0].hypot(combined[1]);
+    let w_pt = dx_text * scale_x;
+    let nx0 = ((x_pt - llx) / page_width).clamp(0.0, 1.0);
+    let nx1 = ((x_pt + w_pt - llx) / page_width).clamp(0.0, 1.0);
+    span.bbox.x0 = span.bbox.x0.min(nx0.min(nx1));
+    span.bbox.x1 = span.bbox.x1.max(nx0.max(nx1));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_span(
-    spans: &mut Vec<RawSpan>,
+    spans: &mut Vec<(RawSpan, SpanGapHint)>,
     page_number: usize,
     llx: f32,
     lly: f32,
@@ -991,37 +1568,60 @@ fn push_span(
     font_table: &HashMap<String, PdfFontMeta>,
     raw_text: String,
     is_faux_bold: bool,
-) -> f32 {
+    exact_advance_text_space: Option<f32>,
+) -> (usize, f32) {
     let combined = mul_matrix(tm, ctm);
     let x_pt = combined[4];
     let y_pt = combined[5];
+    let scale_x = combined[0].hypot(combined[1]).max(0.01);
     let eff_fs = (font_size * (combined[3].hypot(combined[2])).max(0.01)).max(4.0);
-    // Estimate horizontal advance (~0.52 * font_size per glyph)
-    let approx_w = (raw_text.chars().count() as f32 * eff_fs * 0.52).max(eff_fs * 0.5);
+
+    let (w_pt, advance_text, exact_width) = if let Some(adv_text) = exact_advance_text_space {
+        ((adv_text * scale_x).max(0.0), adv_text, true)
+    } else {
+        // Fallback estimate (~0.52 * font_size per glyph) when font widths are unavailable
+        let approx_w = (raw_text.chars().count() as f32 * eff_fs * 0.52).max(eff_fs * 0.5);
+        (approx_w, approx_w / scale_x, false)
+    };
 
     let x0 = (x_pt - llx) / page_width;
-    let x1 = (x_pt + approx_w - llx) / page_width;
+    let x1 = (x_pt + w_pt - llx) / page_width;
     let y_top = page_height - (y_pt - lly) - eff_fs * 0.85;
     let y_bot = page_height - (y_pt - lly) + eff_fs * 0.25;
     let y0 = y_top / page_height;
     let y1 = y_bot / page_height;
 
-    let (raw_font_name, font_fingerprint) = font_table
-        .get(font_key)
+    let fmeta = font_table.get(font_key);
+    let (raw_font_name, font_fingerprint) = fmeta
         .map(|m| (m.raw_base_font.clone(), m.fingerprint.clone()))
         .unwrap_or_else(|| (font_key.to_string(), String::new()));
 
-    spans.push(RawSpan {
-        page_number,
-        bbox: BBox::clamped(x0, y0, x1, y1),
-        raw_font_name,
-        font_fingerprint,
-        font_size: eff_fs,
-        raw_text,
-        is_faux_bold,
-    });
+    let hint = if exact_width {
+        SpanGapHint {
+            exact_width: true,
+            space_gap_pt: fmeta
+                .map(|m| m.geometric_space_gap_pt(eff_fs))
+                .unwrap_or(eff_fs * 0.20),
+        }
+    } else {
+        SpanGapHint::default()
+    };
 
-    approx_w / (combined[0].hypot(combined[1])).max(0.01)
+    let idx = spans.len();
+    spans.push((
+        RawSpan {
+            page_number,
+            bbox: BBox::clamped(x0, y0, x1, y1),
+            raw_font_name,
+            font_fingerprint,
+            font_size: eff_fs,
+            raw_text,
+            is_faux_bold,
+        },
+        hint,
+    ));
+
+    (idx, advance_text)
 }
 
 /// Decode PDF string bytes using the font's `/ToUnicode` CMap when present (handling both
@@ -1124,11 +1724,12 @@ fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
 
         if in_bfchar {
             let tokens = extract_hex_tokens(line);
-            if tokens.len() >= 2
-                && let (Ok(code), Some(uni)) =
-                    (u16::from_str_radix(tokens[0], 16), decode_utf16be_hex(tokens[1]))
-            {
-                map.insert(code, uni);
+            for pair in tokens.as_chunks::<2>().0 {
+                if let (Ok(code), Some(uni)) =
+                    (u16::from_str_radix(pair[0], 16), decode_utf16be_hex(pair[1]))
+                {
+                    map.insert(code, uni);
+                }
             }
         } else if in_bfrange {
             let tokens = extract_hex_tokens(line);
@@ -1259,6 +1860,13 @@ fn obj_as_f32(obj: &Object) -> Option<f32> {
     match obj {
         Object::Integer(i) => Some(*i as f32),
         Object::Real(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn obj_as_u16(obj: &Object) -> Option<u16> {
+    match obj {
+        Object::Integer(i) => u16::try_from(*i).ok(),
         _ => None,
     }
 }

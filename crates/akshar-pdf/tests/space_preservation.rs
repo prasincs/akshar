@@ -1,0 +1,495 @@
+use akshar_pdf::extract_document_from_bytes;
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Object, Stream, StringFormat, dictionary};
+
+fn hex_str(bytes: Vec<u8>) -> Object {
+    Object::String(bytes, StringFormat::Hexadecimal)
+}
+
+fn utf16be_actual_text(text: &str) -> Object {
+    let mut bytes = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    hex_str(bytes)
+}
+
+fn actual_text_bdc(text: &str) -> Operation {
+    Operation::new(
+        "BDC",
+        vec![
+            Object::Name(b"Span".to_vec()),
+            Object::Dictionary(dictionary! {
+                "ActualText" => utf16be_actual_text(text),
+            }),
+        ],
+    )
+}
+
+fn build_type0_pdf(
+    include_widths: bool,
+    content_ops: Vec<Operation>,
+) -> Vec<u8> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let to_unicode_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+18 beginbfchar
+<0003> <0020>
+<001F> <093E>
+<0028> <0947>
+<0038> <0915>
+<003F> <091C>
+<004B> <0928>
+<004C> <092A>
+<0052> <0930>
+<0053> <0932>
+<0054> <0935>
+<0055> <0936>
+<0057> <0938>
+<0130> <0924094D0930>
+<0135> <092A094D0930>
+<01FA> <0000>
+<0221> <0000>
+<0340> <2014>
+<0080> <0964>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+    let to_unicode_id = doc.add_object(Stream::new(Dictionary::new(), to_unicode_cmap.to_vec()));
+
+    let mut cid_font_dict = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "AAAAAA+Kalimati",
+        "CIDToGIDMap" => "Identity",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+    };
+
+    if include_widths {
+        // Real Devanagari glyph widths (in 1/1000 em) matching NotoSansDevanagari/Kalimati:
+        // 0x0003 (space) = 260, 0x001F (ा) = DW 294, 0x0028 (े) = 0, 0x0038 (क) = 830,
+        // 0x003F (ज) = 786, 0x004B (न) = 615, 0x004C (प) = 615, 0x0052 (र) = 441,
+        // 0x0053 (ल) = 738, 0x0054 (व) = 604, 0x0055 (श) = 759, 0x0057 (स) = 738,
+        // 0x0080 (।) = 379, 0x0130 (त्र) = 604, 0x0135 (प्र) = 615, 0x01FA (reph) = 0,
+        // 0x0221 (ि) = DW 294, 0x0340 (—) = 1000.
+        cid_font_dict.set("DW", 294);
+        cid_font_dict.set(
+            "W",
+            vec![
+                3.into(),
+                vec![260.into()].into(),
+                40.into(),
+                40.into(),
+                0.into(),
+                56.into(),
+                vec![830.into()].into(),
+                63.into(),
+                vec![786.into()].into(),
+                75.into(),
+                vec![615.into(), 615.into()].into(),
+                82.into(),
+                vec![441.into(), 738.into(), 604.into(), 759.into()].into(),
+                87.into(),
+                vec![738.into()].into(),
+                128.into(),
+                vec![379.into()].into(),
+                304.into(),
+                vec![604.into()].into(),
+                309.into(),
+                vec![615.into()].into(),
+                506.into(),
+                vec![0.into()].into(),
+                832.into(),
+                vec![1000.into()].into(),
+            ],
+        );
+    }
+
+    let cid_font_id = doc.add_object(cid_font_dict);
+    let type0_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "AAAAAA+Kalimati",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid_font_id.into()],
+        "ToUnicode" => to_unicode_id,
+    });
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => type0_font_id,
+        },
+    });
+
+    let content = Content {
+        operations: content_ops,
+    };
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save synthetic Type0 PDF");
+    out
+}
+
+/// Regression test for GitHub Issue #5: Chromium/Skia browser Print-to-PDF emits Type0/CID
+/// Devanagari text with `/ActualText` marked content, per-glyph `Td` offsets, and standalone
+/// `<0003> Tj` space operators. Every word space must be preserved with zero intra-word splits.
+#[test]
+fn type0_cid_standalone_space_tj_and_actual_text_preserves_word_spaces() {
+    // Line 1: "नेपाल राजपत्र — सार्वजनिक प्रशासन"
+    // Line 2: "नेपाल सरकार ।" (also checks trailing space does not bleed across BT/ET)
+    let ops = vec![
+        // Chromium-style top-down CTM (0.75 scale, flipped Y)
+        Operation::new(
+            "cm",
+            vec![
+                0.75.into(),
+                0.into(),
+                0.into(),
+                (-0.75).into(),
+                27.75.into(),
+                764.25.into(),
+            ],
+        ),
+        // --- Line 1 ---
+        Operation::new("BT", vec![]),
+        actual_text_bdc("ने"),
+        Operation::new("Tf", vec!["F1".into(), 20.into()]),
+        Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), (-1).into(), 48.into(), 70.into()],
+        ),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B])]),
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x28])]),
+        Operation::new("EMC", vec![]),
+        actual_text_bdc("पा"),
+        Operation::new("Td", vec![(-0.000015).into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4C])]),
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![5.88.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x53])]), // ल
+        Operation::new("Td", vec![14.76.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // EXPLICIT SPACE
+        actual_text_bdc("रा"),
+        Operation::new("Td", vec![5.20.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x52])]),
+        Operation::new("Td", vec![8.82.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![5.88.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x3F])]), // ज
+        Operation::new("Td", vec![15.72.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4C])]), // प
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x01, 0x30])]), // त्र
+        Operation::new("Td", vec![12.08.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // EXPLICIT SPACE
+        Operation::new("Td", vec![5.20.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03, 0x40, 0x00, 0x03])]), // "— "
+        actual_text_bdc("सा"),
+        Operation::new("Td", vec![25.20.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x57])]),
+        Operation::new("Td", vec![14.76.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        actual_text_bdc("र्व"),
+        Operation::new("Td", vec![5.88.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x54])]),
+        Operation::new("Td", vec![12.08.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x01, 0xFA])]),
+        Operation::new("EMC", vec![]),
+        // No Td after EMC (matches Chromium/Skia stream after zero-width glyph!)
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x3F])]), // ज
+        actual_text_bdc("नि"),
+        Operation::new("Td", vec![15.72.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x02, 0x21])]),
+        Operation::new("Td", vec![5.88.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x38])]), // क
+        Operation::new("Td", vec![16.60.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // EXPLICIT SPACE
+        Operation::new("Td", vec![5.20.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x01, 0x35])]), // प्र
+        actual_text_bdc("शा"),
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x55])]),
+        Operation::new("Td", vec![15.18.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![5.88.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x57])]), // स
+        Operation::new("Td", vec![14.76.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B])]), // न
+        Operation::new("Td", vec![12.30.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // trailing space at EOL
+        Operation::new("ET", vec![]),
+        // --- Line 2 ---
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 14.into()]),
+        Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), (-1).into(), 48.into(), 110.into()],
+        ),
+        actual_text_bdc("ने"),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B])]),
+        Operation::new("Td", vec![8.61.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x28])]),
+        Operation::new("EMC", vec![]),
+        actual_text_bdc("पा"),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4C])]),
+        Operation::new("Td", vec![8.61.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![4.116.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x53])]), // ल
+        Operation::new("Td", vec![10.332.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // EXPLICIT SPACE
+        Operation::new("Td", vec![3.64.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x57])]), // स
+        Operation::new("Td", vec![10.332.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x52])]), // र
+        actual_text_bdc("का"),
+        Operation::new("Td", vec![6.174.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x38])]),
+        Operation::new("Td", vec![11.62.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Td", vec![4.116.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x52])]), // र
+        Operation::new("Td", vec![6.174.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x03])]), // EXPLICIT SPACE
+        Operation::new("Td", vec![3.64.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x80])]), // ।
+        Operation::new("ET", vec![]),
+    ];
+
+    // Test both WITH `/W`+`/DW` metrics and WITHOUT `/W`+`/DW` metrics
+    for include_widths in [true, false] {
+        let pdf_bytes = build_type0_pdf(include_widths, ops.clone());
+        let extracted =
+            extract_document_from_bytes(&pdf_bytes, None).expect("extract Type0 CID PDF");
+        assert_eq!(extracted.page_count, 1);
+        let page = &extracted.pages[0];
+        assert_eq!(
+            page.blocks.len(),
+            2,
+            "include_widths={include_widths}: expected 2 lines, got {:?}",
+            page.blocks
+                .iter()
+                .map(|b| &b.transcoded_text)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            page.blocks[0].transcoded_text, "नेपाल राजपत्र — सार्वजनिक प्रशासन",
+            "include_widths={include_widths}"
+        );
+        assert_eq!(
+            page.blocks[1].transcoded_text, "नेपाल सरकार ।",
+            "include_widths={include_widths}"
+        );
+    }
+}
+
+/// Verify `TJ` standalone whitespace runs (`[<0003>] TJ`), font-aware negative kerning word
+/// breaks (`-170`), and tight intra-word kerning (`-50`, must NOT split syllables).
+#[test]
+fn type0_cid_tj_array_whitespace_and_kerning_thresholds() {
+    // Line 1: "सरकार प्रशासन" via `[<0057> -50 <0052> <0038> <001F> <0052>] TJ` + `[<0003>] TJ` + `[<0135> <0055> <001F> <0057> <004B>] TJ`
+    // Line 2: "नेपाल प्रशासन" via kerning-only `-170` word break inside `TJ` (no space glyph!)
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()],
+        ),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                hex_str(vec![0x00, 0x57]), // स
+                Object::Integer(-50),      // tiny intra-word kerning: MUST NOT insert space
+                hex_str(vec![0x00, 0x52, 0x00, 0x38, 0x00, 0x1F, 0x00, 0x52]), // रकार
+            ])],
+        ),
+        // Standalone whitespace TJ run
+        Operation::new("TJ", vec![Object::Array(vec![hex_str(vec![0x00, 0x03])])]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![hex_str(vec![
+                0x01, 0x35, 0x00, 0x55, 0x00, 0x1F, 0x00, 0x57, 0x00, 0x4B,
+            ])])], // प्रशासन
+        ),
+        // Line 2: word space encoded purely via tight negative TJ adjustment (-170)
+        Operation::new("Td", vec![0.into(), (-24).into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53]), // नेपाल
+                Object::Integer(-170), // word gap (~65% of 260 space width)
+                hex_str(vec![0x01, 0x35, 0x00, 0x55, 0x00, 0x1F, 0x00, 0x57, 0x00, 0x4B]), // प्रशासन
+            ])],
+        ),
+        Operation::new("ET", vec![]),
+    ];
+
+    let pdf_bytes = build_type0_pdf(true, ops);
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract TJ PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 2);
+    assert_eq!(page.blocks[0].transcoded_text, "सरकार प्रशासन");
+    assert_eq!(page.blocks[1].transcoded_text, "नेपाल प्रशासन");
+}
+
+/// Verify that when a Type0/CID PDF omits space glyphs completely and relies on `Td` positioning
+/// with exact `/W` glyph widths, word gaps (~3.1pt at 12pt font) insert spaces while zero-gap
+/// intra-word `Td` steps do not split words.
+#[test]
+fn type0_cid_geometric_td_word_gap_without_space_glyph() {
+    // At 12pt: स (738) = 8.856, र (441) = 5.292, क (830) = 9.96, ा (294) = 3.528, र (441) = 5.292
+    // Word gap = 3.12pt (260/1000 * 12) with NO <0003> Tj emitted at all!
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()],
+        ),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x57])]), // स
+        Operation::new("Td", vec![8.856.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x52])]), // र
+        Operation::new("Td", vec![5.292.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x38])]), // क
+        Operation::new("Td", vec![9.96.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x1F])]), // ा
+        Operation::new("Td", vec![3.528.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x52])]), // र
+        // Jump by र's width (5.292) + space width (3.12) = 8.412pt (NO space glyph!)
+        Operation::new("Td", vec![8.412.into(), 0.into()]),
+        Operation::new(
+            "Tj",
+            vec![hex_str(vec![0x01, 0x35, 0x00, 0x55, 0x00, 0x1F, 0x00, 0x57, 0x00, 0x4B])],
+        ), // प्रशासन
+        Operation::new("ET", vec![]),
+    ];
+
+    let pdf_bytes = build_type0_pdf(true, ops);
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract geometric PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 1);
+    assert_eq!(page.blocks[0].transcoded_text, "सरकार प्रशासन");
+}
+
+/// Regression guard: legacy Preeti PDFs with standalone `( ) Tj` spaces and tight intra-word
+/// `Td` glyph splits must continue transcoding accurately with zero spurious spaces.
+#[test]
+fn preeti_simple_font_standalone_space_and_tight_spans_no_regression() {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let preeti_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "ABCDEF+Preeti",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => preeti_font_id,
+        },
+    });
+
+    // "g]kfn" (नेपाल) + standalone "( ) Tj" + ";/sf/" (सरकार)
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()],
+            ),
+            Operation::new("Tj", vec![Object::string_literal("g]kfn")]),
+            Operation::new("Td", vec![35.into(), 0.into()]),
+            Operation::new("Tj", vec![Object::string_literal(" ")]),
+            Operation::new("Td", vec![4.into(), 0.into()]),
+            Operation::new("Tj", vec![Object::string_literal(";/sf/")]),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).expect("save Preeti PDF");
+
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract Preeti PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 1);
+    assert_eq!(page.blocks[0].transcoded_text, "नेपाल सरकार");
+}
