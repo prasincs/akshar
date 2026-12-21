@@ -298,7 +298,12 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
             assert fb["encoding"] in ("unicode", "legacy_ascii", "latin", "unknown"), f"Invalid encoding attr: {fb}"
         print(f"[PASS] 1. Dashboard mounted, WebMCP ready ({len(global_tools)} tools), & {len(dash_font_badges)} font provenance badge(s) verified")
 
-        # 2. Test Fuzzy Romanized + Devanagari search on Dashboard (`samjhauta` -> matches `सम्झौता`!)
+        # 2. Test Standard Exact, Regex, and opt-in Fuzzy Romanized search on Dashboard
+        for tid in ["fts-search-case", "fts-search-word", "fts-search-regex", "fts-search-fuzzy"]:
+            assert cdp.eval_js(f"!!document.querySelector('[data-testid=\"{tid}\"]')"), f"Missing Dashboard toggle {tid}"
+        assert cdp.eval_js("document.querySelector('[data-testid=\"fts-search-fuzzy\"]').getAttribute('aria-pressed') === 'false'"), "Dashboard Fuzzy should default OFF"
+
+        # 2a. Exact search for Romanized `samjhauta` shows 0 exact hits + 1-click Try Fuzzy button
         cdp.eval_js(
             """(() => {
                 const inp = document.querySelector('[data-testid="fts-search-input"]');
@@ -308,11 +313,44 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
             })()"""
         )
         cdp.wait_for(
+            "!!document.querySelector('[data-testid=\"fts-try-fuzzy-btn\"]') || document.querySelectorAll('[data-testid=\"fts-hit\"]').length > 0",
+            label="Dashboard Exact search response",
+        )
+        # Enable Fuzzy toggle and confirm `samjhauta` -> matches `सम्झौता`!
+        cdp.eval_js("document.querySelector('[data-testid=\"fts-search-fuzzy\"]').click()")
+        cdp.wait_for(
             "document.querySelectorAll('[data-testid=\"fts-hit\"]').length > 0",
             label="Fuzzy Romanized Dashboard search response",
         )
         hit_count = cdp.eval_js("document.querySelectorAll('[data-testid=\"fts-hit\"]').length")
-        print(f"[PASS] 2. Dashboard Fuzzy Romanized search (`samjhauta` -> `सम्झौता`) returned {hit_count} hit(s)")
+
+        # 2b. Test Dashboard Regex mode (invalid regex shows error banner; valid regex matches)
+        cdp.eval_js(
+            """(() => {
+                document.querySelector('[data-testid="fts-search-regex"]').click();
+                const inp = document.querySelector('[data-testid="fts-search-input"]');
+                inp.value = '[unclosed';
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                document.querySelector('[data-testid="fts-search-btn"]').click();
+            })()"""
+        )
+        cdp.wait_for(
+            "!!document.querySelector('[data-testid=\"fts-search-error\"]')",
+            label="Dashboard invalid regex inline error",
+        )
+        cdp.eval_js(
+            """(() => {
+                const inp = document.querySelector('[data-testid="fts-search-input"]');
+                inp.value = 'सम्झौता|नेपाल|दफा';
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                document.querySelector('[data-testid="fts-search-btn"]').click();
+            })()"""
+        )
+        cdp.wait_for(
+            "!document.querySelector('[data-testid=\"fts-search-error\"]') && document.querySelectorAll('[data-testid=\"fts-hit\"]').length > 0",
+            label="Dashboard valid regex matches",
+        )
+        print(f"[PASS] 2. Dashboard Standard Find, Regex, & opt-in ≈ Fuzzy (`samjhauta` -> `सम्झौता`, {hit_count} hit(s)) verified")
 
         # 3. Test AI Settings Modal (no hardcoded vendor presets + Pull Models + Local llama.cpp)
         cdp.eval_js("document.querySelector('[data-testid=\"open-settings-btn\"]').click()")
@@ -510,11 +548,55 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         assert focused_jump, "Vim `:` should focus page-jump-input"
         cdp.eval_js("document.activeElement.blur()")
 
-        # Test Vim `/` opens in-document fuzzy search (Romanized `bikri` -> matches `विक्रि`/`बिक्री` across pages!)
+        # Test Vim `/` opens in-document Standard Find (Exact, Regex, and opt-in ≈ Fuzzy `bikri` -> `विक्रि`/`बिक्री`)
         cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }))")
-        cdp.wait_for("!!document.querySelector('[data-testid=\"workbench-search-input\"]')", label="Workbench fuzzy search bar open on /")
+        cdp.wait_for("!!document.querySelector('[data-testid=\"workbench-search-input\"]')", label="Workbench Find bar open on /")
+        for tid in ["workbench-search-case", "workbench-search-word", "workbench-search-regex", "workbench-search-fuzzy"]:
+            assert cdp.eval_js(f"!!document.querySelector('[data-testid=\"{tid}\"]')"), f"Missing Workbench toggle {tid}"
+        assert cdp.eval_js("document.querySelector('[data-testid=\"workbench-search-fuzzy\"]').getAttribute('aria-pressed') === 'false'"), "Workbench Fuzzy should default OFF"
+
+        # Exact Find (default mode) matches first_word verbatim
+        cdp.eval_js(
+            f"""(() => {{
+                const inp = document.querySelector('[data-testid="workbench-search-input"]');
+                inp.value = {json.dumps(first_word)};
+                inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            }})()"""
+        )
+        cdp.wait_for(
+            "document.querySelectorAll('[data-testid=\"workbench-search-hit\"]').length > 0",
+            label="Workbench Exact Find matches",
+        )
+
+        # Regex mode: invalid regex renders inline error badge, valid regex matches
         cdp.eval_js(
             """(() => {
+                document.querySelector('[data-testid="workbench-search-regex"]').click();
+                const inp = document.querySelector('[data-testid="workbench-search-input"]');
+                inp.value = '[unclosed';
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+            })()"""
+        )
+        cdp.wait_for(
+            "!!document.querySelector('[data-testid=\"workbench-search-error\"]')",
+            label="Workbench invalid regex error badge",
+        )
+        cdp.eval_js(
+            """(() => {
+                const inp = document.querySelector('[data-testid="workbench-search-input"]');
+                inp.value = 'विक्रि|बिक्री|सम्झौता|नेपाल';
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+            })()"""
+        )
+        cdp.wait_for(
+            "!document.querySelector('[data-testid=\"workbench-search-error\"]') && document.querySelectorAll('[data-testid=\"workbench-search-hit\"]').length > 0",
+            label="Workbench valid regex matches",
+        )
+
+        # Opt-in ≈ Fuzzy mode: Romanized `bikri` matches `विक्रि`/`बिक्री` across pages
+        cdp.eval_js(
+            """(() => {
+                document.querySelector('[data-testid="workbench-search-fuzzy"]').click();
                 const inp = document.querySelector('[data-testid="workbench-search-input"]');
                 inp.value = 'bikri';
                 inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -526,8 +608,14 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         )
         wb_hits = cdp.eval_js("document.querySelectorAll('[data-testid=\"workbench-search-hit\"]').length")
         cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
-        cdp.wait_for("!document.querySelector('[data-testid=\"workbench-search-bar\"]')", label="Workbench fuzzy search close on Esc")
-        print(f"[PASS] 6b. Vim mode & in-document fuzzy search (`/` `bikri` -> {wb_hits} hits) verified")
+        cdp.wait_for("!document.querySelector('[data-testid=\"workbench-search-bar\"]')", label="Workbench Find bar close on Esc")
+
+        # Verify Ctrl+F also opens Workbench Find bar
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }))")
+        cdp.wait_for("!!document.querySelector('[data-testid=\"workbench-search-input\"]')", label="Workbench Find bar open on Ctrl+F")
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+        cdp.wait_for("!document.querySelector('[data-testid=\"workbench-search-bar\"]')", label="Workbench Find bar close after Ctrl+F")
+        print(f"[PASS] 6b. Vim mode & Standard/Regex/≈Fuzzy Find (`/` & Ctrl+F, `bikri` -> {wb_hits} hits) verified")
 
         # 6c. Verify prominent Modified-Blocks highlights & navigator in the PDF view
         mod_total_txt = cdp.eval_js("document.querySelector('[data-testid=\"pdf-modified-total\"]')?.innerText || ''")

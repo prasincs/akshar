@@ -2,8 +2,8 @@ pub mod fuzzy;
 pub mod reverse;
 pub mod romanized;
 pub use fuzzy::{
-    CompiledFuzzyQuery, FuzzyMatch, FuzzyMatchKind, fuzzy_match_block, nepali_orthographic_fold,
-    phonetic_skeleton,
+    CompiledFuzzyQuery, CompiledSearchQuery, FuzzyMatch, FuzzyMatchKind, SearchOptions,
+    fuzzy_match_block, nepali_orthographic_fold, phonetic_skeleton,
 };
 pub use reverse::unicode_to_preeti;
 pub use romanized::romanized_to_devanagari;

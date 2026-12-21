@@ -4,7 +4,8 @@ use crate::issue_report::IssueReportModal;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index, step_wrapped};
 use crate::webmcp;
 use akshar_transcode::{
-    FuzzyMatchKind, fuzzy_match_block, resolve_font, romanized_to_devanagari, transcode,
+    CompiledSearchQuery, FuzzyMatchKind, SearchOptions, resolve_font, romanized_to_devanagari,
+    transcode,
 };
 use akshar_types::{
     AppConfigDto, ArenaCandidateChoice, ArenaVoteRequest, BlockDto, BlockStyle, CmapHealth,
@@ -267,6 +268,10 @@ pub fn WorkbenchPage(
     let issue_report_block_id = RwSignal::new(Option::<String>::None);
     let doc_search_query = RwSignal::new(String::new());
     let doc_search_idx = RwSignal::new(0usize);
+    let search_case = RwSignal::new(false);
+    let search_word = RwSignal::new(false);
+    let search_regex = RwSignal::new(false);
+    let search_fuzzy = RwSignal::new(false);
     let doc_search_ref = NodeRef::<leptos::html::Input>::new();
     let focus_search_pending = RwSignal::new(false);
 
@@ -299,13 +304,20 @@ pub fn WorkbenchPage(
         }
     });
 
-    // Live client-side Wasm fuzzy search across ALL pages of the open document
-    let doc_search_hits = Memo::new(move |_| {
+    // Live client-side Wasm search across ALL pages of the open document (compiled once per query/options)
+    let doc_search_result = Memo::new(move |_| {
         let q = doc_search_query.get();
-        let trimmed = q.trim();
-        if trimmed.is_empty() {
-            return Vec::<DocSearchHit>::new();
-        }
+        let opts = SearchOptions {
+            fuzzy: search_fuzzy.get(),
+            regex: search_regex.get(),
+            case_sensitive: search_case.get(),
+            whole_word: search_word.get(),
+        };
+        let compiled = match CompiledSearchQuery::compile(&q, opts) {
+            Ok(Some(c)) => c,
+            Ok(None) => return (Vec::<DocSearchHit>::new(), Option::<String>::None),
+            Err(err) => return (Vec::<DocSearchHit>::new(), Some(err)),
+        };
         let mut hits: Vec<DocSearchHit> = detail.with(|maybe| {
             let Some(doc) = maybe.as_ref() else {
                 return Vec::new();
@@ -313,13 +325,9 @@ pub fn WorkbenchPage(
             let mut out = Vec::new();
             for p in &doc.pages {
                 for b in &p.blocks {
-                    let combined = match &b.english_text {
-                        Some(en) if !en.trim().is_empty() => {
-                            format!("{} {}", b.current_unicode_text, en)
-                        }
-                        _ => b.current_unicode_text.clone(),
-                    };
-                    if let Some(m) = fuzzy_match_block(trimmed, &combined) {
+                    if let Some(m) =
+                        compiled.match_block(&b.current_unicode_text, b.english_text.as_deref())
+                    {
                         out.push(DocSearchHit {
                             page_number: p.page.page_number,
                             block_id: b.id.clone(),
@@ -337,8 +345,11 @@ pub fn WorkbenchPage(
                 .total_cmp(&a.score)
                 .then_with(|| a.page_number.cmp(&b.page_number))
         });
-        hits
+        (hits, None)
     });
+
+    let doc_search_hits = Memo::new(move |_| doc_search_result.get().0);
+    let doc_search_error = Memo::new(move |_| doc_search_result.get().1);
 
     let matched_block_ids = Memo::new(move |_| {
         doc_search_hits
@@ -640,6 +651,16 @@ pub fn WorkbenchPage(
             return;
         }
         if show_issue_report.get_untracked() || a11y::is_any_dialog_open() {
+            return;
+        }
+        // Standard Cmd+F / Ctrl+F opens cross-page PDF Find instead of single-page browser find
+        if (ev.meta_key() || ev.ctrl_key())
+            && !ev.alt_key()
+            && ev.key().eq_ignore_ascii_case("f")
+        {
+            ev.prevent_default();
+            show_search.set(true);
+            focus_search_pending.set(true);
             return;
         }
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
@@ -1458,7 +1479,7 @@ pub fn WorkbenchPage(
                                             class=move || if show_search.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
                                             aria-pressed=move || if show_search.get() { "true" } else { "false" }
                                             data-testid="toggle-doc-search-btn"
-                                            title="Fuzzy search in document (/)"
+                                            title="Find across all pages (/ or Ctrl/Cmd+F)"
                                             on:click=move |_| {
                                                 let next = !show_search.get_untracked();
                                                 show_search.set(next);
@@ -1590,18 +1611,26 @@ pub fn WorkbenchPage(
                                     </div>
                                 </div>
 
-                                // Collapsible In-Document Fuzzy Search Bar (Romanized + Devanagari + English)
+                                // Collapsible In-Document Standard Find Bar (Exact / Regex / Opt-in Fuzzy)
                                 <Show when=move || show_search.get()>
                                     <div class="doc-search-bar" data-testid="workbench-search-bar">
-                                        <div class="row" style="gap: 0.45rem;">
+                                        <div class="row" style="gap: 0.4rem;">
                                             <input
                                                 node_ref=doc_search_ref
                                                 type="text"
                                                 class="input"
-                                                aria-label="Fuzzy find text across all pages in document"
-                                                style="flex: 1; min-width: 240px; padding: 0.35rem 0.6rem; font-size: 0.9rem;"
+                                                aria-label="Find text across all pages in document"
+                                                style="flex: 1; min-width: 220px; padding: 0.35rem 0.6rem; font-size: 0.9rem;"
                                                 data-testid="workbench-search-input"
-                                                placeholder="Fuzzy find across all pages — Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता)..."
+                                                placeholder=move || {
+                                                    if search_regex.get() {
+                                                        "Find with Rust regex (e.g. दफा\\s+[०-९0-9]+, 591|५९१)..."
+                                                    } else if search_fuzzy.get() {
+                                                        "Fuzzy Nepali / Romanized find (samjhauta, bikri, karyalaya)..."
+                                                    } else {
+                                                        "Find across all pages (exact text, 591 / ५९१)..."
+                                                    }
+                                                }
                                                 prop:value=move || doc_search_query.get()
                                                 on:input=move |ev| {
                                                     doc_search_query.set(api::event_target_value(&ev));
@@ -1627,7 +1656,69 @@ pub fn WorkbenchPage(
                                                     }
                                                 }
                                             />
-                                            <Show when=move || !doc_search_query.get().trim().is_empty()>
+                                            <div class="find-flags" role="group" aria-label="Find options">
+                                                <button
+                                                    type="button"
+                                                    class=move || if search_case.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                                                    data-testid="workbench-search-case"
+                                                    title="Match Case"
+                                                    aria-pressed=move || if search_case.get() { "true" } else { "false" }
+                                                    on:click=move |_| {
+                                                        search_case.update(|v| *v = !*v);
+                                                        doc_search_idx.set(0);
+                                                    }
+                                                >
+                                                    "Aa"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if search_word.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                                                    data-testid="workbench-search-word"
+                                                    title="Whole Word"
+                                                    aria-pressed=move || if search_word.get() { "true" } else { "false" }
+                                                    on:click=move |_| {
+                                                        search_word.update(|v| *v = !*v);
+                                                        doc_search_idx.set(0);
+                                                    }
+                                                >
+                                                    "\\b"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if search_regex.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                                                    data-testid="workbench-search-regex"
+                                                    title="Use Regular Expression"
+                                                    aria-pressed=move || if search_regex.get() { "true" } else { "false" }
+                                                    on:click=move |_| {
+                                                        let next = !search_regex.get_untracked();
+                                                        search_regex.set(next);
+                                                        if next {
+                                                            search_fuzzy.set(false);
+                                                        }
+                                                        doc_search_idx.set(0);
+                                                    }
+                                                >
+                                                    ".*"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if search_fuzzy.get() { "find-flag-btn find-flag-fuzzy fuzzy-active" } else { "find-flag-btn find-flag-fuzzy" }
+                                                    data-testid="workbench-search-fuzzy"
+                                                    title="Fuzzy Nepali & Romanized Search"
+                                                    aria-pressed=move || if search_fuzzy.get() { "true" } else { "false" }
+                                                    on:click=move |_| {
+                                                        let next = !search_fuzzy.get_untracked();
+                                                        search_fuzzy.set(next);
+                                                        if next {
+                                                            search_regex.set(false);
+                                                        }
+                                                        doc_search_idx.set(0);
+                                                    }
+                                                >
+                                                    "≈ Fuzzy"
+                                                </button>
+                                            </div>
+                                            <Show when=move || !doc_search_query.get().trim().is_empty() && doc_search_error.get().is_none()>
                                                 <span class="badge badge-warn" role="status" aria-live="polite" data-testid="workbench-search-count">
                                                     {move || {
                                                         let n = doc_search_hits.get().len();
@@ -1686,13 +1777,48 @@ pub fn WorkbenchPage(
                                             </button>
                                         </div>
 
-                                        // Live Romanized preview hint when user types ASCII
+                                        // Inline regex syntax error badge (never panics or crashes)
+                                        <Show when=move || doc_search_error.get().is_some()>
+                                            <div class="search-error-banner" data-testid="workbench-search-error">
+                                                <strong>"Invalid regex: "</strong>
+                                                <span>{move || doc_search_error.get().unwrap_or_default()}</span>
+                                            </div>
+                                        </Show>
+
+                                        // 1-click prompt to enable Fuzzy Nepali/Romanized when Exact finds 0 ASCII hits
                                         <Show when=move || {
                                             let q = doc_search_query.get();
-                                            !q.trim().is_empty() && q.chars().any(|c| c.is_ascii_alphabetic())
+                                            !search_fuzzy.get()
+                                                && !search_regex.get()
+                                                && doc_search_error.get().is_none()
+                                                && !q.trim().is_empty()
+                                                && q.chars().any(|c| c.is_ascii_alphabetic())
+                                                && doc_search_hits.get().is_empty()
+                                        }>
+                                            <div style="margin-top: 0.4rem;">
+                                                <button
+                                                    type="button"
+                                                    class="try-fuzzy-btn"
+                                                    data-testid="workbench-try-fuzzy-btn"
+                                                    on:click=move |_| {
+                                                        search_fuzzy.set(true);
+                                                        doc_search_idx.set(0);
+                                                    }
+                                                >
+                                                    "No exact matches — Try ≈ Fuzzy Nepali/Romanized"
+                                                </button>
+                                            </div>
+                                        </Show>
+
+                                        // Live Romanized preview hint ONLY when Fuzzy mode is ON and user types ASCII
+                                        <Show when=move || {
+                                            let q = doc_search_query.get();
+                                            search_fuzzy.get()
+                                                && !q.trim().is_empty()
+                                                && q.chars().any(|c| c.is_ascii_alphabetic())
                                         }>
                                             <div style="margin-top: 0.35rem; font-size: 0.78rem; color: var(--ink-muted);">
-                                                "Matching Devanagari (phonetic/fuzzy) · Romanized preview: "
+                                                "Fuzzy Nepali / Romanized · Preview: "
                                                 <span class="dev-text" lang="ne" style="font-size: 0.88rem; color: var(--emerald); font-weight: 600;">
                                                     {move || romanized_to_devanagari(&doc_search_query.get())}
                                                 </span>

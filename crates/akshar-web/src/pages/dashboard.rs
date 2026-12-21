@@ -1,7 +1,7 @@
 use crate::a11y;
 use crate::api;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
-use akshar_transcode::resolve_font;
+use akshar_transcode::{SearchOptions, resolve_font, romanized_to_devanagari};
 use akshar_types::{
     AppConfigDto, CmapHealth, DocumentFontInfo, DocumentSummary, DomainTag, FontEncodingKind,
     SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
@@ -28,9 +28,15 @@ pub fn DashboardPage(
     let search_query = RwSignal::new(String::new());
     let search_input_ref = NodeRef::<leptos::html::Input>::new();
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
+    let search_case = RwSignal::new(false);
+    let search_word = RwSignal::new(false);
+    let search_regex = RwSignal::new(false);
+    let search_fuzzy = RwSignal::new(false);
     let search_hits = RwSignal::new(Vec::<SearchHitDto>::new());
+    let search_error = RwSignal::new(Option::<String>::None);
     let search_performed = RwSignal::new(false);
     let searching = RwSignal::new(false);
+    let search_seq = StoredValue::new_local(0u64);
     let selected_doc_idx = RwSignal::new(0usize);
     let dash_vim_prefix = RwSignal::new(VimPrefixState::default());
     let dash_prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
@@ -221,23 +227,50 @@ pub fn DashboardPage(
         }
     };
 
-    let on_search_submit = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
+    let run_search = move || {
         let q = search_query.get_untracked().trim().to_string();
         if q.is_empty() {
             search_hits.set(Vec::new());
+            search_error.set(None);
             search_performed.set(false);
+            searching.set(false);
             return;
         }
+        let opts = SearchOptions {
+            fuzzy: search_fuzzy.get_untracked(),
+            regex: search_regex.get_untracked(),
+            case_sensitive: search_case.get_untracked(),
+            whole_word: search_word.get_untracked(),
+        };
+        let next_seq = search_seq.get_value().wrapping_add(1);
+        search_seq.set_value(next_seq);
         searching.set(true);
+        search_error.set(None);
         search_performed.set(true);
         spawn_local(async move {
-            match api::search_fts(&q).await {
-                Ok(hits) => search_hits.set(hits),
-                Err(e) => toast.set(Some(format!("Search error: {e}"))),
+            match api::search_blocks(&q, opts).await {
+                Ok(hits) => {
+                    if search_seq.get_value() == next_seq {
+                        search_hits.set(hits);
+                        search_error.set(None);
+                    }
+                }
+                Err(e) => {
+                    if search_seq.get_value() == next_seq {
+                        search_hits.set(Vec::new());
+                        search_error.set(Some(e));
+                    }
+                }
             }
-            searching.set(false);
+            if search_seq.get_value() == next_seq {
+                searching.set(false);
+            }
         });
+    };
+
+    let on_search_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        run_search();
     };
 
     view! {
@@ -278,30 +311,109 @@ pub fn DashboardPage(
                 </div>
             </div>
 
-            // Instant FTS5 Devanagari / English Search Bar
+            // Instant Library Find Bar (Exact / Regex / Opt-in Fuzzy Nepali & Romanized)
             <div class="card" style="margin-bottom: 1rem;">
-                <form on:submit=on_search_submit class="row">
+                <form on:submit=on_search_submit class="row" style="gap: 0.45rem;">
                     <input
                         node_ref=search_input_ref
                         type="text"
                         class="input"
                         data-testid="fts-search-input"
-                        aria-label="Search documents in Romanized or Devanagari"
-                        style="flex: 1; min-width: 240px;"
-                        placeholder="Fuzzy search in Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता, बिक्री) — press / to focus..."
+                        aria-label="Find text across all library documents"
+                        style="flex: 1; min-width: 220px;"
+                        placeholder=move || {
+                            if search_regex.get() {
+                                "Search library with Rust regex (e.g. दफा\\s+[०-९0-9]+, 591|५९१) — press / to focus..."
+                            } else if search_fuzzy.get() {
+                                "Fuzzy Nepali / Romanized search (samjhauta, bikri, karyalaya) — press / to focus..."
+                            } else {
+                                "Find across library (exact text, 591 / ५९१) — press / to focus..."
+                            }
+                        }
                         prop:value=move || search_query.get()
                         on:input=move |ev| search_query.set(api::event_target_value(&ev))
                     />
+                    <div class="find-flags" role="group" aria-label="Library search options">
+                        <button
+                            type="button"
+                            class=move || if search_case.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                            data-testid="fts-search-case"
+                            title="Match Case"
+                            aria-pressed=move || if search_case.get() { "true" } else { "false" }
+                            on:click=move |_| {
+                                search_case.update(|v| *v = !*v);
+                                if !search_query.get_untracked().trim().is_empty() {
+                                    run_search();
+                                }
+                            }
+                        >
+                            "Aa"
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if search_word.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                            data-testid="fts-search-word"
+                            title="Whole Word"
+                            aria-pressed=move || if search_word.get() { "true" } else { "false" }
+                            on:click=move |_| {
+                                search_word.update(|v| *v = !*v);
+                                if !search_query.get_untracked().trim().is_empty() {
+                                    run_search();
+                                }
+                            }
+                        >
+                            "\\b"
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if search_regex.get() { "find-flag-btn active" } else { "find-flag-btn" }
+                            data-testid="fts-search-regex"
+                            title="Use Regular Expression"
+                            aria-pressed=move || if search_regex.get() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let next = !search_regex.get_untracked();
+                                search_regex.set(next);
+                                if next {
+                                    search_fuzzy.set(false);
+                                }
+                                if !search_query.get_untracked().trim().is_empty() {
+                                    run_search();
+                                }
+                            }
+                        >
+                            ".*"
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if search_fuzzy.get() { "find-flag-btn find-flag-fuzzy fuzzy-active" } else { "find-flag-btn find-flag-fuzzy" }
+                            data-testid="fts-search-fuzzy"
+                            title="Fuzzy Nepali & Romanized Search"
+                            aria-pressed=move || if search_fuzzy.get() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let next = !search_fuzzy.get_untracked();
+                                search_fuzzy.set(next);
+                                if next {
+                                    search_regex.set(false);
+                                }
+                                if !search_query.get_untracked().trim().is_empty() {
+                                    run_search();
+                                }
+                            }
+                        >
+                            "≈ Fuzzy"
+                        </button>
+                    </div>
                     <button type="submit" class="btn btn-primary" data-testid="fts-search-btn" disabled=move || searching.get()>
-                        {move || if searching.get() { "Searching..." } else { "Fuzzy Search" }}
+                        {move || if searching.get() { "Searching..." } else { "Search" }}
                     </button>
-                    <Show when=move || search_performed.get() || !search_hits.get().is_empty()>
+                    <Show when=move || search_performed.get() || !search_hits.get().is_empty() || search_error.get().is_some()>
                         <button
                             type="button"
                             class="btn"
                             on:click=move |_| {
                                 search_query.set(String::new());
                                 search_hits.set(Vec::new());
+                                search_error.set(None);
                                 search_performed.set(false);
                             }
                         >
@@ -310,16 +422,56 @@ pub fn DashboardPage(
                     </Show>
                 </form>
 
-                <Show when=move || search_performed.get() && !searching.get() && search_hits.get().is_empty()>
-                    <div role="status" aria-live="polite" data-testid="fts-empty" style="margin-top: 0.75rem; font-size: 0.86rem; color: var(--ink-muted);">
-                        "No FTS5 matches found for that query."
+                <Show when=move || {
+                    let q = search_query.get();
+                    search_fuzzy.get()
+                        && !q.trim().is_empty()
+                        && q.chars().any(|c| c.is_ascii_alphabetic())
+                }>
+                    <div style="margin-top: 0.4rem; font-size: 0.78rem; color: var(--ink-muted);">
+                        "Fuzzy Nepali / Romanized · Preview: "
+                        <span class="dev-text" style="font-size: 0.88rem; color: var(--emerald); font-weight: 600;">
+                            {move || romanized_to_devanagari(&search_query.get())}
+                        </span>
+                    </div>
+                </Show>
+
+                <Show when=move || search_error.get().is_some()>
+                    <div role="alert" class="search-error-banner" data-testid="fts-search-error" style="margin-top: 0.55rem;">
+                        <strong>"Search error: "</strong>
+                        <span>{move || search_error.get().unwrap_or_default()}</span>
+                    </div>
+                </Show>
+
+                <Show when=move || search_performed.get() && !searching.get() && search_error.get().is_none() && search_hits.get().is_empty()>
+                    <div role="status" aria-live="polite" data-testid="fts-empty" class="row" style="margin-top: 0.75rem; font-size: 0.86rem; color: var(--ink-muted); gap: 0.6rem;">
+                        <span>"No matches found for that query."</span>
+                        <Show when=move || {
+                            let q = search_query.get();
+                            !search_fuzzy.get()
+                                && !search_regex.get()
+                                && !q.trim().is_empty()
+                                && q.chars().any(|c| c.is_ascii_alphabetic())
+                        }>
+                            <button
+                                type="button"
+                                class="try-fuzzy-btn"
+                                data-testid="fts-try-fuzzy-btn"
+                                on:click=move |_| {
+                                    search_fuzzy.set(true);
+                                    run_search();
+                                }
+                            >
+                                "No exact matches — Try ≈ Fuzzy Nepali/Romanized"
+                            </button>
+                        </Show>
                     </div>
                 </Show>
 
                 <Show when=move || !search_hits.get().is_empty()>
                     <div data-testid="fts-results" style="margin-top: 0.85rem; border-top: 1px solid var(--border); padding-top: 0.75rem;">
                         <div role="status" aria-live="polite" style="font-size: 0.82rem; font-weight: 700; color: var(--ink-muted); margin-bottom: 0.5rem;">
-                            {move || format!("{} FTS5 match(es)", search_hits.get().len())}
+                            {move || format!("{} match(es)", search_hits.get().len())}
                         </div>
                         <For
                             each=move || search_hits.get()

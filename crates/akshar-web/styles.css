@@ -1202,6 +1202,95 @@ table.doc-table th {
   border: 1px solid var(--border-strong);
 }
 
+.find-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  flex-shrink: 0;
+}
+
+.find-flag-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  user-select: none;
+}
+
+.find-flag-btn:hover {
+  background: var(--surface-muted);
+  color: var(--ink);
+  border-color: var(--ink-muted);
+}
+
+.find-flag-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.find-flag-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.find-flag-btn.find-flag-fuzzy {
+  font-family: var(--font-sans);
+  padding: 0 0.55rem;
+  white-space: nowrap;
+}
+
+.find-flag-btn.fuzzy-active {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #ffffff;
+}
+
+.search-error-banner {
+  margin-top: 0.4rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid #fecaca;
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  word-break: break-word;
+}
+
+.try-fuzzy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid #a7f3d0;
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.try-fuzzy-btn:hover {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #ffffff;
+}
+
 .doc-search-hits {
   margin-top: 0.5rem;
   max-height: 210px;
