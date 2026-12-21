@@ -1,3 +1,4 @@
+use crate::a11y;
 use crate::api;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::resolve_font;
@@ -26,6 +27,7 @@ pub fn DashboardPage(
     let uploading = RwSignal::new(false);
     let search_query = RwSignal::new(String::new());
     let search_input_ref = NodeRef::<leptos::html::Input>::new();
+    let file_input_ref = NodeRef::<leptos::html::Input>::new();
     let search_hits = RwSignal::new(Vec::<SearchHitDto>::new());
     let search_performed = RwSignal::new(false);
     let searching = RwSignal::new(false);
@@ -36,7 +38,7 @@ pub fn DashboardPage(
 
     // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
     let dash_key_handle = window_event_listener(ev::keydown, move |ev| {
-        if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+        if a11y::is_any_dialog_open() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
         if let Some(target) = ev.target()
@@ -49,6 +51,9 @@ pub fn DashboardPage(
                 }
                 return;
             }
+        }
+        if ev.key() == "Enter" && a11y::is_interactive_target(&ev) {
+            return;
         }
         let key = ev.key();
         let mut st = dash_vim_prefix.get_untracked();
@@ -265,11 +270,11 @@ pub fn DashboardPage(
                     </div>
                 </div>
                 <div class="hero-perf-strip" data-testid="hero-perf-strip">
-                    <span class="perf-chip"><strong>"⚡ 57 MB/s"</strong>" Preeti → Unicode (11.7× SIMD)"</span>
-                    <span class="perf-chip"><strong>"🚀 Wasm SIMD128"</strong>" 276 v128 funcs · −70% bundle"</span>
-                    <span class="perf-chip"><strong>"🔍 ~5 ms"</strong>" Fuzzy search (8k blocks)"</span>
-                    <span class="perf-chip"><strong>"📄 0.57 ms/p"</strong>" Hayro render · 7.5× PDF export"</span>
-                    <span class="perf-chip"><strong>"🔒 100% Local"</strong>" Zero uploads · IndexedDB"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"⚡ "</span><strong>"57 MB/s"</strong>" Preeti → Unicode (11.7× SIMD)"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"🚀 "</span><strong>"Wasm SIMD128"</strong>" 276 v128 funcs · −70% bundle"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"🔍 "</span><strong>"~5 ms"</strong>" Fuzzy search (8k blocks)"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"📄 "</span><strong>"0.57 ms/p"</strong>" Hayro render · 7.5× PDF export"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"🔒 "</span><strong>"100% Local"</strong>" Zero uploads · IndexedDB"</span>
                 </div>
             </div>
 
@@ -281,6 +286,7 @@ pub fn DashboardPage(
                         type="text"
                         class="input"
                         data-testid="fts-search-input"
+                        aria-label="Search documents in Romanized or Devanagari"
                         style="flex: 1; min-width: 240px;"
                         placeholder="Fuzzy search in Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता, बिक्री) — press / to focus..."
                         prop:value=move || search_query.get()
@@ -305,14 +311,14 @@ pub fn DashboardPage(
                 </form>
 
                 <Show when=move || search_performed.get() && !searching.get() && search_hits.get().is_empty()>
-                    <div data-testid="fts-empty" style="margin-top: 0.75rem; font-size: 0.86rem; color: var(--ink-muted);">
+                    <div role="status" aria-live="polite" data-testid="fts-empty" style="margin-top: 0.75rem; font-size: 0.86rem; color: var(--ink-muted);">
                         "No FTS5 matches found for that query."
                     </div>
                 </Show>
 
                 <Show when=move || !search_hits.get().is_empty()>
                     <div data-testid="fts-results" style="margin-top: 0.85rem; border-top: 1px solid var(--border); padding-top: 0.75rem;">
-                        <div style="font-size: 0.82rem; font-weight: 700; color: var(--ink-muted); margin-bottom: 0.5rem;">
+                        <div role="status" aria-live="polite" style="font-size: 0.82rem; font-weight: 700; color: var(--ink-muted); margin-bottom: 0.5rem;">
                             {move || format!("{} FTS5 match(es)", search_hits.get().len())}
                         </div>
                         <For
@@ -332,7 +338,7 @@ pub fn DashboardPage(
                                             <span class="badge">{format!("Page {}", hit.page_number)}</span>
                                             <span class="badge badge-blue">{hit.domain_tag.as_str()}</span>
                                         </div>
-                                        <div class="dev-text">{hit.snippet_nepali.clone()}</div>
+                                        <div class="dev-text" lang="ne">{hit.snippet_nepali.clone()}</div>
                                         {hit.snippet_english.clone().map(|en| view! {
                                             <div style="font-size: 0.86rem; color: var(--ink-muted);">{en}</div>
                                         })}
@@ -349,7 +355,7 @@ pub fn DashboardPage(
                 let is_public = app_config.get().public_corpus;
                 if is_public {
                     view! {
-                        <div class="card" style="margin-bottom: 1rem; background: var(--amber-soft); border-color: #fde68a;">
+                        <div class="card" role="status" style="margin-bottom: 1rem; background: var(--amber-soft); border-color: #d97706;">
                             <div class="row" style="justify-content: space-between;">
                                 <div>
                                     <strong>"Public Corpus Mode Active"</strong>
@@ -364,6 +370,10 @@ pub fn DashboardPage(
                     view! {
                         <div
                             class=move || if dragging.get() { "dropzone dragging" } else { "dropzone" }
+                            role="button"
+                            tabindex="0"
+                            aria-label="Upload a Nepali PDF file"
+                            data-testid="pdf-dropzone"
                             style="margin-bottom: 1rem;"
                             on:dragover=move |ev: web_sys::DragEvent| {
                                 ev.prevent_default();
@@ -371,8 +381,41 @@ pub fn DashboardPage(
                             }
                             on:dragleave=move |_| dragging.set(false)
                             on:drop=on_drop
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                if uploading.get_untracked() {
+                                    return;
+                                }
+                                if let Some(target) = ev.target()
+                                    && let Ok(el) = target.dyn_into::<web_sys::Element>()
+                                {
+                                    let tag = el.tag_name().to_ascii_uppercase();
+                                    if matches!(tag.as_str(), "SELECT" | "OPTION" | "BUTTON" | "INPUT" | "LABEL") {
+                                        return;
+                                    }
+                                }
+                                if let Some(inp) = file_input_ref.get() {
+                                    inp.click();
+                                }
+                            }
+                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if uploading.get_untracked() {
+                                    return;
+                                }
+                                if let Some(target) = ev.target()
+                                    && let Ok(el) = target.dyn_into::<web_sys::Element>()
+                                    && el.get_attribute("data-testid").as_deref() != Some("pdf-dropzone")
+                                {
+                                    return;
+                                }
+                                if ev.key() == "Enter" || ev.key() == " " {
+                                    ev.prevent_default();
+                                    if let Some(inp) = file_input_ref.get() {
+                                        inp.click();
+                                    }
+                                }
+                            }
                         >
-                            <div style="font-weight: 700; margin-bottom: 0.35rem;">
+                            <div role="status" aria-live="polite" style="font-weight: 700; margin-bottom: 0.35rem;">
                                 {move || if uploading.get() {
                                     "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
                                 } else {
@@ -382,6 +425,7 @@ pub fn DashboardPage(
                             <div class="row" style="justify-content: center; margin-top: 0.5rem;">
                                 <select
                                     class="select"
+                                    aria-label="Document domain for uploaded PDF"
                                     style="width: auto;"
                                     prop:value=move || upload_domain.get()
                                     on:change=move |ev| upload_domain.set(api::event_target_value(&ev))
@@ -393,16 +437,30 @@ pub fn DashboardPage(
                                     <option value="nrb_directive">"Domain: NRB Directive"</option>
                                     <option value="malpot_template">"Domain: Malpot Template"</option>
                                 </select>
-                                <label class="btn btn-primary" style="cursor: pointer;">
+                                <button
+                                    type="button"
+                                    class="btn btn-primary"
+                                    data-testid="choose-pdf-btn"
+                                    disabled=move || uploading.get()
+                                    on:click=move |ev: web_sys::MouseEvent| {
+                                        ev.stop_propagation();
+                                        if let Some(inp) = file_input_ref.get() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
                                     "Choose PDF File"
-                                    <input
-                                        type="file"
-                                        accept=".pdf,application/pdf"
-                                        style="display: none;"
-                                        disabled=move || uploading.get()
-                                        on:change=on_file_input
-                                    />
-                                </label>
+                                </button>
+                                <input
+                                    node_ref=file_input_ref
+                                    type="file"
+                                    accept=".pdf,application/pdf"
+                                    aria-label="Choose PDF file"
+                                    tabindex="-1"
+                                    class="sr-only"
+                                    disabled=move || uploading.get()
+                                    on:change=on_file_input
+                                />
                             </div>
                         </div>
                     }.into_any()
@@ -413,12 +471,13 @@ pub fn DashboardPage(
             <div class="card">
                 <div class="row" style="justify-content: space-between; margin-bottom: 0.85rem;">
                     <div class="row">
-                        <span style="font-weight: 700;">"Documents"</span>
+                        <h2 style="margin: 0; font-size: 1rem; font-weight: 700;">"Documents"</h2>
                         <span class="badge">{move || documents.get().len()}</span>
                     </div>
                     <div class="row">
-                        <label style="font-size: 0.84rem; color: var(--ink-muted);">"Filter domain:"</label>
+                        <label for="dashboard-domain-filter" style="font-size: 0.84rem; color: var(--ink-muted);">"Filter domain:"</label>
                         <select
+                            id="dashboard-domain-filter"
                             class="select"
                             style="width: auto;"
                             prop:value=move || domain_filter.get()
@@ -461,7 +520,7 @@ pub fn DashboardPage(
                                         <th>"BS → AD Dates"</th>
                                         <th>"Review Progress"</th>
                                         <th>"Status"</th>
-                                        <th>""</th>
+                                        <th><span class="sr-only">"Actions"</span></th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -640,10 +699,11 @@ fn DocumentRow(
                                     <button
                                         type="button"
                                         class="inline-edit-trigger"
+                                        aria-label=move || format!("Rename document {}", name_val.get())
                                         title="Rename document inline"
                                         on:click=move |_| editing_name.set(true)
                                     >
-                                        <span class="inline-edit-icon">"✎"</span>
+                                        <span class="inline-edit-icon" aria-hidden="true">"✎"</span>
                                     </button>
                                 </Show>
                             </div>
@@ -654,6 +714,7 @@ fn DocumentRow(
                         <input
                             type="text"
                             class="input"
+                            aria-label="Document filename"
                             style="padding: 0.25rem 0.45rem; font-size: 0.9rem; width: 220px;"
                             prop:value=move || name_val.get()
                             on:input=move |ev| name_val.set(api::event_target_value(&ev))
@@ -667,7 +728,7 @@ fn DocumentRow(
                             }
                         />
                         <button type="button" class="btn btn-sm btn-primary" on:click=move |_| commit_name()>"Save"</button>
-                        <button type="button" class="btn btn-sm" on:click=move |_| editing_name.set(false)>"✕"</button>
+                        <button type="button" class="btn btn-sm" aria-label="Cancel rename" on:click=move |_| editing_name.set(false)><span aria-hidden="true">"✕"</span></button>
                     </div>
                 </Show>
 
@@ -686,7 +747,9 @@ fn DocumentRow(
                                 <span class="tag-chip">
                                     {tag}
                                     <Show when=can_edit>
-                                        <button type="button" on:click=move |_| remove_tag(tag_rm.get_value())>"×"</button>
+                                        <button type="button" aria-label=move || format!("Remove tag {}", tag_rm.get_value()) on:click=move |_| remove_tag(tag_rm.get_value())>
+                                            <span aria-hidden="true">"×"</span>
+                                        </button>
                                     </Show>
                                 </span>
                             }
@@ -709,6 +772,7 @@ fn DocumentRow(
                             <input
                                 type="text"
                                 class="input"
+                                aria-label="New tag name"
                                 style="width: 100px; padding: 0.1rem 0.35rem; font-size: 0.76rem;"
                                 placeholder="tag name..."
                                 prop:value=move || new_tag.get()
@@ -759,6 +823,7 @@ fn DocumentRow(
                         <input
                             type="text"
                             class="input"
+                            aria-label="Document notes"
                             style="padding: 0.18rem 0.4rem; font-size: 0.8rem;"
                             placeholder="Add document note (Enter to save)..."
                             prop:value=move || notes_val.get()
@@ -789,6 +854,7 @@ fn DocumentRow(
                 >
                     <select
                         class="inline-select"
+                        aria-label=move || format!("Domain for {}", name_val.get())
                         prop:value=move || domain_val.get()
                         on:change=move |ev| {
                             let d = api::event_target_value(&ev);
@@ -915,7 +981,14 @@ fn DocumentRow(
 
             <td>
                 <div class="row" style="gap: 0.45rem;">
-                    <div class="progress-bar">
+                    <div
+                        class="progress-bar"
+                        role="progressbar"
+                        aria-valuenow=pct.to_string()
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                        aria-label=format!("Review progress: {} of {} blocks verified", doc.verified_blocks, doc.total_blocks)
+                    >
                         <div class="progress-fill" style=format!("width: {pct}%;")></div>
                     </div>
                     <span style="font-size: 0.78rem; color: var(--ink-muted);">
@@ -931,6 +1004,7 @@ fn DocumentRow(
                 >
                     <select
                         class="inline-select"
+                        aria-label=move || format!("Status for {}", name_val.get())
                         prop:value=move || status_val.get()
                         on:change=move |ev| {
                             let st = api::event_target_value(&ev);
@@ -962,6 +1036,7 @@ fn DocumentRow(
                             type="button"
                             class="btn btn-sm"
                             data-testid="delete-doc-btn"
+                            aria-label=move || format!("Delete document {}", name_val.get())
                             title="Delete document from local browser storage"
                             on:click=move |_| {
                                 let id = doc_id_sv.get_value();
@@ -976,7 +1051,7 @@ fn DocumentRow(
                                 });
                             }
                         >
-                            "🗑"
+                            <span aria-hidden="true">"🗑"</span>
                         </button>
                     </Show>
                 </div>

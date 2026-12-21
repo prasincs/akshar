@@ -44,10 +44,11 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         "100% offline client-side WebAssembly Romanized Nepali keyboard & Legacy TTF (Preeti/Kantipur) converter."
                     </p>
                 </div>
-                <div class="segmented">
+                <div class="segmented" role="group" aria-label="Scratchpad conversion mode">
                     <button
                         type="button"
                         class=move || if mode.get() == "romanized" { "active" } else { "" }
+                        aria-pressed=move || if mode.get() == "romanized" { "true" } else { "false" }
                         on:click=move |_| mode.set("romanized".to_string())
                     >
                         "Romanized Keyboard (a → अ)"
@@ -55,6 +56,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                     <button
                         type="button"
                         class=move || if mode.get() == "legacy" { "active" } else { "" }
+                        aria-pressed=move || if mode.get() == "legacy" { "true" } else { "false" }
                         on:click=move |_| mode.set("legacy".to_string())
                     >
                         "Legacy TTF (Preeti / Kantipur)"
@@ -65,8 +67,9 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
             <div class="card" style="margin-bottom: 1rem;">
                 <div class="row" style="margin-bottom: 0.85rem;">
                     <Show when=move || mode.get() == "legacy">
-                        <label style="font-weight: 700;">"Legacy Font:"</label>
+                        <label for="scratchpad-legacy-font" style="font-weight: 700;">"Legacy Font:"</label>
                         <select
+                            id="scratchpad-legacy-font"
                             class="select"
                             style="width: auto;"
                             prop:value=move || selected_font.get()
@@ -107,7 +110,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
 
                 <div class="grid-2">
                     <div>
-                        <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
+                        <label for="scratchpad-input" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
                             {move || if mode.get() == "romanized" {
                                 "Romanized Nepali Input (or paste Unicode):"
                             } else {
@@ -118,6 +121,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             when=move || mode.get() == "romanized"
                             fallback=move || view! {
                                 <textarea
+                                    id="scratchpad-input"
                                     class="textarea mono"
                                     style="min-height: 150px;"
                                     prop:value=move || raw_input.get()
@@ -126,6 +130,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             }
                         >
                             <textarea
+                                id="scratchpad-input"
                                 class="textarea"
                                 data-testid="scratchpad-romanized-input"
                                 style="min-height: 150px;"
@@ -135,11 +140,13 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         </Show>
                     </div>
                     <div>
-                        <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
+                        <label for="scratchpad-output" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
                             "Unicode Devanagari Output (HarfBuzz Shaped):"
                         </label>
                         <textarea
+                            id="scratchpad-output"
                             class="textarea dev-text"
+                            lang="ne"
                             data-testid="scratchpad-unicode-output"
                             style="min-height: 150px;"
                             readonly
@@ -155,7 +162,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                     let out = unicode_output.get();
                     let chars: Vec<char> = out.chars().take(64).collect();
                     view! {
-                        <div class="row" style="margin-bottom: 0.75rem;">
+                        <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
                             <strong>"Confidence Linter:"</strong>
                             <span class=if rep.needs_review { "badge badge-warn" } else { "badge badge-gold" }>
                                 {format!("{:.0}%", rep.score * 100.0)}
@@ -169,9 +176,9 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             }}
                         </div>
 
-                        <div style="font-size: 0.82rem; font-weight: 700; margin-bottom: 0.4rem;">
+                        <h2 style="margin: 0 0 0.4rem; font-size: 0.88rem; font-weight: 700;">
                             "UTF-8 Scalar & Byte Inspector (first 64 scalars):"
-                        </div>
+                        </h2>
                         <div class="row" style="gap: 0.35rem;">
                             {chars.into_iter().map(|ch| {
                                 let mut buf = [0u8; 4];
@@ -179,7 +186,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                 let hex_bytes: String = bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
                                 view! {
                                     <div style="border: 1px solid var(--border); border-radius: 6px; padding: 0.25rem 0.45rem; background: var(--surface-muted); text-align: center;">
-                                        <div class="dev-text" style="font-size: 1rem;">{ch.to_string()}</div>
+                                        <div class="dev-text" lang="ne" style="font-size: 1rem;">{ch.to_string()}</div>
                                         <div class="mono" style="font-size: 0.7rem; color: var(--ink-muted);">{format!("U+{:04X}", ch as u32)}</div>
                                         <div class="mono" style="font-size: 0.65rem; color: var(--ink-muted);">{hex_bytes}</div>
                                     </div>

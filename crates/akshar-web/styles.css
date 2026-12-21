@@ -34,8 +34,8 @@
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-muted: #f1f5f9;
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --border: #cbd5e1;
+  --border-strong: #64748b;
   --ink: #0f172a;
   --ink-muted: #475569;
   --accent: #b91c1c;
@@ -43,15 +43,76 @@
   --accent-soft: #fef2f2;
   --emerald: #047857;
   --emerald-soft: #ecfdf5;
-  --amber: #b45309;
+  --amber: #92400e;
   --amber-soft: #fffbeb;
   --blue: #1d4ed8;
   --blue-soft: #eff6ff;
+  --focus-ring: #1d4ed8;
+  --focus-ring-dark: #fbbf24;
   --radius: 10px;
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
   --font-sans: "NotoSans", "NotoSansDevanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-dev: "NotoSansDevanagari", "NotoSans", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 0.75rem;
+  z-index: 1000;
+  background: #0f172a;
+  color: #ffffff;
+  padding: 0.6rem 1rem;
+  border-radius: 6px;
+  font-weight: 700;
+  font-size: 0.9rem;
+  text-decoration: none;
+  border: 2px solid var(--focus-ring-dark);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.35);
+  transition: top 0.15s ease;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 0.75rem;
+  outline: 3px solid var(--focus-ring-dark);
+  outline-offset: 2px;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.topbar :focus-visible,
+.viewer-pane :focus-visible,
+.issue-canvas-stage :focus-visible {
+  outline: 3px solid var(--focus-ring-dark);
+  outline-offset: 2px;
+}
+
+.page-canvas-wrap :focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+main:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: -3px;
 }
 
 * {
@@ -119,7 +180,7 @@ a {
   padding: 0.4rem 0.75rem;
   border-radius: 7px;
   font-size: 0.9rem;
-  color: #cbd5e1;
+  color: #e2e8f0;
   transition: background 0.15s, color 0.15s;
 }
 
@@ -231,9 +292,9 @@ a {
 }
 
 .badge-warn {
-  background: var(--amber-soft);
-  color: var(--amber);
-  border-color: #fde68a;
+  background: #fef3c7;
+  color: #78350f;
+  border-color: #d97706;
 }
 
 .badge-blue {
@@ -363,9 +424,16 @@ a {
   line-height: 1.65;
 }
 
-.textarea:focus, .input:focus, .select:focus {
-  outline: 2px solid rgba(185, 28, 28, 0.25);
-  border-color: var(--accent);
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
+.textarea:focus-visible, .input:focus-visible, .select:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-color: var(--focus-ring);
 }
 
 .dev-text {
@@ -385,6 +453,7 @@ a {
   padding: 1.35rem;
   text-align: center;
   background: var(--surface);
+  cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
 }
 
@@ -487,6 +556,13 @@ table.doc-table th {
   transition: fill-opacity 0.12s, stroke-width 0.12s;
 }
 
+.bbox-rect:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 1px;
+  stroke: var(--focus-ring);
+  stroke-width: 3.5;
+}
+
 .bbox-rect.bbox-modified:hover {
   fill: rgba(16, 185, 129, 0.36);
 }
@@ -499,14 +575,14 @@ table.doc-table th {
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 700;
-  background: #059669;
+  background: var(--emerald);
   color: #ffffff;
-  box-shadow: 0 1px 4px rgba(5, 150, 105, 0.45);
+  box-shadow: 0 1px 4px rgba(4, 120, 87, 0.45);
 }
 
 .pdf-mod-pill.empty {
   background: rgba(148, 163, 184, 0.22);
-  color: #cbd5e1;
+  color: #e2e8f0;
   box-shadow: none;
 }
 
@@ -535,7 +611,7 @@ table.doc-table th {
   padding: 0.16rem 0.5rem;
   border-radius: 999px;
   border: 1px solid rgba(52, 211, 153, 0.55);
-  background: rgba(6, 78, 59, 0.55);
+  background: rgba(6, 78, 59, 0.72);
   color: #ecfdf5;
   font-size: 0.74rem;
   font-weight: 700;
@@ -543,7 +619,7 @@ table.doc-table th {
 }
 
 .pdf-mod-page-chip:hover {
-  background: #059669;
+  background: var(--emerald);
 }
 
 .pdf-mod-page-chip.active {
@@ -565,8 +641,8 @@ table.doc-table th {
   z-index: 6;
   padding: 1px 5px;
   border-radius: 4px;
-  border: 1px solid #047857;
-  background: #059669;
+  border: 1px solid #065f46;
+  background: var(--emerald);
   color: #ffffff;
   font-size: 0.66rem;
   font-weight: 800;
@@ -577,7 +653,7 @@ table.doc-table th {
 }
 
 .pdf-edited-pin:hover {
-  background: #047857;
+  background: #065f46;
   transform: translate(calc(-100% - 8px), -50%) scale(1.1);
 }
 
@@ -588,7 +664,7 @@ table.doc-table th {
 
 .prose-line.is-modified {
   background: #ecfdf5;
-  border-left-color: #059669;
+  border-left-color: var(--emerald);
 }
 
 .prose-modified-pill {
@@ -599,7 +675,7 @@ table.doc-table th {
   font-weight: 800;
   padding: 0 5px;
   border-radius: 4px;
-  background: #059669;
+  background: var(--emerald);
   color: #fff;
   letter-spacing: 0.02em;
   pointer-events: none;
@@ -743,6 +819,29 @@ table.doc-table th {
   border-radius: 8px;
   box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
   font-size: 0.88rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.toast-dismiss {
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: transparent;
+  color: #ffffff;
+  border-radius: 4px;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.78rem;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.toast-dismiss:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.toast-dismiss:focus-visible {
+  outline: 3px solid var(--focus-ring-dark);
+  outline-offset: 2px;
 }
 
 .kbd {
@@ -791,11 +890,10 @@ table.doc-table th {
 .inline-edit-icon {
   font-size: 0.78rem;
   color: var(--ink-muted);
-  opacity: 0.7;
 }
 
 .inline-select {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 999px;
   padding: 0.18rem 0.55rem;
   font-size: 0.76rem;
@@ -806,9 +904,8 @@ table.doc-table th {
   cursor: pointer;
 }
 
-.inline-select:hover, .inline-select:focus {
-  border-color: var(--accent);
-  outline: none;
+.inline-select:hover, .inline-select:focus-visible {
+  border-color: var(--focus-ring);
 }
 
 .tag-chip {
@@ -952,6 +1049,12 @@ table.doc-table th {
   line-height: 1.5;
 }
 
+.prose-line:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+  background: var(--blue-soft);
+}
+
 .prose-hover-actions {
   display: inline-flex;
   align-items: center;
@@ -961,14 +1064,6 @@ table.doc-table th {
   opacity: 0;
   user-select: none;
   transition: opacity 0.12s;
-}
-
-.btn:focus-visible,
-.nav-link:focus-visible,
-.inline-edit-trigger:focus-visible,
-.segmented button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .shortcut-list {
@@ -1011,6 +1106,13 @@ table.doc-table th {
 }
 
 .ac-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  color: var(--ink);
   padding: 0.45rem 0.55rem;
   border-radius: 6px;
   cursor: pointer;
@@ -1111,6 +1213,12 @@ table.doc-table th {
 
 .doc-search-hit {
   display: flex;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  color: var(--ink);
   align-items: center;
   gap: 0.5rem;
   padding: 0.4rem 0.6rem;
@@ -1134,7 +1242,8 @@ table.doc-table th {
 }
 
 .prose-line:hover .prose-hover-actions,
-.prose-line.active .prose-hover-actions {
+.prose-line.active .prose-hover-actions,
+.prose-line:focus-within .prose-hover-actions {
   opacity: 1;
 }
 
@@ -1364,7 +1473,7 @@ table.doc-table th {
 }
 
 .issue-canvas-empty {
-  color: #cbd5e1;
+  color: #e2e8f0;
   font-size: 0.84rem;
   padding: 2.5rem 1rem;
   text-align: center;
@@ -1537,5 +1646,16 @@ table.doc-table th {
   .issue-canvas-stage {
     background: #0f172a;
     border-color: #334155;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

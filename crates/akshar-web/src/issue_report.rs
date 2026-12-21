@@ -1,3 +1,4 @@
+use crate::a11y;
 use crate::api;
 use akshar_types::{BBox, BlockDto, CmapHealth, FontAuditEntry, PageDetail};
 use leptos::prelude::*;
@@ -783,6 +784,8 @@ pub fn IssueReportModal(
     let action_status = RwSignal::new(Option::<(String, Option<String>)>::None);
 
     // Canvas & image loading state
+    let modal_ref = NodeRef::<leptos::html::Div>::new();
+    let prev_focus = StoredValue::new_local(a11y::capture_active_element());
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let img_loaded = RwSignal::new(false);
     let img_error = RwSignal::new(Option::<String>::None);
@@ -791,6 +794,13 @@ pub fn IssueReportModal(
     let img_closures = StoredValue::new_local(
         Option::<(Closure<dyn FnMut()>, Closure<dyn FnMut()>)>::None,
     );
+
+    // Auto-focus dialog container on mount
+    Effect::new(move |_| {
+        if let Some(el) = modal_ref.get() {
+            let _ = el.focus();
+        }
+    });
 
     let drag_start = RwSignal::new(Option::<(f32, f32)>::None);
     let drag_current = RwSignal::new(Option::<(f32, f32)>::None);
@@ -836,6 +846,9 @@ pub fn IssueReportModal(
         }
         loaded_img.set_value(None);
         img_closures.set_value(None);
+        let prev = prev_focus.get_value();
+        prev_focus.set_value(None);
+        a11y::restore_focus(prev);
     });
 
     let selected_blocks_memo = Memo::new(move |_| {
@@ -1102,13 +1115,26 @@ pub fn IssueReportModal(
             on:click=move |_| on_close.run(())
         >
             <div
+                node_ref=modal_ref
                 class="modal-card issue-modal-card"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="issue-report-modal-title"
+                tabindex="-1"
                 data-testid="issue-report-modal"
                 on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Escape" {
+                        ev.prevent_default();
+                        on_close.run(());
+                    } else if let Some(el) = modal_ref.get() {
+                        a11y::trap_dialog_tab_key(&ev, &el);
+                    }
+                }
             >
                 <div class="issue-modal-header">
                     <div>
-                        <h2 style="margin: 0; font-size: 1.15rem;">
+                        <h2 id="issue-report-modal-title" style="margin: 0; font-size: 1.15rem;">
                             {format!("Report Rendering Issue — Page {page_num}")}
                         </h2>
                         <div style="font-size: 0.78rem; color: var(--ink-muted);">
@@ -1119,9 +1145,10 @@ pub fn IssueReportModal(
                         type="button"
                         class="btn btn-sm"
                         data-testid="close-issue-report-btn"
+                        aria-label="Close report rendering issue dialog"
                         on:click=move |_| on_close.run(())
                     >
-                        "✕"
+                        <span aria-hidden="true">"✕"</span>
                     </button>
                 </div>
 
@@ -1129,8 +1156,8 @@ pub fn IssueReportModal(
                     // LEFT COLUMN: Interactive Canvas2D Visual Redaction Workspace
                     <div class="issue-canvas-col">
                         <div class="issue-section-head">
-                            <span class="issue-section-title">"1. Screenshot Preview & Visual Redaction"</span>
-                            <span class="badge" data-testid="issue-redaction-count">
+                            <h3 class="issue-section-title" style="margin: 0;">"1. Screenshot Preview & Visual Redaction"</h3>
+                            <span class="badge" role="status" aria-live="polite" data-testid="issue-redaction-count">
                                 {move || format!("{} blackout box(es)", total_redaction_boxes.get())}
                             </span>
                         </div>
@@ -1150,7 +1177,7 @@ pub fn IssueReportModal(
                                     }
                                 }
                             >
-                                "⬛ Redact Outside Selected Blocks"
+                                <span aria-hidden="true">"⬛ "</span>"Redact Outside Selected Blocks"
                             </button>
                             <button
                                 type="button"
@@ -1163,7 +1190,7 @@ pub fn IssueReportModal(
                                     });
                                 }
                             >
-                                "↩ Undo Redaction"
+                                <span aria-hidden="true">"↩ "</span>"Undo Redaction"
                             </button>
                             <button
                                 type="button"
@@ -1197,16 +1224,18 @@ pub fn IssueReportModal(
 
                         <div class="issue-canvas-stage" data-testid="issue-canvas-stage">
                             <Show when=move || img_error.get().is_some()>
-                                <div class="issue-canvas-empty">
+                                <div class="issue-canvas-empty" role="alert">
                                     {move || img_error.get().unwrap_or_default()}
                                 </div>
                             </Show>
                             <Show when=move || !img_loaded.get() && img_error.get().is_none()>
-                                <div class="issue-canvas-empty">"Loading page preview for redaction..."</div>
+                                <div class="issue-canvas-empty" role="status" aria-live="polite">"Loading page preview for redaction..."</div>
                             </Show>
                             <canvas
                                 node_ref=canvas_ref
                                 class="issue-redact-canvas"
+                                role="img"
+                                aria-label=format!("Page {page_num} preview canvas for drawing redaction blackout boxes")
                                 data-testid="issue-redact-canvas"
                                 style=move || if img_loaded.get() { "display: block;" } else { "display: none;" }
                                 on:pointerdown=on_pointer_down
@@ -1220,12 +1249,13 @@ pub fn IssueReportModal(
                     // RIGHT COLUMN: Category, Notes, Block Picker & Text Scrubber
                     <div class="issue-form-col">
                         <div class="issue-section-head">
-                            <span class="issue-section-title">"2. Issue Details & Redacted Text"</span>
+                            <h3 class="issue-section-title" style="margin: 0;">"2. Issue Details & Redacted Text"</h3>
                         </div>
 
                         <div class="issue-field">
-                            <label class="issue-label">"Issue Category"</label>
+                            <label class="issue-label" for="issue-category-select">"Issue Category"</label>
                             <select
+                                id="issue-category-select"
                                 class="select"
                                 data-testid="issue-category-select"
                                 prop:value=move || category.get()
@@ -1241,8 +1271,9 @@ pub fn IssueReportModal(
                         </div>
 
                         <div class="issue-field">
-                            <label class="issue-label">"Short Title"</label>
+                            <label class="issue-label" for="issue-title-input">"Short Title"</label>
                             <input
+                                id="issue-title-input"
                                 type="text"
                                 class="input"
                                 data-testid="issue-title-input"
@@ -1253,8 +1284,9 @@ pub fn IssueReportModal(
                         </div>
 
                         <div class="issue-field">
-                            <label class="issue-label">"What Rendered Incorrectly & Expected Output"</label>
+                            <label class="issue-label" for="issue-summary-textarea">"What Rendered Incorrectly & Expected Output"</label>
                             <textarea
+                                id="issue-summary-textarea"
                                 class="textarea"
                                 style="min-height: 74px;"
                                 data-testid="issue-summary-textarea"
@@ -1267,9 +1299,9 @@ pub fn IssueReportModal(
                         // Block selector checklist
                         <div class="issue-field">
                             <div class="row" style="justify-content: space-between; margin-bottom: 0.3rem;">
-                                <label class="issue-label" style="margin: 0;">
+                                <span id="issue-blocks-label" class="issue-label" style="margin: 0;">
                                     {move || format!("Blocks on Page {page_num} ({}/{block_count} selected)", selected_ids.get().len())}
-                                </label>
+                                </span>
                                 <div class="row" style="gap: 0.3rem;">
                                     <button
                                         type="button"
@@ -1295,7 +1327,7 @@ pub fn IssueReportModal(
                                 </div>
                             </div>
 
-                            <div class="issue-block-list" data-testid="issue-block-list">
+                            <div class="issue-block-list" role="group" aria-labelledby="issue-blocks-label" data-testid="issue-block-list">
                                 {blocks_sv.with_value(|all| {
                                     if all.is_empty() {
                                         view! {
@@ -1338,7 +1370,7 @@ pub fn IssueReportModal(
                                                         />
                                                         <span class="mono issue-block-num">{format!("#{order}")}</span>
                                                         <span class="badge" style="font-size: 0.68rem;">{font_lbl}</span>
-                                                        <span class="dev-text issue-block-snippet">{preview}</span>
+                                                        <span class="dev-text issue-block-snippet" lang="ne">{preview}</span>
                                                     </label>
                                                 }
                                             })
@@ -1401,7 +1433,7 @@ pub fn IssueReportModal(
                         // Editable scrubbed text preview + 1-click Mask Numbers & Dates
                         <div class="issue-field">
                             <div class="row" style="justify-content: space-between; margin-bottom: 0.3rem;">
-                                <label class="issue-label" style="margin: 0;">
+                                <label class="issue-label" for="issue-scrubbed-textarea" style="margin: 0;">
                                     "Scrubbed Selected Fields Preview (editable)"
                                 </label>
                                 <div class="row" style="gap: 0.3rem;">
@@ -1417,7 +1449,7 @@ pub fn IssueReportModal(
                                             text_manually_edited.set(true);
                                         }
                                     >
-                                        "🔒 Mask Numbers & Dates"
+                                        <span aria-hidden="true">"🔒 "</span>"Mask Numbers & Dates"
                                     </button>
                                     <Show when=move || text_manually_edited.get()>
                                         <button
@@ -1426,12 +1458,13 @@ pub fn IssueReportModal(
                                             data-testid="reset-scrubbed-text-btn"
                                             on:click=move |_| sync_scrubbed_from_selection()
                                         >
-                                            "↺ Reset"
+                                            <span aria-hidden="true">"↺ "</span>"Reset"
                                         </button>
                                     </Show>
                                 </div>
                             </div>
                             <textarea
+                                id="issue-scrubbed-textarea"
                                 class="textarea mono"
                                 style="min-height: 112px; font-size: 0.82rem;"
                                 data-testid="issue-scrubbed-textarea"
@@ -1449,7 +1482,7 @@ pub fn IssueReportModal(
                 // Prominent Public Disclaimer Callout & Mandatory Consent Checkbox
                 <div class="issue-disclaimer" data-testid="issue-public-disclaimer">
                     <div class="issue-disclaimer-title">
-                        "⚠ Public GitHub Issue & Privacy Notice"
+                        <span aria-hidden="true">"⚠ "</span>"Public GitHub Issue & Privacy Notice"
                     </div>
                     <ul class="issue-disclaimer-list">
                         <li>
@@ -1498,7 +1531,7 @@ pub fn IssueReportModal(
                     {move || {
                         action_status.get().map(|(msg, maybe_url)| {
                             view! {
-                                <div class="issue-status-banner" data-testid="issue-status-banner">
+                                <div class="issue-status-banner" role="status" aria-live="polite" data-testid="issue-status-banner">
                                     <span>{msg}</span>
                                     {maybe_url.map(|url| view! {
                                         <a

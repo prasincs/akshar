@@ -1,3 +1,4 @@
+use crate::a11y;
 use crate::api;
 use crate::issue_report::IssueReportModal;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index, step_wrapped};
@@ -638,7 +639,7 @@ pub fn WorkbenchPage(
             }
             return;
         }
-        if show_issue_report.get_untracked() {
+        if show_issue_report.get_untracked() || a11y::is_any_dialog_open() {
             return;
         }
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
@@ -654,6 +655,9 @@ pub fn WorkbenchPage(
         }
 
         let key = ev.key();
+        if matches!(key.as_str(), "Enter" | " ") && a11y::is_interactive_target(&ev) {
+            return;
+        }
         let mut st = vim_prefix.get_untracked();
         let step = st.feed_key(&key);
         vim_prefix.set(st);
@@ -1260,12 +1264,18 @@ pub fn WorkbenchPage(
         <div class="container">
             <Show
                 when=move || !loading.get()
-                fallback=|| view! { <div class="card" data-testid="workbench-loading">"Loading document..."</div> }
+                fallback=|| view! {
+                    <div class="card" role="status" aria-live="polite" data-testid="workbench-loading">
+                        <h1 class="sr-only">"Loading Document Workbench"</h1>
+                        "Loading document..."
+                    </div>
+                }
             >
                 {move || match doc_shell.get() {
                     None => view! {
                         <div class="card" data-testid="workbench-not-found">
-                            <p>"Document not found."</p>
+                            <h1 style="margin: 0 0 0.5rem; font-size: 1.25rem;">"Document not found"</h1>
+                            <p>"The requested document could not be loaded."</p>
                             <A href=api::app_route("/") attr:class="btn">"← Back to Library"</A>
                         </div>
                     }.into_any(),
@@ -1281,53 +1291,57 @@ pub fn WorkbenchPage(
                                         <A href=api::app_route("/") attr:class="btn btn-sm">"← Library"</A>
 
                                         // Click-to-rename Document Title
-                                        <Show
-                                            when=move || editing_title.get()
-                                            fallback=move || view! {
-                                                <button
-                                                    type="button"
-                                                    class="inline-edit-trigger"
-                                                    data-testid="doc-title-btn"
-                                                    style="font-size: 1.05rem; font-weight: 700;"
-                                                    title="Click to rename document"
-                                                    disabled=move || !can_edit()
-                                                    on:click=move |_| {
-                                                        if can_edit() {
-                                                            editing_title.set(true);
-                                                        }
-                                                    }
-                                                >
-                                                    <span>{move || doc_title.get()}</span>
-                                                    <Show when=can_edit>
-                                                        <span class="inline-edit-icon">"✎"</span>
-                                                    </Show>
-                                                </button>
-                                            }
-                                        >
-                                            <div class="row" style="gap: 0.35rem;">
-                                                <input
-                                                    type="text"
-                                                    class="input"
-                                                    data-testid="doc-title-input"
-                                                    style="width: 260px; padding: 0.25rem 0.5rem; font-size: 0.95rem; font-weight: 600;"
-                                                    prop:value=move || doc_title.get()
-                                                    on:input=move |ev| doc_title.set(api::event_target_value(&ev))
-                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                                        if ev.key() == "Enter" {
-                                                            ev.prevent_default();
-                                                            commit_title();
-                                                        } else if ev.key() == "Escape" {
-                                                            if let Some(orig) = detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.filename.clone())) {
-                                                                doc_title.set(orig);
+                                        <h1 style="margin: 0; font-size: 1.05rem; font-weight: 700; display: inline-flex; align-items: center;">
+                                            <Show
+                                                when=move || editing_title.get()
+                                                fallback=move || view! {
+                                                    <button
+                                                        type="button"
+                                                        class="inline-edit-trigger"
+                                                        data-testid="doc-title-btn"
+                                                        aria-label=move || format!("Rename document: {}", doc_title.get())
+                                                        style="font-size: 1.05rem; font-weight: 700;"
+                                                        title="Click to rename document"
+                                                        disabled=move || !can_edit()
+                                                        on:click=move |_| {
+                                                            if can_edit() {
+                                                                editing_title.set(true);
                                                             }
-                                                            editing_title.set(false);
                                                         }
-                                                    }
-                                                />
-                                                <button type="button" class="btn btn-sm btn-primary" data-testid="doc-title-save" on:click=move |_| commit_title()>"Save"</button>
-                                                <button type="button" class="btn btn-sm" on:click=move |_| editing_title.set(false)>"✕"</button>
-                                            </div>
-                                        </Show>
+                                                    >
+                                                        <span>{move || doc_title.get()}</span>
+                                                        <Show when=can_edit>
+                                                            <span class="inline-edit-icon" aria-hidden="true">"✎"</span>
+                                                        </Show>
+                                                    </button>
+                                                }
+                                            >
+                                                <div class="row" style="gap: 0.35rem;">
+                                                    <input
+                                                        type="text"
+                                                        class="input"
+                                                        data-testid="doc-title-input"
+                                                        aria-label="Document title"
+                                                        style="width: 260px; padding: 0.25rem 0.5rem; font-size: 0.95rem; font-weight: 600;"
+                                                        prop:value=move || doc_title.get()
+                                                        on:input=move |ev| doc_title.set(api::event_target_value(&ev))
+                                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                            if ev.key() == "Enter" {
+                                                                ev.prevent_default();
+                                                                commit_title();
+                                                            } else if ev.key() == "Escape" {
+                                                                if let Some(orig) = detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.filename.clone())) {
+                                                                    doc_title.set(orig);
+                                                                }
+                                                                editing_title.set(false);
+                                                            }
+                                                        }
+                                                    />
+                                                    <button type="button" class="btn btn-sm btn-primary" data-testid="doc-title-save" on:click=move |_| commit_title()>"Save"</button>
+                                                    <button type="button" class="btn btn-sm" aria-label="Cancel renaming document" on:click=move |_| editing_title.set(false)><span aria-hidden="true">"✕"</span></button>
+                                                </div>
+                                            </Show>
+                                        </h1>
 
                                         // Page Switcher (FIXED: closure comparisons wrapped in `{...}` so RSTML never truncates `<button>`)
                                         <div class="row" style="gap: 0.25rem; margin-left: 0.25rem;" data-testid="page-switcher">
@@ -1335,6 +1349,7 @@ pub fn WorkbenchPage(
                                                 type="button"
                                                 class="btn btn-sm"
                                                 data-testid="page-prev-btn"
+                                                aria-label="Previous page"
                                                 title="Previous page (Left Arrow)"
                                                 disabled={move || current_page.get() <= 1}
                                                 on:click=move |_| {
@@ -1344,9 +1359,11 @@ pub fn WorkbenchPage(
                                                     }
                                                 }
                                             >
-                                                "◀"
+                                                <span aria-hidden="true">"◀"</span>
                                             </button>
                                             <span
+                                                role="status"
+                                                aria-live="polite"
                                                 data-testid="page-indicator"
                                                 style="font-size: 0.82rem; font-weight: 600; padding: 0 0.2rem;"
                                             >
@@ -1392,6 +1409,7 @@ pub fn WorkbenchPage(
                                                 type="button"
                                                 class="btn btn-sm"
                                                 data-testid="page-next-btn"
+                                                aria-label="Next page"
                                                 title="Next page (Right Arrow)"
                                                 disabled={move || current_page.get() >= page_count}
                                                 on:click=move |_| {
@@ -1401,17 +1419,18 @@ pub fn WorkbenchPage(
                                                     }
                                                 }
                                             >
-                                                "▶"
+                                                <span aria-hidden="true">"▶"</span>
                                             </button>
                                         </div>
                                     </div>
 
                                     // Center/Right: Input Mode Segmented Toggle + Minimal Actions
                                     <div class="row">
-                                        <div class="segmented" title="Choose how you type when editing highlighted text">
+                                        <div class="segmented" role="group" aria-label="Text input mode" title="Choose how you type when editing highlighted text">
                                             <button
                                                 type="button"
                                                 data-testid="mode-romanized-btn"
+                                                aria-pressed=move || if input_mode.get() == InputMode::Romanized { "true" } else { "false" }
                                                 class=move || if input_mode.get() == InputMode::Romanized { "active" } else { "" }
                                                 on:click=move |_| {
                                                     input_mode.set(InputMode::Romanized);
@@ -1423,6 +1442,7 @@ pub fn WorkbenchPage(
                                             <button
                                                 type="button"
                                                 data-testid="mode-unicode-btn"
+                                                aria-pressed=move || if input_mode.get() == InputMode::Unicode { "true" } else { "false" }
                                                 class=move || if input_mode.get() == InputMode::Unicode { "active" } else { "" }
                                                 on:click=move |_| {
                                                     input_mode.set(InputMode::Unicode);
@@ -1436,6 +1456,7 @@ pub fn WorkbenchPage(
                                         <button
                                             type="button"
                                             class=move || if show_search.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                                            aria-pressed=move || if show_search.get() { "true" } else { "false" }
                                             data-testid="toggle-doc-search-btn"
                                             title="Fuzzy search in document (/)"
                                             on:click=move |_| {
@@ -1448,12 +1469,13 @@ pub fn WorkbenchPage(
                                                 }
                                             }
                                         >
-                                            "⌕ Find (/)"
+                                            <span aria-hidden="true">"⌕ "</span>"Find (/)"
                                         </button>
 
                                         <button
                                             type="button"
                                             class="btn btn-sm"
+                                            aria-pressed=move || if show_english.get() { "true" } else { "false" }
                                             data-testid="toggle-english-btn"
                                             on:click=move |_| show_english.update(|v| *v = !*v)
                                         >
@@ -1463,6 +1485,8 @@ pub fn WorkbenchPage(
                                         <button
                                             type="button"
                                             class="btn btn-sm"
+                                            aria-pressed=move || if show_details.get() { "true" } else { "false" }
+                                            aria-expanded=move || if show_details.get() { "true" } else { "false" }
                                             data-testid="toggle-details-btn"
                                             on:click=move |_| show_details.update(|v| *v = !*v)
                                         >
@@ -1479,7 +1503,7 @@ pub fn WorkbenchPage(
                                                 show_issue_report.set(true);
                                             }
                                         >
-                                            "⚑ Report Issue"
+                                            <span aria-hidden="true">"⚑ "</span>"Report Issue"
                                         </button>
 
                                         <div
@@ -1489,14 +1513,18 @@ pub fn WorkbenchPage(
                                             <button
                                                 type="button"
                                                 class="btn btn-sm btn-primary"
+                                                aria-haspopup="menu"
+                                                aria-expanded=move || if show_export_menu.get() { "true" } else { "false" }
                                                 data-testid="export-menu-btn"
                                                 on:click=move |_| show_export_menu.update(|v| *v = !*v)
                                             >
-                                                "Export ▾"
+                                                "Export "<span aria-hidden="true">"▾"</span>
                                             </button>
                                             <Show when=move || show_export_menu.get()>
                                                 <div
                                                     class="dropdown-menu"
+                                                    role="menu"
+                                                    aria-label="Export document formats"
                                                     data-testid="export-menu"
                                                     on:click=move |_| show_export_menu.set(false)
                                                 >
@@ -1516,6 +1544,7 @@ pub fn WorkbenchPage(
                                                                 view! {
                                                                     <button
                                                                         type="button"
+                                                                        role="menuitem"
                                                                         data-testid=format!("export-{fmt}-btn")
                                                                         data-export-format=fmt
                                                                         disabled=move || exporting.get()
@@ -1546,13 +1575,13 @@ pub fn WorkbenchPage(
                                                             .into_any()
                                                     } else {
                                                         view! {
-                                                            <a href=format!("{export_base}?format=original-ttf-pdf") target="_blank">"Original-TTF Exact Layout PDF (.pdf)"</a>
-                                                            <a href=format!("{export_base}?format=pdf") target="_blank">"Unicode TTF Layout PDF (.pdf)"</a>
-                                                            <a href=format!("{export_base}?format=bilingual-pdf") target="_blank">"Bilingual PDF (.pdf)"</a>
-                                                            <a href=format!("{export_base}?format=md") target="_blank">"Markdown (.md)"</a>
-                                                            <a href=format!("{export_base}?format=txt") target="_blank">"Plain Text (.txt)"</a>
-                                                            <a href=format!("{export_base}?format=preeti-txt") target="_blank">"Preeti Legacy Text (.txt)"</a>
-                                                            <a href=format!("{export_base}?format=json") target="_blank">"Structured JSON (.json)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=original-ttf-pdf") target="_blank">"Original-TTF Exact Layout PDF (.pdf)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=pdf") target="_blank">"Unicode TTF Layout PDF (.pdf)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=bilingual-pdf") target="_blank">"Bilingual PDF (.pdf)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=md") target="_blank">"Markdown (.md)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=txt") target="_blank">"Plain Text (.txt)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=preeti-txt") target="_blank">"Preeti Legacy Text (.txt)"</a>
+                                                            <a role="menuitem" href=format!("{export_base}?format=json") target="_blank">"Structured JSON (.json)"</a>
                                                         }.into_any()
                                                     }}
                                                 </div>
@@ -1569,6 +1598,7 @@ pub fn WorkbenchPage(
                                                 node_ref=doc_search_ref
                                                 type="text"
                                                 class="input"
+                                                aria-label="Fuzzy find text across all pages in document"
                                                 style="flex: 1; min-width: 240px; padding: 0.35rem 0.6rem; font-size: 0.9rem;"
                                                 data-testid="workbench-search-input"
                                                 placeholder="Fuzzy find across all pages — Romanized (samjhauta, bikri, karyalaya) or Devanagari (सम्झौता)..."
@@ -1598,7 +1628,7 @@ pub fn WorkbenchPage(
                                                 }
                                             />
                                             <Show when=move || !doc_search_query.get().trim().is_empty()>
-                                                <span class="badge badge-warn" data-testid="workbench-search-count">
+                                                <span class="badge badge-warn" role="status" aria-live="polite" data-testid="workbench-search-count">
                                                     {move || {
                                                         let n = doc_search_hits.get().len();
                                                         if n == 0 {
@@ -1612,6 +1642,7 @@ pub fn WorkbenchPage(
                                                 <button
                                                     type="button"
                                                     class="btn btn-sm"
+                                                    aria-label="Previous search match"
                                                     title="Previous match (N)"
                                                     disabled=move || doc_search_hits.get().is_empty()
                                                     on:click=move |_| {
@@ -1623,11 +1654,12 @@ pub fn WorkbenchPage(
                                                         }
                                                     }
                                                 >
-                                                    "◀"
+                                                    <span aria-hidden="true">"◀"</span>
                                                 </button>
                                                 <button
                                                     type="button"
                                                     class="btn btn-sm"
+                                                    aria-label="Next search match"
                                                     title="Next match (n)"
                                                     disabled=move || doc_search_hits.get().is_empty()
                                                     on:click=move |_| {
@@ -1638,18 +1670,19 @@ pub fn WorkbenchPage(
                                                         }
                                                     }
                                                 >
-                                                    "▶"
+                                                    <span aria-hidden="true">"▶"</span>
                                                 </button>
                                             </Show>
                                             <button
                                                 type="button"
                                                 class="btn btn-sm"
+                                                aria-label="Close document search"
                                                 on:click=move |_| {
                                                     show_search.set(false);
                                                     doc_search_query.set(String::new());
                                                 }
                                             >
-                                                "✕"
+                                                <span aria-hidden="true">"✕"</span>
                                             </button>
                                         </div>
 
@@ -1660,7 +1693,7 @@ pub fn WorkbenchPage(
                                         }>
                                             <div style="margin-top: 0.35rem; font-size: 0.78rem; color: var(--ink-muted);">
                                                 "Matching Devanagari (phonetic/fuzzy) · Romanized preview: "
-                                                <span class="dev-text" style="font-size: 0.88rem; color: var(--emerald); font-weight: 600;">
+                                                <span class="dev-text" lang="ne" style="font-size: 0.88rem; color: var(--emerald); font-weight: 600;">
                                                     {move || romanized_to_devanagari(&doc_search_query.get())}
                                                 </span>
                                             </div>
@@ -1679,17 +1712,18 @@ pub fn WorkbenchPage(
                                                         .map(|(idx, hit)| {
                                                             let is_cur = cur_active.as_deref() == Some(hit.block_id.as_str());
                                                             view! {
-                                                                <div
+                                                                <button
+                                                                    type="button"
                                                                     data-testid="workbench-search-hit"
                                                                     class=if is_cur { "doc-search-hit current" } else { "doc-search-hit" }
                                                                     on:click=move |_| jump_to_search_hit(idx)
                                                                 >
                                                                     <span class="badge">{format!("p.{}", hit.page_number)}</span>
                                                                     <span class="badge badge-blue">{hit.kind.label()}</span>
-                                                                    <span class="dev-text" style="font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                                                    <span class="dev-text" lang="ne" style="font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                                                                         {hit.snippet}
                                                                     </span>
-                                                                </div>
+                                                                </button>
                                                             }
                                                         })
                                                         .collect_view()
@@ -1705,6 +1739,7 @@ pub fn WorkbenchPage(
                                         <Show when=can_edit>
                                             <select
                                                 class="inline-select"
+                                                aria-label="Document domain"
                                                 prop:value=move || doc_domain.get()
                                                 on:change=move |ev| {
                                                     let d = api::event_target_value(&ev);
@@ -1731,6 +1766,7 @@ pub fn WorkbenchPage(
 
                                             <select
                                                 class="inline-select"
+                                                aria-label="Document status"
                                                 prop:value=move || doc_status.get()
                                                 on:change=move |ev| {
                                                     let st = api::event_target_value(&ev);
@@ -1755,6 +1791,7 @@ pub fn WorkbenchPage(
                                             <button
                                                 type="button"
                                                 class=move || if active_page_approved.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                aria-pressed=move || if active_page_approved.get() { "true" } else { "false" }
                                                 on:click=move |_| {
                                                     let id = d_id_sv.get_value();
                                                     let pnum = current_page.get_untracked();
@@ -1794,7 +1831,9 @@ pub fn WorkbenchPage(
                                                         <span class="tag-chip">
                                                             {tag}
                                                             <Show when=can_edit>
-                                                                <button type="button" on:click=move |_| remove_tag(tag_rm.get_value())>"×"</button>
+                                                                <button type="button" aria-label=move || format!("Remove tag {}", tag_rm.get_value()) on:click=move |_| remove_tag(tag_rm.get_value())>
+                                                                    <span aria-hidden="true">"×"</span>
+                                                                </button>
                                                             </Show>
                                                         </span>
                                                     }
@@ -1804,6 +1843,7 @@ pub fn WorkbenchPage(
                                                 <input
                                                     type="text"
                                                     class="input"
+                                                    aria-label="Add document tag"
                                                     style="width: 110px; padding: 0.16rem 0.45rem; font-size: 0.78rem;"
                                                     placeholder="+ tag (Enter)"
                                                     prop:value=move || new_tag.get()
@@ -1822,6 +1862,7 @@ pub fn WorkbenchPage(
                                             <input
                                                 type="text"
                                                 class="input"
+                                                aria-label="Document notes"
                                                 style="flex: 1; min-width: 180px; padding: 0.2rem 0.5rem; font-size: 0.82rem;"
                                                 placeholder="Document notes (Enter to save)..."
                                                 prop:value=move || doc_notes.get()
@@ -1845,7 +1886,7 @@ pub fn WorkbenchPage(
                                 <div class="viewer-pane">
                                     <div class="row" style="justify-content: space-between; margin-bottom: 0.45rem; color: #e2e8f0; gap: 0.4rem;">
                                         <div class="row" style="gap: 0.45rem;">
-                                            <span style="font-size: 0.82rem; font-weight: 700;">"Original PDF"</span>
+                                            <h2 style="margin: 0; font-size: 0.82rem; font-weight: 700;">"Original PDF"</h2>
                                             <span
                                                 class=move || {
                                                     if modified_blocks.get().is_empty() {
@@ -1854,6 +1895,8 @@ pub fn WorkbenchPage(
                                                         "pdf-mod-pill"
                                                     }
                                                 }
+                                                role="status"
+                                                aria-live="polite"
                                                 data-testid="pdf-modified-total"
                                                 title="Total modified blocks across all pages"
                                             >
@@ -1869,6 +1912,7 @@ pub fn WorkbenchPage(
                                             <button
                                                 type="button"
                                                 class=move || if show_modified_highlights.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                aria-pressed=move || if show_modified_highlights.get() { "true" } else { "false" }
                                                 data-testid="pdf-toggle-edits-btn"
                                                 title="Toggle prominent highlights on modified regions in the PDF view"
                                                 on:click=move |_| show_modified_highlights.update(|v| *v = !*v)
@@ -1877,9 +1921,9 @@ pub fn WorkbenchPage(
                                             </button>
                                         </div>
                                         <div class="row" style="gap: 0.3rem;">
-                                            <button type="button" class="btn btn-sm" on:click=move |_| zoom_pct.update(|z| *z = z.saturating_sub(25).max(50))>"−"</button>
-                                            <span style="font-size: 0.78rem;">{move || format!("{}%", zoom_pct.get())}</span>
-                                            <button type="button" class="btn btn-sm" on:click=move |_| zoom_pct.update(|z| *z = (*z + 25).min(225))>"+"</button>
+                                            <button type="button" class="btn btn-sm" aria-label="Zoom out PDF" on:click=move |_| zoom_pct.update(|z| *z = z.saturating_sub(25).max(50))><span aria-hidden="true">"−"</span></button>
+                                            <span style="font-size: 0.78rem;" role="status" aria-live="polite">{move || format!("{}%", zoom_pct.get())}</span>
+                                            <button type="button" class="btn btn-sm" aria-label="Zoom in PDF" on:click=move |_| zoom_pct.update(|z| *z = (*z + 25).min(225))><span aria-hidden="true">"+"</span></button>
                                         </div>
                                     </div>
 
@@ -1920,7 +1964,7 @@ pub fn WorkbenchPage(
                                                     title="Jump to previous modified block"
                                                     on:click=move |_| step_modified_block(-1)
                                                 >
-                                                    "◀ Prev Edit"
+                                                    <span aria-hidden="true">"◀ "</span>"Prev Edit"
                                                 </button>
                                                 <button
                                                     type="button"
@@ -1929,7 +1973,7 @@ pub fn WorkbenchPage(
                                                     title="Jump to next modified block"
                                                     on:click=move |_| step_modified_block(1)
                                                 >
-                                                    "Next Edit ▶"
+                                                    "Next Edit"<span aria-hidden="true">" ▶"</span>
                                                 </button>
                                             </div>
                                         </div>
@@ -1942,7 +1986,7 @@ pub fn WorkbenchPage(
                                         <Show
                                             when=move || !page_img_src.get().is_empty()
                                             fallback=move || view! {
-                                                <div style="padding: 3rem 1.5rem; text-align: center; color: #64748b; font-size: 0.88rem; min-height: 420px; display: flex; align-items: center; justify-content: center;">
+                                                <div role="status" aria-live="polite" style="padding: 3rem 1.5rem; text-align: center; color: var(--ink-muted); font-size: 0.88rem; min-height: 420px; display: flex; align-items: center; justify-content: center;">
                                                     {move || if page_img_loading.get() {
                                                         "Rendering PDF page in browser (Wasm)..."
                                                     } else {
@@ -1954,11 +1998,13 @@ pub fn WorkbenchPage(
                                             <img
                                                 data-testid="pdf-page-img"
                                                 src=move || page_img_src.get()
-                                                alt=move || format!("PDF page {}", current_page.get())
+                                                alt=move || format!("Rendered PDF page {}", current_page.get())
                                             />
                                         </Show>
                                         <svg
                                             class="bbox-overlay"
+                                            role="group"
+                                            aria-label=move || format!("Interactive text regions on page {}", current_page.get())
                                             viewBox="0 0 1000 1000"
                                             preserveAspectRatio="none"
                                         >
@@ -1967,12 +2013,12 @@ pub fn WorkbenchPage(
                                                 key=|id| id.clone()
                                                 children=move |bid| {
                                                     let bid_sv = StoredValue::new(bid.clone());
-                                                    let block_bbox = detail.with_untracked(|d| {
+                                                    let block_info = detail.with_untracked(|d| {
                                                         d.as_ref().and_then(|doc| {
-                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).map(|b| b.bbox)
+                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).map(|b| (b.bbox, b.block_order))
                                                         })
                                                     });
-                                                    let Some(bbox) = block_bbox else {
+                                                    let Some((bbox, block_order)) = block_info else {
                                                         return view! { <g /> }.into_any();
                                                     };
                                                     let x = (bbox.x0 * 1000.0).clamp(0.0, 1000.0);
@@ -1995,6 +2041,17 @@ pub fn WorkbenchPage(
                                                             matched_block_ids.with(|s| s.contains(id))
                                                         })
                                                     };
+                                                    let activate_bbox = move || {
+                                                        let id = bid_sv.get_value();
+                                                        active_block_id.set(Some(id.clone()));
+                                                        editing_block_id.set(Some(id.clone()));
+                                                        highlight_sel.set(None);
+                                                        if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                                                            && let Ok(Some(el)) = doc_dom.query_selector(&format!("[data-block-id=\"{id}\"]"))
+                                                        {
+                                                            el.scroll_into_view();
+                                                        }
+                                                    };
                                                     view! {
                                                         <g>
                                                             <rect
@@ -2005,6 +2062,9 @@ pub fn WorkbenchPage(
                                                                         "bbox-rect"
                                                                     }
                                                                 }
+                                                                role="button"
+                                                                tabindex="0"
+                                                                aria-label=format!("Select text block {} on PDF page", block_order + 1)
                                                                 data-modified=move || if is_mod() { "true" } else { "false" }
                                                                 x=format!("{x:.1}")
                                                                 y=format!("{y:.1}")
@@ -2027,7 +2087,7 @@ pub fn WorkbenchPage(
                                                                     } else if is_search_hit() {
                                                                         "#ca8a04"
                                                                     } else if is_mod() && show_modified_highlights.get() {
-                                                                        "#059669"
+                                                                        "#047857"
                                                                     } else {
                                                                         "rgba(148, 163, 184, 0.24)"
                                                                     }
@@ -2043,27 +2103,24 @@ pub fn WorkbenchPage(
                                                                         "0.8"
                                                                     }
                                                                 }
-                                                                on:click=move |_| {
-                                                                    let id = bid_sv.get_value();
-                                                                    active_block_id.set(Some(id.clone()));
-                                                                    editing_block_id.set(Some(id.clone()));
-                                                                    highlight_sel.set(None);
-                                                                    if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
-                                                                        && let Ok(Some(el)) = doc_dom.query_selector(&format!("[data-block-id=\"{id}\"]"))
-                                                                    {
-                                                                        el.scroll_into_view();
+                                                                on:click=move |_| activate_bbox()
+                                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                                    if ev.key() == "Enter" || ev.key() == " " {
+                                                                        ev.prevent_default();
+                                                                        activate_bbox();
                                                                     }
                                                                 }
                                                             />
                                                             // Bold left margin indicator bar on modified blocks for instant high-level scanning
                                                             <Show when=move || is_mod() && show_modified_highlights.get()>
                                                                 <rect
+                                                                    aria-hidden="true"
                                                                     x=format!("{bar_x:.1}")
                                                                     y=format!("{y:.1}")
                                                                     width="7.0"
                                                                     height=format!("{h:.1}")
                                                                     rx="2"
-                                                                    fill=move || if is_active() { "#b91c1c" } else { "#059669" }
+                                                                    fill=move || if is_active() { "#b91c1c" } else { "#047857" }
                                                                     style="pointer-events: none;"
                                                                 />
                                                             </Show>
@@ -2104,6 +2161,8 @@ pub fn WorkbenchPage(
                                                         let bid_sv = StoredValue::new(bid.clone());
                                                         let mid_y_pct = (((bbox.y0 + bbox.y1) * 0.5) * 100.0).clamp(1.0, 98.0);
                                                         let left_pct = (bbox.x0 * 100.0).clamp(6.0, 90.0);
+                                                        let short_preview: String = cur_txt.chars().take(28).collect();
+                                                        let pin_label = format!("Edit modified block: {short_preview}");
                                                         let tooltip = format!(
                                                             "MODIFIED — click to edit\n\nCurrent:\n{}\n\nOriginal:\n{}",
                                                             cur_txt, orig_txt
@@ -2119,6 +2178,7 @@ pub fn WorkbenchPage(
                                                                     }
                                                                 }
                                                                 data-testid="pdf-edited-pin"
+                                                                aria-label=pin_label
                                                                 style=format!("top: {mid_y_pct:.2}%; left: {left_pct:.2}%;")
                                                                 title=tooltip
                                                                 on:click=move |ev: web_sys::MouseEvent| {
@@ -2134,7 +2194,7 @@ pub fn WorkbenchPage(
                                                                     }
                                                                 }
                                                             >
-                                                                "✎"
+                                                                <span aria-hidden="true">"✎"</span>
                                                             </button>
                                                         }
                                                     }
@@ -2146,6 +2206,7 @@ pub fn WorkbenchPage(
 
                                 // RIGHT PANE: Clean Highlight-and-Edit Document Sheet
                                 <div class="doc-sheet" data-testid="doc-sheet">
+                                    <h2 class="sr-only">"Extracted Devanagari Document Sheet"</h2>
                                     <div class="doc-sheet-hint">
                                         <span>
                                             <span
@@ -2678,10 +2739,35 @@ fn ProseBlockItem(
         }
     });
 
+    let block_order_num = block.block_order + 1;
+    let block_container_ref = NodeRef::<leptos::html::Div>::new();
+
     view! {
         <div
+            node_ref=block_container_ref
             data-block-id=block.id.clone()
             data-testid="prose-block"
+            role="group"
+            tabindex="0"
+            aria-label=format!("Devanagari text block {block_order_num}")
+            on:focus=move |_| {
+                active_block_id.set(Some(block_id_sv.get_value()));
+            }
+            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                let is_self = ev.target().is_some_and(|t| {
+                    block_container_ref
+                        .get()
+                        .is_some_and(|el| t.as_ref() as &wasm_bindgen::JsValue == el.as_ref() as &wasm_bindgen::JsValue)
+                });
+                if is_self && (ev.key() == "Enter" || ev.key() == " ") {
+                    ev.prevent_default();
+                    let id = block_id_sv.get_value();
+                    active_block_id.set(Some(id.clone()));
+                    highlight_sel.set(None);
+                    editing_block_id.set(Some(id));
+                    pending_focus.set(Some("textarea"));
+                }
+            }
             class=move || {
                 let mut cls = String::from("prose-line");
                 let is_active = block_id_sv.with_value(|bid| {
@@ -2711,14 +2797,15 @@ fn ProseBlockItem(
                     data-testid="prose-modified-pill"
                     title=move || format!("Original text: {}", orig_transcoded_sv.get_value())
                 >
-                    "✎ Edited"
+                    <span aria-hidden="true">"✎ "</span>"Edited"
                 </span>
             </Show>
-            // Subtle hover actions (invisible until hover/active)
+            // Subtle hover actions (invisible until hover/active/focus-within)
             <div class="prose-hover-actions">
                 <button
                     type="button"
                     class="btn btn-sm"
+                    aria-label=format!("Edit block {block_order_num}")
                     title="Edit full line"
                     on:click=move |_| {
                         let id = block_id_sv.get_value();
@@ -2731,16 +2818,17 @@ fn ProseBlockItem(
                         }
                     }
                 >
-                    "✎ Edit"
+                    <span aria-hidden="true">"✎ "</span>"Edit"
                 </button>
                 <Show when=move || can_edit() && ver_state_sig.get() != VerificationState::VerifiedGold>
                     <button
                         type="button"
                         class="btn btn-sm btn-emerald"
+                        aria-label=format!("Mark block {block_order_num} verified")
                         title="Mark line verified"
                         on:click=move |_| persist_text(unicode_val.get_untracked(), true, None, true)
                     >
-                        "✓"
+                        <span aria-hidden="true">"✓"</span>
                     </button>
                 </Show>
             </div>
@@ -2807,9 +2895,10 @@ fn ProseBlockItem(
                         <button
                             type="button"
                             class="btn btn-sm"
+                            aria-label="Close highlight replacement bar"
                             on:click=move |_| highlight_sel.set(None)
                         >
-                            "✕"
+                            <span aria-hidden="true">"✕"</span>
                         </button>
                     </div>
 
@@ -2818,6 +2907,7 @@ fn ProseBlockItem(
                             node_ref=replace_input_ref
                             type="text"
                             class="input"
+                            aria-label="Replacement text for highlighted phrase"
                             data-testid="highlight-replace-input"
                             style="flex: 1; min-width: 200px;"
                             placeholder=move || match input_mode.get() {
@@ -2857,9 +2947,9 @@ fn ProseBlockItem(
                                     </span>
                                 }
                             >
-                                <span class="romanized-preview" data-testid="romanized-preview">
+                                <span class="romanized-preview" role="status" aria-live="polite" data-testid="romanized-preview">
                                     <span style="font-size: 0.75rem; color: var(--emerald);">"Preview →"</span>
-                                    <span>{resolved_replacement}</span>
+                                    <span lang="ne">{resolved_replacement}</span>
                                 </span>
                             </Show>
                         </div>
@@ -2918,10 +3008,12 @@ fn ProseBlockItem(
                 <div class="inline-editor-box" data-testid="inline-editor-box">
                     // Live Formatting Toolbar (Bold / Italic / Underline / Align / Size / Indent)
                     <Show when=can_edit>
-                        <div class="format-toolbar" data-testid="block-format-toolbar">
+                        <div class="format-toolbar" role="toolbar" aria-label="Block text formatting" data-testid="block-format-toolbar">
                             <button
                                 type="button"
                                 class=move || if style_sig.get().bold { "fmt-btn active" } else { "fmt-btn" }
+                                aria-label="Bold"
+                                aria-pressed=move || if style_sig.get().bold { "true" } else { "false" }
                                 data-testid="fmt-bold-btn"
                                 title="Bold"
                                 on:click=move |_| {
@@ -2929,11 +3021,13 @@ fn ProseBlockItem(
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                <strong>"B"</strong>
+                                <strong aria-hidden="true">"B"</strong>
                             </button>
                             <button
                                 type="button"
                                 class=move || if style_sig.get().italic { "fmt-btn active" } else { "fmt-btn" }
+                                aria-label="Italic"
+                                aria-pressed=move || if style_sig.get().italic { "true" } else { "false" }
                                 data-testid="fmt-italic-btn"
                                 title="Italic"
                                 on:click=move |_| {
@@ -2941,11 +3035,13 @@ fn ProseBlockItem(
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                <em>"I"</em>
+                                <em aria-hidden="true">"I"</em>
                             </button>
                             <button
                                 type="button"
                                 class=move || if style_sig.get().underline { "fmt-btn active" } else { "fmt-btn" }
+                                aria-label="Underline"
+                                aria-pressed=move || if style_sig.get().underline { "true" } else { "false" }
                                 data-testid="fmt-underline-btn"
                                 title="Underline"
                                 on:click=move |_| {
@@ -2953,10 +3049,10 @@ fn ProseBlockItem(
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                <span style="text-decoration: underline;">"U"</span>
+                                <span aria-hidden="true" style="text-decoration: underline;">"U"</span>
                             </button>
 
-                            <span class="fmt-sep"></span>
+                            <span class="fmt-sep" aria-hidden="true"></span>
 
                             {[
                                 (TextAlign::Left, "⫷", "Align Left"),
@@ -2968,29 +3064,32 @@ fn ProseBlockItem(
                                     <button
                                         type="button"
                                         class=move || if style_sig.get().align == al { "fmt-btn active" } else { "fmt-btn" }
+                                        aria-label=tip
+                                        aria-pressed=move || if style_sig.get().align == al { "true" } else { "false" }
                                         title=tip
                                         on:click=move |_| {
                                             style_sig.update(|s| s.align = al);
                                             persist_text(unicode_val.get_untracked(), false, None, false);
                                         }
                                     >
-                                        {icon}
+                                        <span aria-hidden="true">{icon}</span>
                                     </button>
                                 }
                             }).collect_view()}
 
-                            <span class="fmt-sep"></span>
+                            <span class="fmt-sep" aria-hidden="true"></span>
 
                             <button
                                 type="button"
                                 class="fmt-btn"
+                                aria-label="Decrease font size"
                                 title="Decrease font size"
                                 on:click=move |_| {
                                     style_sig.update(|s| s.font_size_pt = (s.font_size_pt - 0.5).max(8.0));
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                "A−"
+                                <span aria-hidden="true">"A−"</span>
                             </button>
                             <span class="mono" style="font-size: 0.74rem; padding: 0 0.25rem; color: var(--ink-muted);">
                                 {move || format!("{:.1}pt", style_sig.get().font_size_pt)}
@@ -2998,31 +3097,34 @@ fn ProseBlockItem(
                             <button
                                 type="button"
                                 class="fmt-btn"
+                                aria-label="Increase font size"
                                 title="Increase font size"
                                 on:click=move |_| {
                                     style_sig.update(|s| s.font_size_pt = (s.font_size_pt + 0.5).min(22.0));
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                "A+"
+                                <span aria-hidden="true">"A+"</span>
                             </button>
 
-                            <span class="fmt-sep"></span>
+                            <span class="fmt-sep" aria-hidden="true"></span>
 
                             <button
                                 type="button"
                                 class="fmt-btn"
+                                aria-label="Outdent block"
                                 title="Outdent (-12pt)"
                                 on:click=move |_| {
                                     style_sig.update(|s| s.indent_pt = (s.indent_pt - 12.0).max(0.0));
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                "⇤"
+                                <span aria-hidden="true">"⇤"</span>
                             </button>
                             <button
                                 type="button"
                                 class="fmt-btn"
+                                aria-label="Indent block"
                                 title="Indent (+12pt)"
                                 on:click=move |_| {
                                     style_sig.update(|s| {
@@ -3032,18 +3134,19 @@ fn ProseBlockItem(
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                "⇥"
+                                <span aria-hidden="true">"⇥"</span>
                             </button>
                             <button
                                 type="button"
                                 class="fmt-btn"
+                                aria-label="Reset formatting to default body"
                                 title="Reset formatting to default body"
                                 on:click=move |_| {
                                     style_sig.set(BlockStyle::default());
                                     persist_text(unicode_val.get_untracked(), false, None, false);
                                 }
                             >
-                                "↺"
+                                <span aria-hidden="true">"↺"</span>
                             </button>
                             {move || {
                                 let fi = block_font_info.get();
@@ -3076,6 +3179,7 @@ fn ProseBlockItem(
                                 node_ref=romanized_input_ref
                                 type="text"
                                 class="input"
+                                aria-label="Type Romanized Nepali to append or replace line"
                                 data-testid="inline-romanized-input"
                                 style="flex: 1; padding: 0.35rem 0.55rem; font-size: 0.88rem;"
                                 placeholder="Type Romanized Nepali here (Enter appends to line below, Esc exits)..."
@@ -3124,6 +3228,7 @@ fn ProseBlockItem(
                         <textarea
                             node_ref=editor_textarea_ref
                             class="textarea dev-text"
+                            aria-label="Devanagari Unicode text"
                             data-testid="inline-editor-textarea"
                             lang="ne"
                             prop:value=move || unicode_val.get()
@@ -3140,6 +3245,7 @@ fn ProseBlockItem(
                         <Show when=move || show_english.get()>
                             <textarea
                                 class="textarea"
+                                aria-label="English translation"
                                 placeholder="English translation..."
                                 prop:value=move || english_val.get()
                                 on:input=move |ev| english_val.set(api::event_target_value(&ev))
@@ -3190,6 +3296,7 @@ fn ProseBlockItem(
                             <button
                                 type="button"
                                 class="btn btn-sm"
+                                aria-expanded=move || if show_more_tools.get() { "true" } else { "false" }
                                 on:click=move |_| show_more_tools.update(|v| *v = !*v)
                             >
                                 {move || if show_more_tools.get() { "Tools ▴" } else { "⋯ Tools" }}
@@ -3202,11 +3309,17 @@ fn ProseBlockItem(
                             <button
                                 type="button"
                                 class="btn btn-sm"
+                                aria-expanded=move || if show_inspect.get() { "true" } else { "false" }
                                 on:click=move |_| show_inspect.update(|v| *v = !*v)
                             >
-                                "⇄ Raw Font Preview"
+                                <span aria-hidden="true">"⇄ "</span>"Raw Font Preview"
                             </button>
-                            <button type="button" class="btn btn-sm" on:click=load_revisions>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                aria-expanded=move || if show_revisions.get() { "true" } else { "false" }
+                                on:click=load_revisions
+                            >
                                 "Revisions"
                             </button>
                             <button
@@ -3216,7 +3329,7 @@ fn ProseBlockItem(
                                 title="Report a rendering or transcoding issue for this block"
                                 on:click=move |_| on_report_issue.run(block_id_sv.get_value())
                             >
-                                "⚑ Report Rendering Issue"
+                                <span aria-hidden="true">"⚑ "</span>"Report Rendering Issue"
                             </button>
                             <Show when=can_edit>
                                 <button
@@ -3224,14 +3337,14 @@ fn ProseBlockItem(
                                     class="btn btn-sm"
                                     on:click=move |_| run_ai_improve("clean-typos")
                                 >
-                                    "✨ AI Fix Typos"
+                                    <span aria-hidden="true">"✨ "</span>"AI Fix Typos"
                                 </button>
                                 <button
                                     type="button"
                                     class="btn btn-sm"
                                     on:click=move |_| run_ai_improve("vision-ocr")
                                 >
-                                    "👁 Vision OCR"
+                                    <span aria-hidden="true">"👁 "</span>"Vision OCR"
                                 </button>
                                 <button
                                     type="button"
@@ -3281,6 +3394,7 @@ fn ProseBlockItem(
                                 <div class="row" style="margin-bottom: 0.4rem;">
                                     <select
                                         class="select"
+                                        aria-label="Preview legacy font mapping"
                                         style="width: auto; padding: 0.22rem 0.5rem;"
                                         prop:value=move || preview_font.get()
                                         on:change=move |ev| preview_font.set(api::event_target_value(&ev))
@@ -3301,7 +3415,7 @@ fn ProseBlockItem(
                                         "Apply Mapping"
                                     </button>
                                 </div>
-                                <div class="dev-text" style="background: #fff; padding: 0.45rem; border-radius: 6px; border: 1px solid var(--border);">
+                                <div class="dev-text" lang="ne" style="background: #fff; padding: 0.45rem; border-radius: 6px; border: 1px solid var(--border);">
                                     {wasm_preview}
                                 </div>
                             </div>
@@ -3344,7 +3458,7 @@ fn ProseBlockItem(
                                                             </button>
                                                         </Show>
                                                     </div>
-                                                    <div class="dev-text" style="font-size: 0.9rem;">{rev.new_text.clone()}</div>
+                                                    <div class="dev-text" lang="ne" style="font-size: 0.9rem;">{rev.new_text.clone()}</div>
                                                 </div>
                                             }
                                         }

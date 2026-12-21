@@ -1,3 +1,4 @@
+mod a11y;
 mod api;
 mod issue_report;
 #[cfg(feature = "static-wasm")]
@@ -46,6 +47,12 @@ fn App() -> impl IntoView {
     let toast = RwSignal::new(Option::<String>::None);
     let show_settings = RwSignal::new(false);
     let show_shortcuts = RwSignal::new(false);
+    let settings_modal_ref = NodeRef::<leptos::html::Div>::new();
+    let model_picker_ref = NodeRef::<leptos::html::Div>::new();
+    let shortcuts_modal_ref = NodeRef::<leptos::html::Div>::new();
+    let prev_focus_settings = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
+    let prev_focus_picker = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
+    let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
@@ -152,19 +159,64 @@ fn App() -> impl IntoView {
         }
     });
 
+    let close_settings = move || {
+        show_settings.set(false);
+        let prev = prev_focus_settings.get_value();
+        prev_focus_settings.set_value(None);
+        a11y::restore_focus(prev);
+    };
+
+    let close_model_picker = move || {
+        show_model_picker.set(false);
+        let prev = prev_focus_picker.get_value();
+        prev_focus_picker.set_value(None);
+        a11y::restore_focus(prev);
+    };
+
+    let close_shortcuts = move || {
+        show_shortcuts.set(false);
+        let prev = prev_focus_shortcuts.get_value();
+        prev_focus_shortcuts.set_value(None);
+        a11y::restore_focus(prev);
+    };
+
+    // Auto-focus modal containers on open
+    Effect::new(move |_| {
+        if show_settings.get()
+            && !show_model_picker.get()
+            && let Some(el) = settings_modal_ref.get()
+        {
+            let _ = el.focus();
+        }
+    });
+    Effect::new(move |_| {
+        if show_model_picker.get()
+            && let Some(el) = model_picker_ref.get()
+        {
+            let _ = el.focus();
+        }
+    });
+    Effect::new(move |_| {
+        if show_shortcuts.get()
+            && let Some(el) = shortcuts_modal_ref.get()
+        {
+            let _ = el.focus();
+        }
+    });
+
     // Global `?` shortcuts cheat-sheet toggle & `Escape` modal dismissal
     let esc_handle = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape" {
             if show_model_picker.get_untracked() {
-                show_model_picker.set(false);
+                close_model_picker();
                 return;
             }
             if show_shortcuts.get_untracked() {
-                show_shortcuts.set(false);
+                close_shortcuts();
                 return;
             }
             if show_settings.get_untracked() {
-                show_settings.set(false);
+                close_settings();
                 return;
             }
         }
@@ -181,7 +233,12 @@ fn App() -> impl IntoView {
         }
         if ev.key() == "?" {
             ev.prevent_default();
-            show_shortcuts.update(|v| *v = !*v);
+            if show_shortcuts.get_untracked() {
+                close_shortcuts();
+            } else {
+                prev_focus_shortcuts.set_value(a11y::capture_active_element());
+                show_shortcuts.set(true);
+            }
         }
     });
     on_cleanup(move || esc_handle.remove());
@@ -205,6 +262,7 @@ fn App() -> impl IntoView {
     };
 
     let open_settings = move |_| {
+        prev_focus_settings.set_value(a11y::capture_active_element());
         show_settings.set(true);
         test_status.set(None);
         pull_note.set(None);
@@ -424,13 +482,17 @@ fn App() -> impl IntoView {
 
     view! {
         <Router base=router_base>
+            <a href="#main-content" class="skip-link" data-testid="skip-link">
+                "Skip to main content"
+            </a>
+
             <header class="topbar">
                 <A href=api::app_route("/") attr:class="brand" attr:data-testid="brand-link">
-                    <span class="brand-mark">"अ"</span>
+                    <span class="brand-mark" aria-hidden="true">"अ"</span>
                     <span>"akshar"</span>
                 </A>
 
-                <nav class="nav-links">
+                <nav class="nav-links" aria-label="Primary navigation">
                     <A href=api::app_route("/") exact=true attr:class="nav-link" attr:data-testid="nav-library">"Library"</A>
                     <A href=api::app_route("/scratchpad") attr:class="nav-link" attr:data-testid="nav-scratchpad">"Wasm Scratchpad"</A>
                     <a
@@ -493,10 +555,19 @@ fn App() -> impl IntoView {
                     type="button"
                     class="btn btn-sm"
                     data-testid="open-shortcuts-btn"
+                    aria-label="Keyboard shortcuts"
+                    aria-expanded=move || if show_shortcuts.get() { "true" } else { "false" }
                     title="Vim & Keyboard Shortcuts (?)"
-                    on:click=move |_| show_shortcuts.update(|v| *v = !*v)
+                    on:click=move |_| {
+                        if show_shortcuts.get_untracked() {
+                            close_shortcuts();
+                        } else {
+                            prev_focus_shortcuts.set_value(a11y::capture_active_element());
+                            show_shortcuts.set(true);
+                        }
+                    }
                 >
-                    "⌨ ?"
+                    <span aria-hidden="true">"⌨ ?"</span>
                 </button>
 
                 <Show when=move || !app_config.get().public_corpus || admin_token.get().is_some()>
@@ -504,6 +575,7 @@ fn App() -> impl IntoView {
                         type="button"
                         class="btn btn-sm"
                         data-testid="open-settings-btn"
+                        aria-expanded=move || if show_settings.get() { "true" } else { "false" }
                         on:click=open_settings
                     >
                         "AI & Local Models"
@@ -513,9 +585,14 @@ fn App() -> impl IntoView {
 
             <GlobalVimChords />
 
-            <main>
+            <main id="main-content" tabindex="-1">
                 <Routes fallback=|| view! {
-                    <div class="container"><div class="card">"Page not found."</div></div>
+                    <div class="container">
+                        <div class="card">
+                            <h1 style="margin: 0 0 0.5rem; font-size: 1.3rem;">"Page not found"</h1>
+                            <p style="margin: 0; color: var(--ink-muted);">"The requested page does not exist."</p>
+                        </div>
+                    </div>
                 }>
                     <Route path=path!("/") view=move || view! {
                         <DashboardPage app_config=app_config toast=toast />
@@ -552,17 +629,27 @@ fn App() -> impl IntoView {
                 <div
                     class="modal-backdrop"
                     data-testid="settings-modal-backdrop"
-                    on:click=move |_| show_settings.set(false)
+                    on:click=move |_| close_settings()
                 >
                     <div
+                        node_ref=settings_modal_ref
                         class="modal-card"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="settings-modal-title"
+                        tabindex="-1"
                         data-testid="settings-modal"
                         style="max-width: 640px;"
                         on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if let Some(el) = settings_modal_ref.get() {
+                                a11y::trap_dialog_tab_key(&ev, &el);
+                            }
+                        }
                     >
                         <div class="row" style="justify-content: space-between; margin-bottom: 0.75rem;">
                             <div>
-                                <h2 style="margin: 0; font-size: 1.15rem;">
+                                <h2 id="settings-modal-title" style="margin: 0; font-size: 1.15rem;">
                                     {if api::IS_STATIC_WASM {
                                         "AI Endpoint Settings (Direct Browser BYOK)"
                                     } else {
@@ -581,19 +668,21 @@ fn App() -> impl IntoView {
                                 type="button"
                                 class="btn btn-sm"
                                 data-testid="close-settings-btn"
-                                on:click=move |_| show_settings.set(false)
+                                aria-label="Close AI settings"
+                                on:click=move |_| close_settings()
                             >
-                                "✕"
+                                <span aria-hidden="true">"✕"</span>
                             </button>
                         </div>
 
                         <form on:submit=save_settings_action>
                             <div class="grid-2" style="margin-bottom: 0.7rem;">
                                 <div>
-                                    <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.25rem;">
+                                    <label for="settings-api-format-select" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.25rem;">
                                         "API Format"
                                     </label>
                                     <select
+                                        id="settings-api-format-select"
                                         class="select"
                                         data-testid="settings-api-format"
                                         prop:value=move || api_format.get().as_str()
@@ -612,10 +701,11 @@ fn App() -> impl IntoView {
                                 </div>
 
                                 <div>
-                                    <label style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.25rem;">
+                                    <label for="settings-base-url-input" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.25rem;">
                                         "API Base URL"
                                     </label>
                                     <input
+                                        id="settings-base-url-input"
                                         class="input mono"
                                         data-testid="settings-base-url"
                                         placeholder="https://api.openai.com/v1 or http://127.0.0.1:8091/v1"
@@ -627,7 +717,7 @@ fn App() -> impl IntoView {
 
                             <div style="margin-bottom: 0.7rem;">
                                 <div class="row" style="justify-content: space-between; margin-bottom: 0.2rem;">
-                                    <label style="font-size: 0.82rem; font-weight: 700;">
+                                    <label for="settings-api-key-input" style="font-size: 0.82rem; font-weight: 700;">
                                         "API Key (optional for local llama.cpp / Ollama / vLLM)"
                                     </label>
                                     <Show when=move || api_key_saved.get()>
@@ -636,6 +726,7 @@ fn App() -> impl IntoView {
                                 </div>
                                 <div class="row" style="gap: 0.45rem;">
                                     <input
+                                        id="settings-api-key-input"
                                         type="password"
                                         class="input mono"
                                         style="flex: 1;"
@@ -670,6 +761,8 @@ fn App() -> impl IntoView {
                             <div class="row" style="justify-content: space-between; margin-bottom: 0.65rem;">
                                 {move || pull_note.get().map(|note| view! {
                                     <div
+                                        role="status"
+                                        aria-live="polite"
                                         data-testid="pull-models-note"
                                         style="font-size: 0.8rem; color: var(--ink-muted);"
                                     >
@@ -682,12 +775,14 @@ fn App() -> impl IntoView {
                                         class="btn btn-sm btn-primary"
                                         data-testid="open-model-picker-btn"
                                         on:click=move |_| {
+                                            prev_focus_picker.set_value(a11y::capture_active_element());
                                             picker_search.set(String::new());
                                             picker_filter.set("all".to_string());
                                             show_model_picker.set(true);
                                         }
                                     >
-                                        {move || format!("Browse All Models ({}) ⌕", pulled_models.get().len())}
+                                        {move || format!("Browse All Models ({})", pulled_models.get().len())}
+                                        <span aria-hidden="true">" ⌕"</span>
                                     </button>
                                 </Show>
                             </div>
@@ -696,7 +791,7 @@ fn App() -> impl IntoView {
                             <div class="grid-2" style="margin-bottom: 0.7rem;">
                                 <div class="ac-wrap">
                                     <div class="row" style="justify-content: space-between; margin-bottom: 0.2rem;">
-                                        <label style="font-size: 0.82rem; font-weight: 700;">
+                                        <label for="settings-vision-model-input" style="font-size: 0.82rem; font-weight: 700;">
                                             "Vision OCR Model ID"
                                         </label>
                                         {move || {
@@ -704,7 +799,7 @@ fn App() -> impl IntoView {
                                             pulled_models.get().into_iter().find(|m| m.id == cur).map(|m| view! {
                                                 <span class="row" style="gap: 0.25rem;">
                                                     <span class=if m.supports_vision { "badge badge-gold" } else { "badge badge-red" }>
-                                                        {if m.supports_vision { "👁 Vision" } else { "No Vision" }}
+                                                        {if m.supports_vision { "Vision" } else { "No Vision" }}
                                                     </span>
                                                     <span class="badge">{m.cost_label()}</span>
                                                 </span>
@@ -712,6 +807,7 @@ fn App() -> impl IntoView {
                                         }}
                                     </div>
                                     <input
+                                        id="settings-vision-model-input"
                                         class="input mono"
                                         data-testid="settings-vision-model"
                                         autocomplete="off"
@@ -725,7 +821,7 @@ fn App() -> impl IntoView {
                                         }
                                     />
                                     <Show when=move || vision_ac_open.get() && !pulled_models.get().is_empty()>
-                                        <div class="ac-menu" data-testid="vision-autocomplete-menu">
+                                        <div class="ac-menu" role="listbox" aria-label="Vision model suggestions" data-testid="vision-autocomplete-menu">
                                             {move || {
                                                 let q = vision_model.get().trim().to_ascii_lowercase();
                                                 let matches: Vec<AvailableModelDto> = pulled_models
@@ -744,33 +840,40 @@ fn App() -> impl IntoView {
                                                     view! { <div class="ac-empty">"No matching pulled models."</div> }.into_any()
                                                 } else {
                                                     matches.into_iter().map(|m| {
-                                                        let id_pick = m.id.clone();
+                                                        let id_pick_md = m.id.clone();
+                                                        let id_pick_clk = m.id.clone();
                                                         let cost = m.cost_label();
                                                         let ctx = m.context_label();
                                                         view! {
-                                                            <div
+                                                            <button
+                                                                type="button"
                                                                 class="ac-item"
+                                                                role="option"
                                                                 data-testid="vision-ac-item"
                                                                 on:mousedown=move |ev: web_sys::MouseEvent| {
                                                                     ev.prevent_default();
-                                                                    vision_model.set(id_pick.clone());
+                                                                    vision_model.set(id_pick_md.clone());
+                                                                    vision_ac_open.set(false);
+                                                                }
+                                                                on:click=move |_| {
+                                                                    vision_model.set(id_pick_clk.clone());
                                                                     vision_ac_open.set(false);
                                                                 }
                                                             >
                                                                 <div class="mono" style="font-weight: 600; font-size: 0.78rem; word-break: break-all;">{m.id}</div>
                                                                 <div class="row" style="gap: 0.25rem; margin-top: 0.2rem;">
                                                                     <span class=if m.supports_vision { "badge badge-gold" } else { "badge" }>
-                                                                        {if m.supports_vision { "👁 Vision" } else { "No Vision" }}
+                                                                        {if m.supports_vision { "Vision" } else { "No Vision" }}
                                                                     </span>
                                                                     <span class=if m.supports_text { "badge badge-blue" } else { "badge" }>
-                                                                        {if m.supports_text { "✎ Text" } else { "Non-Text" }}
+                                                                        {if m.supports_text { "Text" } else { "Non-Text" }}
                                                                     </span>
                                                                     <span class=if m.is_local { "badge badge-gold" } else { "badge badge-warn" }>
                                                                         {cost}
                                                                     </span>
                                                                     {ctx.map(|c| view! { <span class="badge">{c}</span> })}
                                                                 </div>
-                                                            </div>
+                                                            </button>
                                                         }
                                                     }).collect_view().into_any()
                                                 }
@@ -781,7 +884,7 @@ fn App() -> impl IntoView {
 
                                 <div class="ac-wrap">
                                     <div class="row" style="justify-content: space-between; margin-bottom: 0.2rem;">
-                                        <label style="font-size: 0.82rem; font-weight: 700;">
+                                        <label for="settings-text-model-input" style="font-size: 0.82rem; font-weight: 700;">
                                             "Text Cleanup / Translation Model ID"
                                         </label>
                                         {move || {
@@ -789,7 +892,7 @@ fn App() -> impl IntoView {
                                             pulled_models.get().into_iter().find(|m| m.id == cur).map(|m| view! {
                                                 <span class="row" style="gap: 0.25rem;">
                                                     <span class=if m.supports_text { "badge badge-blue" } else { "badge badge-red" }>
-                                                        {if m.supports_text { "✎ Text" } else { "Non-Text" }}
+                                                        {if m.supports_text { "Text" } else { "Non-Text" }}
                                                     </span>
                                                     <span class="badge">{m.cost_label()}</span>
                                                 </span>
@@ -797,6 +900,7 @@ fn App() -> impl IntoView {
                                         }}
                                     </div>
                                     <input
+                                        id="settings-text-model-input"
                                         class="input mono"
                                         data-testid="settings-text-model"
                                         autocomplete="off"
@@ -810,7 +914,7 @@ fn App() -> impl IntoView {
                                         }
                                     />
                                     <Show when=move || text_ac_open.get() && !pulled_models.get().is_empty()>
-                                        <div class="ac-menu" data-testid="text-autocomplete-menu">
+                                        <div class="ac-menu" role="listbox" aria-label="Text model suggestions" data-testid="text-autocomplete-menu">
                                             {move || {
                                                 let q = text_model.get().trim().to_ascii_lowercase();
                                                 let matches: Vec<AvailableModelDto> = pulled_models
@@ -830,33 +934,40 @@ fn App() -> impl IntoView {
                                                     view! { <div class="ac-empty">"No matching pulled models."</div> }.into_any()
                                                 } else {
                                                     matches.into_iter().map(|m| {
-                                                        let id_pick = m.id.clone();
+                                                        let id_pick_md = m.id.clone();
+                                                        let id_pick_clk = m.id.clone();
                                                         let cost = m.cost_label();
                                                         let ctx = m.context_label();
                                                         view! {
-                                                            <div
+                                                            <button
+                                                                type="button"
                                                                 class="ac-item"
+                                                                role="option"
                                                                 data-testid="text-ac-item"
                                                                 on:mousedown=move |ev: web_sys::MouseEvent| {
                                                                     ev.prevent_default();
-                                                                    text_model.set(id_pick.clone());
+                                                                    text_model.set(id_pick_md.clone());
+                                                                    text_ac_open.set(false);
+                                                                }
+                                                                on:click=move |_| {
+                                                                    text_model.set(id_pick_clk.clone());
                                                                     text_ac_open.set(false);
                                                                 }
                                                             >
                                                                 <div class="mono" style="font-weight: 600; font-size: 0.78rem; word-break: break-all;">{m.id}</div>
                                                                 <div class="row" style="gap: 0.25rem; margin-top: 0.2rem;">
                                                                     <span class=if m.supports_vision { "badge badge-gold" } else { "badge" }>
-                                                                        {if m.supports_vision { "👁 Vision" } else { "No Vision" }}
+                                                                        {if m.supports_vision { "Vision" } else { "No Vision" }}
                                                                     </span>
                                                                     <span class=if m.supports_text { "badge badge-blue" } else { "badge" }>
-                                                                        {if m.supports_text { "✎ Text" } else { "Non-Text" }}
+                                                                        {if m.supports_text { "Text" } else { "Non-Text" }}
                                                                     </span>
                                                                     <span class=if m.is_local { "badge badge-gold" } else { "badge badge-warn" }>
                                                                         {cost}
                                                                     </span>
                                                                     {ctx.map(|c| view! { <span class="badge">{c}</span> })}
                                                                 </div>
-                                                            </div>
+                                                            </button>
                                                         }
                                                     }).collect_view().into_any()
                                                 }
@@ -868,10 +979,11 @@ fn App() -> impl IntoView {
 
                             <Show when=|| !api::IS_STATIC_WASM>
                                 <div style="margin-bottom: 0.75rem;">
-                                    <label style="display: block; font-size: 0.82rem; font-weight: 700;">
+                                    <label for="settings-admin-token-input" style="display: block; font-size: 0.82rem; font-weight: 700;">
                                         "Admin Bearer Token (optional, for --public-corpus admin ops)"
                                     </label>
                                     <input
+                                        id="settings-admin-token-input"
                                         type="password"
                                         class="input mono"
                                         prop:value=move || admin_token_input.get()
@@ -882,6 +994,8 @@ fn App() -> impl IntoView {
 
                             {move || test_status.get().map(|(ok, msg)| view! {
                                 <div
+                                    role=if ok { "status" } else { "alert" }
+                                    aria-live=if ok { "polite" } else { "assertive" }
                                     data-testid="settings-test-status"
                                     style=if ok {
                                         "margin-bottom: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 7px; background: var(--emerald-soft); color: var(--emerald); font-size: 0.84rem; font-weight: 600;"
@@ -904,7 +1018,7 @@ fn App() -> impl IntoView {
                                     {move || if testing_llm.get() { "Testing..." } else { "Save & Test Connection" }}
                                 </button>
                                 <div class="row">
-                                    <button type="button" class="btn" on:click=move |_| show_settings.set(false)>"Close"</button>
+                                    <button type="button" class="btn" on:click=move |_| close_settings()>"Close"</button>
                                     <button type="submit" class="btn btn-primary" data-testid="save-settings-btn">"Save Settings"</button>
                                 </div>
                             </div>
@@ -963,6 +1077,7 @@ fn App() -> impl IntoView {
                                     class="input mono"
                                     style="flex: 1; font-size: 0.8rem;"
                                     data-testid="local-download-url"
+                                    aria-label="Direct GGUF model download URL"
                                     placeholder="Direct .gguf download URL (e.g. https://huggingface.co/.../model.gguf)"
                                     prop:value=move || download_url.get()
                                     on:input=move |ev| download_url.set(api::event_target_value(&ev))
@@ -993,6 +1108,7 @@ fn App() -> impl IntoView {
                                             class="select mono"
                                             style="flex: 1; font-size: 0.8rem;"
                                             data-testid="local-model-select"
+                                            aria-label="Select local GGUF model"
                                             prop:value=move || selected_local_model.get()
                                             on:change=move |ev| selected_local_model.set(api::event_target_value(&ev))
                                         >
@@ -1009,6 +1125,7 @@ fn App() -> impl IntoView {
                                                 class="select mono"
                                                 style="width: 190px; font-size: 0.8rem;"
                                                 data-testid="local-mmproj-select"
+                                                aria-label="Select local mmproj vision adapter"
                                                 prop:value=move || selected_local_mmproj.get()
                                                 on:change=move |ev| selected_local_mmproj.set(api::event_target_value(&ev))
                                             >
@@ -1057,17 +1174,27 @@ fn App() -> impl IntoView {
                     class="modal-backdrop"
                     style="z-index: 95;"
                     data-testid="model-picker-backdrop"
-                    on:click=move |_| show_model_picker.set(false)
+                    on:click=move |_| close_model_picker()
                 >
                     <div
+                        node_ref=model_picker_ref
                         class="modal-card"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="model-picker-title"
+                        tabindex="-1"
                         data-testid="model-picker-modal"
                         style="max-width: 820px;"
                         on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if let Some(el) = model_picker_ref.get() {
+                                a11y::trap_dialog_tab_key(&ev, &el);
+                            }
+                        }
                     >
                         <div class="row" style="justify-content: space-between; margin-bottom: 0.7rem;">
                             <div>
-                                <h2 style="margin: 0; font-size: 1.15rem;">"Model Picker — Vision, Text & Token Costs"</h2>
+                                <h2 id="model-picker-title" style="margin: 0; font-size: 1.15rem;">"Model Picker — Vision, Text & Token Costs"</h2>
                                 <div style="font-size: 0.78rem; color: var(--ink-muted);">
                                     "Live costs from endpoint (or ~ reference rates when omitted). Click Set Vision or Set Text to assign."
                                 </div>
@@ -1076,9 +1203,10 @@ fn App() -> impl IntoView {
                                 type="button"
                                 class="btn btn-sm"
                                 data-testid="close-model-picker-btn"
-                                on:click=move |_| show_model_picker.set(false)
+                                aria-label="Close model picker"
+                                on:click=move |_| close_model_picker()
                             >
-                                "✕"
+                                <span aria-hidden="true">"✕"</span>
                             </button>
                         </div>
 
@@ -1088,20 +1216,22 @@ fn App() -> impl IntoView {
                                 class="input"
                                 style="flex: 1; min-width: 220px;"
                                 data-testid="model-picker-search"
+                                aria-label="Search models by ID, provider, or capability"
                                 placeholder="Search by model ID, provider, vision, text, free..."
                                 prop:value=move || picker_search.get()
                                 on:input=move |ev| picker_search.set(api::event_target_value(&ev))
                             />
                             {[
                                 ("all", "All"),
-                                ("vision", "👁 Vision"),
-                                ("text", "✎ Text"),
+                                ("vision", "Vision"),
+                                ("text", "Text"),
                                 ("free", "Free / Local"),
                             ].into_iter().map(|(val, label)| {
                                 view! {
                                     <button
                                         type="button"
                                         class=move || if picker_filter.get() == val { "pill-toggle selected" } else { "pill-toggle" }
+                                        aria-pressed=move || if picker_filter.get() == val { "true" } else { "false" }
                                         on:click=move |_| picker_filter.set(val.to_string())
                                     >
                                         {label}
@@ -1202,25 +1332,41 @@ fn App() -> impl IntoView {
                                                                 <button
                                                                     type="button"
                                                                     class=move || if vision_model.get() == id_chk_v { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                                    aria-pressed={
+                                                                        let id_v = id_vis.clone();
+                                                                        move || if vision_model.get() == id_v { "true" } else { "false" }
+                                                                    }
+                                                                    aria-label=format!("Assign {} as Vision OCR model", id_vis)
                                                                     disabled=!m.supports_vision
                                                                     title=if m.supports_vision { "Use for Vision OCR" } else { "Model does not advertise vision input" }
-                                                                    on:click=move |_| {
-                                                                        vision_model.set(id_vis.clone());
-                                                                        toast.set(Some(format!("Vision model set to {id_vis}")));
+                                                                    on:click={
+                                                                        let id_vis_clk = id_vis.clone();
+                                                                        move |_| {
+                                                                            vision_model.set(id_vis_clk.clone());
+                                                                            toast.set(Some(format!("Vision model set to {id_vis_clk}")));
+                                                                        }
                                                                     }
                                                                 >
-                                                                    "👁 Vision"
+                                                                    <span aria-hidden="true">"👁 "</span>"Vision"
                                                                 </button>
                                                                 <button
                                                                     type="button"
                                                                     class=move || if text_model.get() == id_chk_t { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                                                                    aria-pressed={
+                                                                        let id_t = id_txt.clone();
+                                                                        move || if text_model.get() == id_t { "true" } else { "false" }
+                                                                    }
+                                                                    aria-label=format!("Assign {} as Text Cleanup model", id_txt)
                                                                     disabled=!m.supports_text
-                                                                    on:click=move |_| {
-                                                                        text_model.set(id_txt.clone());
-                                                                        toast.set(Some(format!("Text model set to {id_txt}")));
+                                                                    on:click={
+                                                                        let id_txt_clk = id_txt.clone();
+                                                                        move |_| {
+                                                                            text_model.set(id_txt_clk.clone());
+                                                                            toast.set(Some(format!("Text model set to {id_txt_clk}")));
+                                                                        }
                                                                     }
                                                                 >
-                                                                    "✎ Text"
+                                                                    <span aria-hidden="true">"✎ "</span>"Text"
                                                                 </button>
                                                             </div>
                                                         </td>
@@ -1241,17 +1387,27 @@ fn App() -> impl IntoView {
                 <div
                     class="modal-backdrop"
                     data-testid="shortcuts-modal-backdrop"
-                    on:click=move |_| show_shortcuts.set(false)
+                    on:click=move |_| close_shortcuts()
                 >
                     <div
+                        node_ref=shortcuts_modal_ref
                         class="modal-card"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="shortcuts-modal-title"
+                        tabindex="-1"
                         data-testid="shortcuts-modal"
                         style="max-width: 680px;"
                         on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if let Some(el) = shortcuts_modal_ref.get() {
+                                a11y::trap_dialog_tab_key(&ev, &el);
+                            }
+                        }
                     >
                         <div class="row" style="justify-content: space-between; margin-bottom: 0.75rem;">
                             <div>
-                                <h2 style="margin: 0; font-size: 1.15rem;">"Vim Mode & Rapid Review Shortcuts"</h2>
+                                <h2 id="shortcuts-modal-title" style="margin: 0; font-size: 1.15rem;">"Vim Mode & Rapid Review Shortcuts"</h2>
                                 <div style="font-size: 0.78rem; color: var(--ink-muted);">
                                     "Active whenever focus is outside text inputs. Press Esc inside any editor to return to Normal mode."
                                 </div>
@@ -1260,9 +1416,10 @@ fn App() -> impl IntoView {
                                 type="button"
                                 class="btn btn-sm"
                                 data-testid="close-shortcuts-btn"
-                                on:click=move |_| show_shortcuts.set(false)
+                                aria-label="Close keyboard shortcuts"
+                                on:click=move |_| close_shortcuts()
                             >
-                                "✕"
+                                <span aria-hidden="true">"✕"</span>
                             </button>
                         </div>
 
@@ -1315,9 +1472,16 @@ fn App() -> impl IntoView {
                     role="status"
                     aria-live="polite"
                     data-testid="toast"
-                    on:click=move |_| toast.set(None)
                 >
-                    {msg}
+                    <span>{msg}</span>
+                    <button
+                        type="button"
+                        class="toast-dismiss"
+                        aria-label="Dismiss notification"
+                        on:click=move |_| toast.set(None)
+                    >
+                        <span aria-hidden="true">"✕"</span>
+                    </button>
                 </div>
             })}
         </Router>
@@ -1327,11 +1491,28 @@ fn App() -> impl IntoView {
 #[component]
 fn GlobalVimChords() -> impl IntoView {
     let navigate = use_navigate();
+    let location = leptos_router::hooks::use_location();
     let pending_g = StoredValue::new_local(false);
     let timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
 
+    // Reset sequential focus navigation starting point to the top of the document on SPA route changes
+    // (WCAG 2.4.3 Focus Order: pressing Tab after navigating always starts at the Skip Link).
+    Effect::new(move |_| {
+        let _path = location.pathname.get();
+        if let Some(win) = web_sys::window() {
+            win.scroll_to_with_x_and_y(0.0, 0.0);
+            if let Some(doc) = win.document()
+                && let Some(body) = doc.body()
+            {
+                let _ = body.set_attribute("tabindex", "-1");
+                let _ = body.focus();
+                let _ = body.remove_attribute("tabindex");
+            }
+        }
+    });
+
     let handle = window_event_listener(ev::keydown, move |ev| {
-        if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+        if a11y::is_any_dialog_open() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
         if let Some(target) = ev.target()
