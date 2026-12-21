@@ -1768,17 +1768,53 @@ table.doc-table th {
   margin-bottom: 0.75rem;
 }
 
-.url-import-bar {
+.intake-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 0.95fr);
+  gap: 0.75rem;
+  align-items: stretch;
+  margin-bottom: 1rem;
+}
+
+.intake-dropzone {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.intake-or-divider {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  margin-top: 0.8rem;
-  padding-top: 0.75rem;
-  border-top: 1px dashed var(--border-strong);
-  max-width: 760px;
-  margin-left: auto;
-  margin-right: auto;
+  justify-content: center;
+}
+
+.intake-or-divider span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: var(--ink-muted);
+  letter-spacing: 0.04em;
+}
+
+.intake-url-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border: 1.5px solid #bfdbfe;
+  background: linear-gradient(135deg, #ffffff 0%, #eff6ff 100%);
+}
+
+@media (max-width: 900px) {
+  .intake-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .share-popover {
