@@ -44,6 +44,16 @@ web-sys = { workspace = true, features = [
     "DomException",
     "DomStringList",
     "EventTarget",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "HtmlImageElement",
+    "DomRect",
+    "PointerEvent",
+    "MouseEvent",
+    "Blob",
+    "Clipboard",
+    "Url",
+    "HtmlAnchorElement",
 ] }
 js-sys.workspace = true
 console_error_panic_hook.workspace = true
