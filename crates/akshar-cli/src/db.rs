@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -390,27 +391,40 @@ impl Database {
     pub fn list_documents(&self, domain_filter: Option<&str>) -> Result<Vec<DocumentSummary>> {
         let conn = self.conn.lock().unwrap();
         let sql = if domain_filter.is_some() {
-            "SELECT id FROM documents WHERE domain_tag = ?1 ORDER BY created_at DESC"
+            "SELECT
+                 d.id, d.filename, d.sha256, d.domain_tag, d.is_gold_honeypot_doc, d.page_count,
+                 d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
+                 COUNT(b.id) AS total_blocks,
+                 COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
+                 json_group_array(DISTINCT b.font_name) AS fonts_json
+             FROM documents d
+             LEFT JOIN pages p ON p.document_id = d.id
+             LEFT JOIN blocks b ON b.page_id = p.id
+             WHERE d.domain_tag = ?1
+             GROUP BY d.id
+             ORDER BY d.created_at DESC"
         } else {
-            "SELECT id FROM documents ORDER BY created_at DESC"
+            "SELECT
+                 d.id, d.filename, d.sha256, d.domain_tag, d.is_gold_honeypot_doc, d.page_count,
+                 d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
+                 COUNT(b.id) AS total_blocks,
+                 COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
+                 json_group_array(DISTINCT b.font_name) AS fonts_json
+             FROM documents d
+             LEFT JOIN pages p ON p.document_id = d.id
+             LEFT JOIN blocks b ON b.page_id = p.id
+             GROUP BY d.id
+             ORDER BY d.created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
-        let ids: Vec<String> = if let Some(d) = domain_filter {
-            stmt.query_map(params![d], |r| r.get(0))?
+        let rows = if let Some(d) = domain_filter {
+            stmt.query_map(params![d], row_to_document_summary)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
-            stmt.query_map([], |r| r.get(0))?
+            stmt.query_map([], row_to_document_summary)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        drop(stmt);
-
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(summary) = get_document_summary_conn(&conn, &id)? {
-                out.push(summary);
-            }
-        }
-        Ok(out)
+        Ok(rows)
     }
 
     pub fn get_document_summary(&self, doc_id: &str) -> Result<Option<DocumentSummary>> {
@@ -435,17 +449,30 @@ impl Database {
             return Ok(None);
         };
 
-        let mut page_stmt = conn.prepare(
-            "SELECT id, document_id, page_number, width_pt, height_pt, extraction_mode, font_audit_json, approved
-             FROM pages WHERE document_id = ?1 ORDER BY page_number ASC",
+        let mut stmt = conn.prepare(
+            "SELECT
+                 p.id, p.document_id, p.page_number, p.width_pt, p.height_pt,
+                 p.extraction_mode, p.font_audit_json, p.approved,
+                 b.id, b.page_id, b.block_order, b.bbox_json, b.raw_text, b.font_name,
+                 b.font_fingerprint, b.transcoded_text, b.vision_ocr_text,
+                 b.current_unicode_text, b.english_text, b.confidence_score,
+                 b.verification_state, b.is_honeypot, b.style_json
+             FROM pages p
+             LEFT JOIN blocks b ON b.page_id = p.id
+             WHERE p.document_id = ?1
+             ORDER BY p.page_number ASC, b.block_order ASC",
         )?;
-        let page_rows = page_stmt
-            .query_map(params![doc_id], |r| {
-                let fa_json: String = r.get(6)?;
+
+        let mut pages: Vec<PageDetail> = Vec::new();
+        let mut rows = stmt.query(params![doc_id])?;
+        while let Some(r) = rows.next()? {
+            let page_id = r.get_ref(0)?.as_str()?;
+            if pages.last().is_none_or(|pd| pd.page.id != page_id) {
+                let fa_json = r.get_ref(6)?.as_str()?;
                 let font_audit: Vec<FontAuditEntry> =
-                    serde_json::from_str(&fa_json).unwrap_or_default();
-                Ok(PageSummary {
-                    id: r.get(0)?,
+                    serde_json::from_str(fa_json).unwrap_or_default();
+                let page = PageSummary {
+                    id: page_id.to_string(),
                     document_id: r.get(1)?,
                     page_number: r.get::<_, i64>(2)? as usize,
                     width_pt: r.get::<_, f64>(3)? as f32,
@@ -453,22 +480,17 @@ impl Database {
                     extraction_mode: r.get(5)?,
                     font_audit,
                     approved: r.get::<_, i64>(7)? != 0,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+                };
+                pages.push(PageDetail {
+                    page,
+                    blocks: Vec::new(),
+                });
+            }
 
-        let mut pages = Vec::with_capacity(page_rows.len());
-        for page in page_rows {
-            let mut blk_stmt = conn.prepare(
-                "SELECT id, page_id, block_order, bbox_json, raw_text, font_name, font_fingerprint,
-                        transcoded_text, vision_ocr_text, current_unicode_text, english_text,
-                        confidence_score, verification_state, is_honeypot, style_json
-                 FROM blocks WHERE page_id = ?1 ORDER BY block_order ASC",
-            )?;
-            let blocks = blk_stmt
-                .query_map(params![page.id], row_to_block_dto)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            pages.push(PageDetail { page, blocks });
+            if r.get_ref(8)? != rusqlite::types::ValueRef::Null {
+                let block = row_to_block_dto_offset(r, 8)?;
+                pages.last_mut().unwrap().blocks.push(block);
+            }
         }
 
         Ok(Some(DocumentDetail { document, pages }))
@@ -745,81 +767,114 @@ impl Database {
             tokens.join(" AND ")
         };
 
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
-             FROM blocks_fts_v2 f
-             JOIN blocks b ON b.id = f.block_id
-             JOIN pages p ON p.id = b.page_id
-             JOIN documents d ON d.id = p.document_id
-             WHERE blocks_fts_v2 MATCH ?1
-             ORDER BY bm25(blocks_fts_v2, 8.0, 5.0, 4.0)
-             LIMIT ?2",
-        )?;
-        let mut rows = stmt
-            .query_map(params![fts_query, limit as i64], |r| {
-                let bbox_json: String = r.get(7)?;
-                let bbox = serde_json::from_str::<BBox>(&bbox_json).ok();
-                Ok(SearchHitDto {
+        struct RawSearchCandidate {
+            document_id: String,
+            filename: String,
+            domain_tag: String,
+            page_number: usize,
+            block_id: String,
+            snippet_nepali: String,
+            snippet_english: Option<String>,
+            bbox_json: String,
+        }
+
+        let (mut rows, mut seen, candidates) = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
+                 FROM blocks_fts_v2 f
+                 JOIN blocks b ON b.id = f.block_id
+                 JOIN pages p ON p.id = b.page_id
+                 JOIN documents d ON d.id = p.document_id
+                 WHERE blocks_fts_v2 MATCH ?1
+                 ORDER BY bm25(blocks_fts_v2, 8.0, 5.0, 4.0)
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![fts_query, limit as i64], |r| {
+                    let bbox_json: String = r.get(7)?;
+                    let bbox = serde_json::from_str::<BBox>(&bbox_json).ok();
+                    Ok(SearchHitDto {
+                        document_id: r.get(0)?,
+                        filename: r.get(1)?,
+                        domain_tag: DomainTag::from_str_lossy(&r.get::<_, String>(2)?),
+                        page_number: r.get::<_, i64>(3)? as usize,
+                        block_id: r.get(4)?,
+                        snippet_nepali: r.get(5)?,
+                        snippet_english: r.get(6)?,
+                        bbox,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            if rows.len() >= limit {
+                return Ok(rows);
+            }
+
+            // Read raw candidate rows and release Mutex<Connection> BEFORE CPU-heavy fuzzy scoring
+            // and deferred bbox_json parsing!
+            let seen: HashSet<String> = rows.iter().map(|h| h.block_id.clone()).collect();
+            let mut stmt2 = conn.prepare(
+                "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
+                 FROM blocks b
+                 JOIN pages p ON p.id = b.page_id
+                 JOIN documents d ON d.id = p.document_id
+                 LIMIT 8000",
+            )?;
+            let mut candidates = Vec::new();
+            let mut cand_rows = stmt2.query([])?;
+            while let Some(r) = cand_rows.next()? {
+                let block_id = r.get_ref(4)?.as_str()?;
+                if seen.contains(block_id) {
+                    continue;
+                }
+                candidates.push(RawSearchCandidate {
                     document_id: r.get(0)?,
                     filename: r.get(1)?,
-                    domain_tag: DomainTag::from_str_lossy(&r.get::<_, String>(2)?),
+                    domain_tag: r.get(2)?,
                     page_number: r.get::<_, i64>(3)? as usize,
-                    block_id: r.get(4)?,
+                    block_id: block_id.to_string(),
                     snippet_nepali: r.get(5)?,
                     snippet_english: r.get(6)?,
-                    bbox,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        if rows.len() >= limit {
-            return Ok(rows);
-        }
+                    bbox_json: r.get(7)?,
+                });
+            }
+            (rows, seen, candidates)
+        };
 
         // Supplement with Romanized + Devanagari orthographic & phonetic fuzzy search
         // (catches `samjhauta` -> `सम्झौता`, `bikri` <-> `विक्रि`, `karyalaya` -> `कार्यालय`, typos)
-        let mut seen: HashSet<String> = rows.iter().map(|h| h.block_id.clone()).collect();
-        let mut stmt2 = conn.prepare(
-            "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
-             FROM blocks b
-             JOIN pages p ON p.id = b.page_id
-             JOIN documents d ON d.id = p.document_id
-             LIMIT 8000",
-        )?;
-        let mut scored: Vec<(f32, SearchHitDto)> = Vec::new();
-        let all_iter = stmt2.query_map([], |r| {
-            let bbox_json: String = r.get(7)?;
-            let bbox = serde_json::from_str::<BBox>(&bbox_json).ok();
-            Ok(SearchHitDto {
-                document_id: r.get(0)?,
-                filename: r.get(1)?,
-                domain_tag: DomainTag::from_str_lossy(&r.get::<_, String>(2)?),
-                page_number: r.get::<_, i64>(3)? as usize,
-                block_id: r.get(4)?,
-                snippet_nepali: r.get(5)?,
-                snippet_english: r.get(6)?,
-                bbox,
-            })
-        })?;
-
-        for item in all_iter {
-            let hit = item?;
-            if seen.contains(&hit.block_id) {
+        let mut scored: Vec<(f32, RawSearchCandidate)> = Vec::new();
+        for cand in candidates {
+            if seen.contains(&cand.block_id) {
                 continue;
             }
-            let combined = match &hit.snippet_english {
-                Some(en) if !en.trim().is_empty() => format!("{} {}", hit.snippet_nepali, en),
-                _ => hit.snippet_nepali.clone(),
+            let combined: Cow<'_, str> = match &cand.snippet_english {
+                Some(en) if !en.trim().is_empty() => {
+                    Cow::Owned(format!("{} {}", cand.snippet_nepali, en))
+                }
+                _ => Cow::Borrowed(&cand.snippet_nepali),
             };
             if let Some(m) = akshar_transcode::fuzzy_match_block(trimmed, &combined) {
-                seen.insert(hit.block_id.clone());
-                scored.push((m.score, hit));
+                seen.insert(cand.block_id.clone());
+                scored.push((m.score, cand));
             }
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let remaining = limit.saturating_sub(rows.len());
-        rows.extend(scored.into_iter().take(remaining).map(|(_, h)| h));
+        rows.extend(scored.into_iter().take(remaining).map(|(_, cand)| {
+            let bbox = serde_json::from_str::<BBox>(&cand.bbox_json).ok();
+            SearchHitDto {
+                document_id: cand.document_id,
+                filename: cand.filename,
+                domain_tag: DomainTag::from_str_lossy(&cand.domain_tag),
+                page_number: cand.page_number,
+                block_id: cand.block_id,
+                snippet_nepali: cand.snippet_nepali,
+                snippet_english: cand.snippet_english,
+                bbox,
+            }
+        }));
         Ok(rows)
     }
 
@@ -1259,92 +1314,56 @@ fn query_next_arena_block(
     .map_err(Into::into)
 }
 
-fn get_document_summary_conn(conn: &Connection, doc_id: &str) -> Result<Option<DocumentSummary>> {
-    let row = conn
-        .query_row(
-            "SELECT id, filename, sha256, domain_tag, is_gold_honeypot_doc, page_count, status,
-                    bs_dates_json, tags_json, notes, created_at, updated_at
-             FROM documents WHERE id = ?1",
-            params![doc_id],
-            |r| {
-                let bs_json: String = r.get(7)?;
-                let tags_json: String = r.get(8)?;
-                let bs_dates: Vec<BsDateMention> =
-                    serde_json::from_str(&bs_json).unwrap_or_default();
-                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    DomainTag::from_str_lossy(&r.get::<_, String>(3)?),
-                    r.get::<_, i64>(4)? != 0,
-                    r.get::<_, i64>(5)? as usize,
-                    r.get::<_, String>(6)?,
-                    bs_dates,
-                    tags,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                ))
-            },
-        )
-        .optional()?;
+fn row_to_document_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSummary> {
+    let bs_json = r.get_ref(7)?.as_str()?;
+    let tags_json = r.get_ref(8)?.as_str()?;
+    let fonts_json = r.get_ref(14)?.as_str()?;
+    let bs_dates: Vec<BsDateMention> = serde_json::from_str(bs_json).unwrap_or_default();
+    let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
+    let fonts: Vec<String> = serde_json::from_str::<Vec<Option<String>>>(fonts_json)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .take(6)
+        .collect();
 
-    let Some((
-        id,
-        filename,
-        sha256,
-        domain_tag,
-        is_gold_honeypot_doc,
-        page_count,
-        status,
-        bs_dates,
-        tags,
-        notes,
-        created_at,
-        updated_at,
-    )) = row
-    else {
-        return Ok(None);
-    };
-
-    let (total_blocks, verified_blocks): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END)
-         FROM blocks b
-         JOIN pages p ON p.id = b.page_id
-         WHERE p.document_id = ?1",
-        params![doc_id],
-        |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
-    )?;
-
-    let mut fstmt = conn.prepare(
-        "SELECT DISTINCT b.font_name
-         FROM blocks b
-         JOIN pages p ON p.id = b.page_id
-         WHERE p.document_id = ?1
-         LIMIT 6",
-    )?;
-    let fonts = fstmt
-        .query_map(params![doc_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    Ok(Some(DocumentSummary {
-        id,
-        filename,
-        sha256,
-        domain_tag,
-        is_gold_honeypot_doc,
-        page_count,
-        status,
+    Ok(DocumentSummary {
+        id: r.get(0)?,
+        filename: r.get(1)?,
+        sha256: r.get(2)?,
+        domain_tag: DomainTag::from_str_lossy(r.get_ref(3)?.as_str()?),
+        is_gold_honeypot_doc: r.get::<_, i64>(4)? != 0,
+        page_count: r.get::<_, i64>(5)? as usize,
+        status: r.get(6)?,
         bs_dates,
         tags,
         fonts,
-        notes,
-        total_blocks: total_blocks as usize,
-        verified_blocks: verified_blocks as usize,
-        created_at,
-        updated_at,
-    }))
+        notes: r.get(9)?,
+        total_blocks: r.get::<_, i64>(12)? as usize,
+        verified_blocks: r.get::<_, i64>(13)? as usize,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+fn get_document_summary_conn(conn: &Connection, doc_id: &str) -> Result<Option<DocumentSummary>> {
+    conn.query_row(
+        "SELECT
+             d.id, d.filename, d.sha256, d.domain_tag, d.is_gold_honeypot_doc, d.page_count,
+             d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
+             COUNT(b.id) AS total_blocks,
+             COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
+             json_group_array(DISTINCT b.font_name) AS fonts_json
+         FROM documents d
+         LEFT JOIN pages p ON p.document_id = d.id
+         LEFT JOIN blocks b ON b.page_id = p.id
+         WHERE d.id = ?1
+         GROUP BY d.id",
+        params![doc_id],
+        row_to_document_summary,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 fn backfill_missing_block_styles(conn: &Connection) -> Result<()> {
@@ -1417,29 +1436,37 @@ fn backfill_missing_block_styles(conn: &Connection) -> Result<()> {
 }
 
 fn row_to_block_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockDto> {
-    let bbox_json: String = r.get(3)?;
-    let bbox: BBox = serde_json::from_str(&bbox_json).unwrap_or(BBox::clamped(0.0, 0.0, 1.0, 1.0));
-    let style_json: String = r.get(14).unwrap_or_default();
+    row_to_block_dto_offset(r, 0)
+}
+
+fn row_to_block_dto_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<BlockDto> {
+    let bbox_json = r.get_ref(off + 3)?.as_str()?;
+    let bbox: BBox = serde_json::from_str(bbox_json).unwrap_or(BBox::clamped(0.0, 0.0, 1.0, 1.0));
+    let style_json = r
+        .get_ref(off + 14)
+        .ok()
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or("");
     let style: BlockStyle = if style_json.trim().is_empty() {
         BlockStyle::default()
     } else {
-        serde_json::from_str(&style_json).unwrap_or_default()
+        serde_json::from_str(style_json).unwrap_or_default()
     };
     Ok(BlockDto {
-        id: r.get(0)?,
-        page_id: r.get(1)?,
-        block_order: r.get::<_, i64>(2)? as usize,
+        id: r.get(off)?,
+        page_id: r.get(off + 1)?,
+        block_order: r.get::<_, i64>(off + 2)? as usize,
         bbox,
-        raw_text: r.get(4)?,
-        font_name: r.get(5)?,
-        font_fingerprint: r.get(6)?,
-        transcoded_text: r.get(7)?,
-        vision_ocr_text: r.get(8)?,
-        current_unicode_text: r.get(9)?,
-        english_text: r.get(10)?,
-        confidence_score: r.get::<_, f64>(11)? as f32,
-        verification_state: VerificationState::from_str_lossy(&r.get::<_, String>(12)?),
-        is_honeypot: r.get::<_, i64>(13)? != 0,
+        raw_text: r.get(off + 4)?,
+        font_name: r.get(off + 5)?,
+        font_fingerprint: r.get(off + 6)?,
+        transcoded_text: r.get(off + 7)?,
+        vision_ocr_text: r.get(off + 8)?,
+        current_unicode_text: r.get(off + 9)?,
+        english_text: r.get(off + 10)?,
+        confidence_score: r.get::<_, f64>(off + 11)? as f32,
+        verification_state: VerificationState::from_str_lossy(r.get_ref(off + 12)?.as_str()?),
+        is_honeypot: r.get::<_, i64>(off + 13)? != 0,
         style,
     })
 }
@@ -1447,3 +1474,142 @@ fn row_to_block_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockDto> {
 /// Kept for clarity on ArenaCandidateChoice usage.
 #[allow(dead_code)]
 fn _choice_check(_c: ArenaCandidateChoice) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akshar_pdf::{ExtractedBlock, ExtractedPage};
+    use akshar_types::{ConfidenceReport, FontResolutionTier};
+
+    fn sample_block(order: usize, font: &str, text: &str) -> ExtractedBlock {
+        ExtractedBlock {
+            block_order: order,
+            bbox: BBox::clamped(0.1, 0.1 + order as f32 * 0.05, 0.8, 0.14 + order as f32 * 0.05),
+            raw_text: text.to_string(),
+            font_name: font.to_string(),
+            font_fingerprint: String::new(),
+            resolved_font: LegacyFont::Unicode,
+            resolution_tier: FontResolutionTier::AlreadyUnicode,
+            transcoded_text: text.to_string(),
+            confidence: ConfidenceReport::perfect(),
+            style: BlockStyle::default(),
+        }
+    }
+
+    #[test]
+    fn aggregated_list_detail_and_fuzzy_search_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("test.sqlite")).unwrap();
+
+        assert!(db.get_document_summary("missing-id").unwrap().is_none());
+        assert!(db.get_document_detail("missing-id").unwrap().is_none());
+
+        // Doc 1: 2 pages, page 1 has 8 blocks with 7 distinct fonts, page 2 has 0 blocks
+        let doc1_ext = ExtractedDocument {
+            page_count: 2,
+            pages: vec![
+                ExtractedPage {
+                    page_number: 1,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    extraction_mode: "native_spans".to_string(),
+                    font_audit: Vec::new(),
+                    raw_spans: Vec::new(),
+                    blocks: (0..7)
+                        .map(|i| {
+                            let text = if i == 0 {
+                                "सम्झौता पत्र तथा कार्यालय"
+                            } else {
+                                "नेपाल सरकार"
+                            };
+                            sample_block(i, &format!("Font{i}"), text)
+                        })
+                        .collect(),
+                },
+                ExtractedPage {
+                    page_number: 2,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    extraction_mode: "native_spans".to_string(),
+                    font_audit: Vec::new(),
+                    raw_spans: Vec::new(),
+                    blocks: Vec::new(),
+                },
+            ],
+            bs_dates: Vec::new(),
+        };
+        let d1 = db
+            .insert_extracted_document(
+                "doc1.pdf",
+                "sha1",
+                DomainTag::Rajpatra,
+                false,
+                "/tmp/doc1.pdf",
+                &doc1_ext,
+            )
+            .unwrap();
+        assert_eq!(d1.total_blocks, 7);
+        assert_eq!(d1.verified_blocks, 0);
+        assert_eq!(d1.fonts.len(), 6);
+
+        // Doc 2: 0 pages / 0 blocks (tests LEFT JOIN NULL handling)
+        let doc2_ext = ExtractedDocument {
+            page_count: 0,
+            pages: Vec::new(),
+            bs_dates: Vec::new(),
+        };
+        let d2 = db
+            .insert_extracted_document(
+                "empty.pdf",
+                "sha2",
+                DomainTag::Private,
+                false,
+                "/tmp/empty.pdf",
+                &doc2_ext,
+            )
+            .unwrap();
+        assert_eq!(d2.total_blocks, 0);
+        assert_eq!(d2.verified_blocks, 0);
+        assert!(d2.fonts.is_empty());
+
+        // list_documents without and with domain filter
+        let all = db.list_documents(None).unwrap();
+        assert_eq!(all.len(), 2);
+        let rajpatra = db.list_documents(Some("rajpatra")).unwrap();
+        assert_eq!(rajpatra.len(), 1);
+        assert_eq!(rajpatra[0].id, d1.id);
+        assert_eq!(rajpatra[0].total_blocks, 7);
+        assert_eq!(rajpatra[0].fonts.len(), 6);
+
+        // get_document_detail preserves page order, block order, AND empty page 2
+        let detail = db.get_document_detail(&d1.id).unwrap().unwrap();
+        assert_eq!(detail.pages.len(), 2);
+        assert_eq!(detail.pages[0].page.page_number, 1);
+        assert_eq!(detail.pages[0].blocks.len(), 7);
+        assert_eq!(detail.pages[1].page.page_number, 2);
+        assert!(detail.pages[1].blocks.is_empty());
+
+        // Mark one block verified and re-check aggregated verified_blocks count
+        let blk0_id = &detail.pages[0].blocks[0].id;
+        db.update_block(
+            blk0_id,
+            &UpdateBlockRequest {
+                current_unicode_text: "सम्झौता पत्र तथा कार्यालय".to_string(),
+                english_text: None,
+                font_override: None,
+                reason: Some("test".to_string()),
+                mark_verified: Some(true),
+                style: None,
+            },
+        )
+        .unwrap();
+        let updated_list = db.list_documents(Some("rajpatra")).unwrap();
+        assert_eq!(updated_list[0].verified_blocks, 1);
+
+        // Romanized fuzzy search (falls back past FTS5, runs outside mutex, parses bbox only for hits)
+        let hits = db.search_fts("samjhauta", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].block_id, *blk0_id);
+        assert!(hits[0].bbox.is_some());
+    }
+}
