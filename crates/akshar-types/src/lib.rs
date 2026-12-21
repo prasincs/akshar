@@ -102,6 +102,7 @@ pub enum ConfidenceIssueKind {
     HighUnmappedRatio,
     DuplicateHalant,
     UnresolvedPua,
+    UnresolvedCid,
     EmptyOutput,
 }
 
@@ -443,6 +444,21 @@ fn try_parse_bs_date_at(
     Some((end_rel, year, month, day, ad_iso))
 }
 
+/// Health status of a PDF font's `/ToUnicode` CMap during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CmapHealth {
+    /// Simple font or healthy Type0 `/ToUnicode` CMap requiring no repair.
+    #[default]
+    Ok,
+    /// Type0 CIDFont lacked `/ToUnicode` and was fully recovered from its embedded TTF.
+    MissingToUnicodeRepaired,
+    /// Type0 CIDFont had an incomplete/corrupted `/ToUnicode` and missing CIDs were recovered from its embedded TTF.
+    PartialToUnicodeRepaired,
+    /// One or more CIDs could not be decoded even after embedded-TTF CMap recovery (`\u{FFFD}` emitted).
+    UnresolvedCids,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FontAuditEntry {
     pub raw_font_name: String,
@@ -450,6 +466,12 @@ pub struct FontAuditEntry {
     pub resolved_font: LegacyFont,
     pub tier: FontResolutionTier,
     pub span_count: usize,
+    #[serde(default)]
+    pub cmap_health: CmapHealth,
+    #[serde(default)]
+    pub recovered_cid_count: usize,
+    #[serde(default)]
+    pub unresolved_cid_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
