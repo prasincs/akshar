@@ -125,11 +125,13 @@ struct CompiledRule {
     kind: CompiledRuleKind,
 }
 
+#[derive(Clone)]
 struct MappedValue {
     text: Box<str>,
     flags: u32,
 }
 
+#[derive(Clone)]
 struct CompiledCharMap {
     ascii: Box<[Option<MappedValue>; 128]>,
     other: HashMap<char, MappedValue>,
@@ -178,6 +180,25 @@ impl TranscodeEngine {
                 LegacyFont::Kanchan,
                 CompiledFontRules {
                     char_map: Arc::clone(&preeti.char_map),
+                    pre_rules: Arc::clone(&preeti.pre_rules),
+                    post_rules: Arc::clone(&preeti.post_rules),
+                },
+            );
+        }
+
+        // Siddhi uses Preeti's layout except `<` (0x3C) maps to `र` instead of `?`.
+        if !fonts.contains_key(&LegacyFont::Siddhi)
+            && let Some(preeti) = fonts.get(&LegacyFont::Preeti)
+        {
+            let mut siddhi_map = (*preeti.char_map).clone();
+            siddhi_map.ascii[b'<' as usize] = Some(MappedValue {
+                text: "र".into(),
+                flags: str_flags("र"),
+            });
+            fonts.insert(
+                LegacyFont::Siddhi,
+                CompiledFontRules {
+                    char_map: Arc::new(siddhi_map),
                     pre_rules: Arc::clone(&preeti.pre_rules),
                     post_rules: Arc::clone(&preeti.post_rules),
                 },
@@ -664,22 +685,447 @@ pub struct FontResolution {
     pub tier: FontResolutionTier,
 }
 
-fn resolve_font_normalized(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolFontFamily {
+    Symbol,
+    Wingdings,
+    Wingdings2,
+    WingdingsOther,
+}
+
+fn detect_symbol_font(clean: &str) -> Option<SymbolFontFamily> {
+    let compact: String = clean
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact.is_empty() {
+        return None;
+    }
+    if compact.starts_with("wingdings2") {
+        return Some(SymbolFontFamily::Wingdings2);
+    }
+    if compact.starts_with("wingdings3") {
+        return Some(SymbolFontFamily::WingdingsOther);
+    }
+    if compact == "wingdings" || compact.starts_with("wingdings") {
+        return Some(SymbolFontFamily::Wingdings);
+    }
+    if compact == "symbol"
+        || compact.starts_with("symbolmt")
+        || compact.starts_with("symbolps")
+        || compact.starts_with("symbolbold")
+        || compact.starts_with("symbolitalic")
+        || compact.starts_with("symbolregular")
+        || compact.starts_with("symboloblique")
+    {
+        return Some(SymbolFontFamily::Symbol);
+    }
+    None
+}
+
+/// Map a low byte `0x20..=0xFF` from `U+F020..=U+F0FF` under Adobe `Symbol` / `SymbolMT`.
+/// Unmapped/unknown slots return `None` so they remain in PUA for `lint_unicode_confidence`.
+fn map_symbol_byte(b: u8) -> Option<char> {
+    match b {
+        0x20 => Some(' '),
+        0x21 => Some('!'),
+        0x22 => Some('\u{2200}'), // ∀
+        0x23 => Some('#'),
+        0x24 => Some('\u{2203}'), // ∃
+        0x25 => Some('%'),
+        0x26 => Some('&'),
+        0x27 => Some('\u{220B}'), // ∋
+        0x28 => Some('('),
+        0x29 => Some(')'),
+        0x2A => Some('\u{2217}'), // ∗
+        0x2B => Some('+'),
+        0x2C => Some(','),
+        0x2D => Some('\u{2212}'), // −
+        0x2E => Some('.'),
+        0x2F => Some('/'),
+        0x30..=0x39 => Some(char::from(b)),
+        0x3A => Some(':'),
+        0x3B => Some(';'),
+        0x3C => Some('<'),
+        0x3D => Some('='),
+        0x3E => Some('>'),
+        0x3F => Some('?'),
+        0x40 => Some('\u{2245}'), // ≅
+        0x41 => Some('\u{0391}'), // Α
+        0x42 => Some('\u{0392}'), // Β
+        0x43 => Some('\u{03A7}'), // Χ
+        0x44 => Some('\u{0394}'), // Δ
+        0x45 => Some('\u{0395}'), // Ε
+        0x46 => Some('\u{03A6}'), // Φ
+        0x47 => Some('\u{0393}'), // Γ
+        0x48 => Some('\u{0397}'), // Η
+        0x49 => Some('\u{0399}'), // Ι
+        0x4A => Some('\u{03D1}'), // ϑ
+        0x4B => Some('\u{039A}'), // Κ
+        0x4C => Some('\u{039B}'), // Λ
+        0x4D => Some('\u{039C}'), // Μ
+        0x4E => Some('\u{039D}'), // Ν
+        0x4F => Some('\u{039F}'), // Ο
+        0x50 => Some('\u{03A0}'), // Π
+        0x51 => Some('\u{0398}'), // Θ
+        0x52 => Some('\u{03A1}'), // Ρ
+        0x53 => Some('\u{03A3}'), // Σ
+        0x54 => Some('\u{03A4}'), // Τ
+        0x55 => Some('\u{03A5}'), // Υ
+        0x56 => Some('\u{03C2}'), // ς
+        0x57 => Some('\u{03A9}'), // Ω
+        0x58 => Some('\u{039E}'), // Ξ
+        0x59 => Some('\u{03A8}'), // Ψ
+        0x5A => Some('\u{0396}'), // Ζ
+        0x5B => Some('['),
+        0x5C => Some('\u{2234}'), // ∴
+        0x5D => Some(']'),
+        0x5E => Some('\u{22A5}'), // ⊥
+        0x5F => Some('_'),
+        0x61 => Some('\u{03B1}'), // α
+        0x62 => Some('\u{03B2}'), // β
+        0x63 => Some('\u{03C7}'), // χ
+        0x64 => Some('\u{03B4}'), // δ
+        0x65 => Some('\u{03B5}'), // ε
+        0x66 => Some('\u{03C6}'), // φ
+        0x67 => Some('\u{03B3}'), // γ
+        0x68 => Some('\u{03B7}'), // η
+        0x69 => Some('\u{03B9}'), // ι
+        0x6A => Some('\u{03D5}'), // ϕ
+        0x6B => Some('\u{03BA}'), // κ
+        0x6C => Some('\u{03BB}'), // λ
+        0x6D => Some('\u{03BC}'), // μ
+        0x6E => Some('\u{03BD}'), // ν
+        0x6F => Some('\u{03BF}'), // ο
+        0x70 => Some('\u{03C0}'), // π
+        0x71 => Some('\u{03B8}'), // θ
+        0x72 => Some('\u{03C1}'), // ρ
+        0x73 => Some('\u{03C3}'), // σ
+        0x74 => Some('\u{03C4}'), // τ
+        0x75 => Some('\u{03C5}'), // υ
+        0x76 => Some('\u{03D6}'), // ϖ
+        0x77 => Some('\u{03C9}'), // ω
+        0x78 => Some('\u{03BE}'), // ξ
+        0x79 => Some('\u{03C8}'), // ψ
+        0x7A => Some('\u{03B6}'), // ζ
+        0x7B => Some('{'),
+        0x7C => Some('|'),
+        0x7D => Some('}'),
+        0x7E => Some('\u{223C}'), // ∼
+        0xA0 => Some('\u{20AC}'), // €
+        0xA1 => Some('\u{03D2}'), // ϒ
+        0xA2 => Some('\u{2032}'), // ′
+        0xA3 => Some('\u{2264}'), // ≤
+        0xA4 => Some('\u{2044}'), // ⁄
+        0xA5 => Some('\u{221E}'), // ∞
+        0xA6 => Some('\u{0192}'), // ƒ
+        0xA7 => Some('\u{2663}'), // ♣
+        0xA8 => Some('\u{2666}'), // ♦
+        0xA9 => Some('\u{2665}'), // ♥
+        0xAA => Some('\u{2660}'), // ♠
+        0xAB => Some('\u{2194}'), // ↔
+        0xAC => Some('\u{2190}'), // ←
+        0xAD => Some('\u{2191}'), // ↑
+        0xAE => Some('\u{2192}'), // →
+        0xAF => Some('\u{2193}'), // ↓
+        0xB0 => Some('\u{00B0}'), // °
+        0xB1 => Some('\u{00B1}'), // ±
+        0xB2 => Some('\u{2033}'), // ″
+        0xB3 => Some('\u{2265}'), // ≥
+        0xB4 => Some('\u{00D7}'), // ×
+        0xB5 => Some('\u{221D}'), // ∝
+        0xB6 => Some('\u{2202}'), // ∂
+        0xB7 => Some('\u{2022}'), // •
+        0xB8 => Some('\u{00F7}'), // ÷
+        0xB9 => Some('\u{2260}'), // ≠
+        0xBA => Some('\u{2261}'), // ≡
+        0xBB => Some('\u{2248}'), // ≈
+        0xBC => Some('\u{2026}'), // …
+        0xC0 => Some('\u{2135}'), // ℵ
+        0xC1 => Some('\u{2111}'), // ℑ
+        0xC2 => Some('\u{211C}'), // ℜ
+        0xC3 => Some('\u{2118}'), // ℘
+        0xC4 => Some('\u{2297}'), // ⊗
+        0xC5 => Some('\u{2295}'), // ⊕
+        0xC6 => Some('\u{2205}'), // ∅
+        0xC7 => Some('\u{2229}'), // ∩
+        0xC8 => Some('\u{222A}'), // ∪
+        0xC9 => Some('\u{2283}'), // ⊃
+        0xCA => Some('\u{2287}'), // ⊇
+        0xCB => Some('\u{2284}'), // ⊄
+        0xCC => Some('\u{2282}'), // ⊂
+        0xCD => Some('\u{2286}'), // ⊆
+        0xCE => Some('\u{2208}'), // ∈
+        0xCF => Some('\u{2209}'), // ∉
+        0xD0 => Some('\u{2220}'), // ∠
+        0xD1 => Some('\u{2207}'), // ∇
+        0xD2 => Some('\u{00AE}'), // ®
+        0xD3 => Some('\u{00A9}'), // ©
+        0xD4 => Some('\u{2122}'), // ™
+        0xD5 => Some('\u{220F}'), // ∏
+        0xD6 => Some('\u{221A}'), // √
+        0xD7 => Some('\u{22C5}'), // ⋅
+        0xD8 => Some('\u{00AC}'), // ¬
+        0xD9 => Some('\u{2227}'), // ∧
+        0xDA => Some('\u{2228}'), // ∨
+        0xDB => Some('\u{21D4}'), // ⇔
+        0xDC => Some('\u{21D0}'), // ⇐
+        0xDD => Some('\u{21D1}'), // ⇑
+        0xDE => Some('\u{21D2}'), // ⇒
+        0xDF => Some('\u{21D3}'), // ⇓
+        0xE0 => Some('\u{25CA}'), // ◊
+        0xE1 => Some('\u{27E8}'), // ⟨
+        0xE5 => Some('\u{2211}'), // ∑
+        0xF1 => Some('\u{27E9}'), // ⟩
+        0xF2 => Some('\u{222B}'), // ∫
+        _ => None,
+    }
+}
+
+/// Map common Microsoft `Wingdings` bullets, boxes, checks, arrows, and circled numbers.
+/// Unknown pictorial ornaments return `None` so they stay in PUA and trigger linter review.
+fn map_wingdings_byte(b: u8) -> Option<char> {
+    match b {
+        0x20 => Some(' '),
+        0x6C => Some('\u{25CF}'), // ●
+        0x6D => Some('\u{25CB}'), // ○
+        0x6E => Some('\u{25A0}'), // ■
+        0x6F | 0x70 | 0xA8 => Some('\u{25A1}'), // □
+        0x71 => Some('\u{2751}'), // ❑
+        0x72 => Some('\u{2752}'), // ❒
+        0x73 | 0x74 | 0x77 => Some('\u{25C6}'), // ◆
+        0x75 | 0x76 => Some('\u{2756}'), // ❖
+        0x81..=0x8A => char::from_u32(0x2460 + u32::from(b - 0x81)), // ①..⑩
+        0x8C..=0x95 => char::from_u32(0x2776 + u32::from(b - 0x8C)), // ❶..❿
+        0x9F => Some('\u{2022}'), // •
+        0xA1 => Some('\u{25CB}'), // ○
+        0xA2 => Some('\u{25CF}'), // ●
+        0xA4 => Some('\u{25C9}'), // ◉
+        0xA5 => Some('\u{25CE}'), // ◎
+        0xA6 | 0xA7 => Some('\u{25AA}'), // ▪
+        0xA9 | 0xAB => Some('\u{2605}'), // ★
+        0xD8 | 0xDC => Some('\u{27A2}'), // ➢
+        0xDF | 0xE7 => Some('\u{2190}'), // ←
+        0xE0 | 0xE8 => Some('\u{2192}'), // →
+        0xE1 | 0xE9 => Some('\u{2191}'), // ↑
+        0xE2 | 0xEA => Some('\u{2193}'), // ↓
+        0xE3 | 0xEB => Some('\u{2196}'), // ↖
+        0xE4 | 0xEC => Some('\u{2197}'), // ↗
+        0xE5 | 0xED => Some('\u{2199}'), // ↙
+        0xE6 | 0xEE => Some('\u{2198}'), // ↘
+        0xEF => Some('\u{21E6}'), // ⇦
+        0xF0 => Some('\u{21E8}'), // ⇨
+        0xF1 => Some('\u{21E7}'), // ⇧
+        0xF2 => Some('\u{21E9}'), // ⇩
+        0xF3 => Some('\u{2B04}'), // ⬄
+        0xF4 => Some('\u{21F3}'), // ⇳
+        0xFB => Some('\u{2717}'), // ✗
+        0xFC => Some('\u{2713}'), // ✓
+        0xFD => Some('\u{2612}'), // ☒
+        0xFE => Some('\u{2611}'), // ☑
+        _ => None,
+    }
+}
+
+/// Map common Microsoft `Wingdings 2` checks, ballot boxes, bullets, and circled numbers.
+/// Unknown pictorial ornaments return `None` so they stay in PUA and trigger linter review.
+fn map_wingdings2_byte(b: u8) -> Option<char> {
+    match b {
+        0x20 => Some(' '),
+        0x4F => Some('\u{2717}'), // ✗
+        0x50 => Some('\u{2713}'), // ✓
+        0x51 | 0x53 => Some('\u{2612}'), // ☒
+        0x52 => Some('\u{2611}'), // ☑
+        0x54 => Some('\u{2610}'), // ☐
+        0x6A..=0x73 => char::from_u32(0x2460 + u32::from(b - 0x6A)), // ①..⑩
+        0x75..=0x7E => char::from_u32(0x2776 + u32::from(b - 0x75)), // ❶..❿
+        0x97 | 0x98 | 0x9A => Some('\u{25CF}'), // ●
+        0x99 => Some('\u{25CB}'), // ○
+        0x9B => Some('\u{25C9}'), // ◉
+        0x9C => Some('\u{25CE}'), // ◎
+        0x9E | 0x9F => Some('\u{2022}'), // •
+        0xA1 | 0xA4 => Some('\u{25AA}'), // ▪
+        0xA2 | 0xA5 => Some('\u{25A0}'), // ■
+        0xA3 => Some('\u{25A1}'), // □
+        0xAC | 0xAE => Some('\u{25C6}'), // ◆
+        0xAD => Some('\u{25C7}'), // ◇
+        0xB6 => Some('\u{25B8}'), // ▸
+        0xB7 => Some('\u{25BE}'), // ▾
+        0xB8 => Some('\u{25C2}'), // ◂
+        0xB9 => Some('\u{25B4}'), // ▴
+        _ => None,
+    }
+}
+
+fn translate_symbol_pua(input: &str, family: SymbolFontFamily) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        let cp = c as u32;
+        if (0xF020..=0xF0FF).contains(&cp) {
+            let b = (cp - 0xF000) as u8;
+            let mapped = match family {
+                SymbolFontFamily::Symbol => map_symbol_byte(b),
+                SymbolFontFamily::Wingdings => map_wingdings_byte(b),
+                SymbolFontFamily::Wingdings2 => map_wingdings2_byte(b),
+                SymbolFontFamily::WingdingsOther => None,
+            };
+            out.push(mapped.unwrap_or(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Score a Tier-3 candidate transcoded output (lower penalty is better; 0 is defect-free).
+fn score_tier3_candidate(output: &str) -> i32 {
+    let report = lint_unicode_confidence(output);
+    let mut penalty = ((1.0 - report.score) * 100.0).round() as i32;
+
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+
+    for tok in output.split_whitespace() {
+        let chars: Vec<char> = tok.chars().collect();
+        let mut dev_total = 0usize;
+        let mut digit_row_consonant_count = 0usize;
+        let mut has_matra = false;
+
+        for (i, &c) in chars.iter().enumerate() {
+            match c {
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth > 0 {
+                        paren_depth -= 1;
+                    } else {
+                        penalty += 25;
+                    }
+                }
+                '[' => {
+                    bracket_depth += 1;
+                    penalty += 20;
+                }
+                ']' => {
+                    if bracket_depth > 0 {
+                        bracket_depth -= 1;
+                    } else {
+                        penalty += 25;
+                    }
+                    penalty += 20;
+                }
+                '{' => {
+                    brace_depth += 1;
+                    penalty += 20;
+                }
+                '}' => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    } else {
+                        penalty += 25;
+                    }
+                    penalty += 20;
+                }
+                '?' => {
+                    // Stranded `?` before a Devanagari letter/matra inside a word (e.g. `प?माण`
+                    // when `<` mapped to `?` instead of `्र`).
+                    if i + 1 < chars.len() && is_devanagari(chars[i + 1]) {
+                        penalty += 25;
+                    }
+                }
+                _ => {}
+            }
+
+            if ('०'..='९').contains(&c) {
+                // Penalize Devanagari digits embedded inside Devanagari words
+                if i + 1 < chars.len() && is_devanagari_dependent_sign(chars[i + 1]) {
+                    penalty += 50;
+                } else if i + 1 < chars.len()
+                    && ('\u{0904}'..='\u{0939}').contains(&chars[i + 1])
+                {
+                    penalty += 30;
+                }
+                if i > 0
+                    && (('\u{0904}'..='\u{0939}').contains(&chars[i - 1])
+                        || is_devanagari_dependent_sign(chars[i - 1]))
+                {
+                    penalty += 30;
+                }
+            } else if is_devanagari(c) {
+                if is_vowel_matra(c) {
+                    has_matra = true;
+                } else if c != '\u{094D}' && c != '।' && c != '॥' {
+                    dev_total += 1;
+                    if matches!(
+                        c,
+                        'ज' | 'ञ' | 'द' | 'घ' | 'ध' | 'छ' | 'ट' | 'ठ' | 'ड' | 'ढ' | 'ण'
+                    ) {
+                        digit_row_consonant_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Penalize pure digit-row consonant soup (e.g. `द्दण्डज्ञ` when a date/number is decoded
+        // with the wrong digit-row map) with zero vowel matras.
+        if !has_matra && dev_total >= 3 && digit_row_consonant_count == dev_total {
+            penalty += 20;
+        }
+    }
+
+    penalty += (paren_depth + bracket_depth + brace_depth) * 25;
+    penalty
+}
+
+/// Compare candidate legacy Nepali maps (`Preeti`, `FontasyHimaliTt`, `PcsNepali`) in Tier-3
+/// heuristic fallback and pick the lowest-defect map (tie-breaking in priority order).
+fn select_best_tier3_font(normalized_text: &str) -> LegacyFont {
+    const CANDIDATES: [LegacyFont; 3] = [
+        LegacyFont::Preeti,
+        LegacyFont::FontasyHimaliTt,
+        LegacyFont::PcsNepali,
+    ];
+    let mut best_font = LegacyFont::Preeti;
+    let mut best_penalty = i32::MAX;
+
+    for &cand in &CANDIDATES {
+        let out = transcode_mixed_pua_normalized(normalized_text, cand);
+        let penalty = score_tier3_candidate(&out);
+        if penalty < best_penalty {
+            best_penalty = penalty;
+            best_font = cand;
+        }
+    }
+    best_font
+}
+
+/// Resolve a PDF span's encoding using the 3-tier lookup BEFORE un-lifting `U+F020..=U+F0FF` PUA:
+/// 1. Clean font-name match after stripping `^[A-Z]{6}\+` (including Symbol/Wingdings detection).
+/// 2. Lookup in `fingerprints.json` (plus optional dynamic runtime fingerprint map).
+/// 3. Comparative Tier-3 heuristic ranking (`Preeti` vs `FontasyHimaliTt` / `PcsNepali`).
+pub fn resolve_font(
     raw_font_name: &str,
     font_fingerprint: Option<&str>,
-    normalized_text: &str,
+    raw_text: &str,
     extra_fingerprints: Option<&HashMap<String, LegacyFont>>,
 ) -> FontResolution {
     // If the text already contains Devanagari Unicode codepoints, treat as Unicode immediately.
-    if contains_devanagari(normalized_text) {
+    if contains_devanagari(raw_text) {
         return FontResolution {
             font: LegacyFont::Unicode,
             tier: FontResolutionTier::AlreadyUnicode,
         };
     }
 
-    // Tier 1: Clean font-name match.
+    // Tier 1: Clean font-name match (Symbol/Wingdings checked before legacy/Latin fallback).
     let clean = strip_subset_prefix(raw_font_name);
+    if detect_symbol_font(clean).is_some() {
+        return FontResolution {
+            font: LegacyFont::Latin,
+            tier: FontResolutionTier::PreservedLatin,
+        };
+    }
     if let Some(font) = match_clean_font_name(clean) {
         let tier = match font {
             LegacyFont::Unicode => FontResolutionTier::AlreadyUnicode,
@@ -712,10 +1158,11 @@ fn resolve_font_normalized(
         }
     }
 
-    // Tier 3: Token-level Preeti punctuation density heuristic.
-    if looks_like_legacy_preeti(normalized_text) {
+    // Tier 3: Unknown fallback font — un-lift PUA to inspect and comparatively rank legacy maps.
+    let normalized_text = normalize_pua_cow(raw_text);
+    if looks_like_legacy_preeti(&normalized_text) {
         FontResolution {
-            font: LegacyFont::Preeti,
+            font: select_best_tier3_font(&normalized_text),
             tier: FontResolutionTier::HeuristicFallback,
         }
     } else {
@@ -724,25 +1171,6 @@ fn resolve_font_normalized(
             tier: FontResolutionTier::PreservedLatin,
         }
     }
-}
-
-/// Resolve a PDF span's encoding using the 3-tier lookup:
-/// 1. Clean font-name match after stripping `^[A-Z]{6}\+`.
-/// 2. Lookup in `fingerprints.json` (plus optional dynamic runtime fingerprint map).
-/// 3. Token-level Preeti punctuation density heuristic that preserves inline English spans.
-pub fn resolve_font(
-    raw_font_name: &str,
-    font_fingerprint: Option<&str>,
-    raw_text: &str,
-    extra_fingerprints: Option<&HashMap<String, LegacyFont>>,
-) -> FontResolution {
-    let normalized_text = normalize_pua_cow(raw_text);
-    resolve_font_normalized(
-        raw_font_name,
-        font_fingerprint,
-        &normalized_text,
-        extra_fingerprints,
-    )
 }
 
 fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
@@ -756,14 +1184,22 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
         return None;
     }
 
-    // Known legacy Nepali TTF families
-    if compact.contains("preeti") || compact.contains("priti") {
+    // Known legacy Nepali TTF families (preserve strict substring disjointness:
+    // `himalb` -> Preeti, `himali`/`fontasy`/`arap11` -> FontasyHimaliTt, NEVER alias `himalaya`)
+    if compact.contains("preeti")
+        || compact.contains("priti")
+        || compact.contains("himalb")
+        || compact.contains("spins")
+    {
         return Some(LegacyFont::Preeti);
+    }
+    if compact.contains("siddhi") {
+        return Some(LegacyFont::Siddhi);
     }
     if compact.contains("kantipur") {
         return Some(LegacyFont::Kantipur);
     }
-    if compact.contains("himali") || compact.contains("fontasy") {
+    if compact.contains("himali") || compact.contains("fontasy") || compact.contains("arap11") {
         return Some(LegacyFont::FontasyHimaliTt);
     }
     if compact.contains("sagarmatha") {
@@ -772,7 +1208,7 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
     if compact.contains("kanchan") {
         return Some(LegacyFont::Kanchan);
     }
-    if compact.contains("pcsnepali") || compact.contains("pcs") && compact.contains("nepali") {
+    if compact.contains("pcsnepal") || (compact.contains("pcs") && compact.contains("nepal")) {
         return Some(LegacyFont::PcsNepali);
     }
 
@@ -992,33 +1428,100 @@ fn apply_rule_list(
     }
 }
 
+/// Extract a parenthesized numbering marker `(1)`..`(99)` from the start of a word token
+/// for digit-as-digit legacy maps (`FontasyHimaliTt`, `PcsNepali`), converting it to `(१)`..`(९९)`
+/// and returning any trailing remainder to transcode normally.
+fn try_extract_parenthesized_marker(tok: &str) -> Option<(String, &str)> {
+    let rest = tok.strip_prefix('(')?;
+    let close_idx = rest.find(')')?;
+    if close_idx == 0 || close_idx > 2 {
+        return None;
+    }
+    let digits = &rest[..close_idx];
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u32 = digits.parse().ok()?;
+    if !(1..=99).contains(&val) {
+        return None;
+    }
+    let mut dev = String::with_capacity(8);
+    dev.push('(');
+    for b in digits.bytes() {
+        dev.push(char::from_u32('०' as u32 + u32::from(b - b'0')).unwrap());
+    }
+    dev.push(')');
+    Some((dev, &rest[close_idx + 1..]))
+}
+
+#[inline]
+fn is_digit_as_digit_font(font: LegacyFont) -> bool {
+    matches!(font, LegacyFont::FontasyHimaliTt | LegacyFont::PcsNepali)
+}
+
+#[inline]
+fn uses_preeti_extended_glyphs(font: LegacyFont) -> bool {
+    matches!(
+        font,
+        LegacyFont::Preeti | LegacyFont::Kanchan | LegacyFont::Siddhi
+    )
+}
+
+struct WordScratch {
+    buf: String,
+    scratch: String,
+}
+
+impl WordScratch {
+    fn new() -> Self {
+        Self {
+            buf: String::with_capacity(64),
+            scratch: String::with_capacity(64),
+        }
+    }
+}
+
 fn transcode_word_into(
     word_slice: &str,
+    font: LegacyFont,
     rules: &CompiledFontRules,
     eng: &TranscodeEngine,
     sanitize: bool,
-    buf: &mut String,
-    scratch: &mut String,
+    ws: &mut WordScratch,
     out: &mut String,
 ) {
+    let word_slice = if sanitize && is_digit_as_digit_font(font) {
+        if let Some((dev_marker, remainder)) = try_extract_parenthesized_marker(word_slice) {
+            out.push_str(&dev_marker);
+            if remainder.is_empty() {
+                return;
+            }
+            remainder
+        } else {
+            word_slice
+        }
+    } else {
+        word_slice
+    };
+
     let mut pre_owned: Cow<'_, str> = Cow::Borrowed(word_slice);
     if !rules.pre_rules.is_empty() {
         let mut pre_buf = word_slice.to_string();
         let mut pre_flags = str_flags(&pre_buf);
-        apply_rule_list(&rules.pre_rules, &mut pre_buf, scratch, &mut pre_flags);
+        apply_rule_list(&rules.pre_rules, &mut pre_buf, &mut ws.scratch, &mut pre_flags);
         pre_owned = Cow::Owned(pre_buf);
     }
     let word_str: &str = &pre_owned;
 
-    buf.clear();
+    ws.buf.clear();
     let mut flags = 0u32;
     if word_str.is_ascii() {
         for &b in word_str.as_bytes() {
             if let Some(val) = rules.char_map.ascii[b as usize].as_ref() {
-                buf.push_str(&val.text);
+                ws.buf.push_str(&val.text);
                 flags |= val.flags;
             } else {
-                buf.push(b as char);
+                ws.buf.push(b as char);
                 flags |= char_flags(b as char);
             }
         }
@@ -1031,22 +1534,22 @@ fn transcode_word_into(
                 rules.char_map.other.get(&ch)
             };
             if let Some(val) = mapped {
-                buf.push_str(&val.text);
+                ws.buf.push_str(&val.text);
                 flags |= val.flags;
             } else {
-                buf.push(ch);
+                ws.buf.push(ch);
                 flags |= char_flags(ch);
             }
         }
     }
 
-    apply_rule_list(&rules.post_rules, buf, scratch, &mut flags);
+    apply_rule_list(&rules.post_rules, &mut ws.buf, &mut ws.scratch, &mut flags);
 
     if sanitize {
-        sanitize_word_in_place(buf, flags, eng);
+        sanitize_word_in_place(&mut ws.buf, flags, eng);
     }
 
-    out.push_str(buf);
+    out.push_str(&ws.buf);
 }
 
 fn transcode_normalized_impl(normalized: &str, font: LegacyFont, sanitize: bool) -> String {
@@ -1056,21 +1559,12 @@ fn transcode_normalized_impl(normalized: &str, font: LegacyFont, sanitize: bool)
     };
 
     let mut out = String::with_capacity(normalized.len() * 3);
-    let mut word_buf = String::with_capacity(64);
-    let mut scratch_buf = String::with_capacity(64);
+    let mut ws = WordScratch::new();
     for (tok, is_ws) in SplitWsRuns::new(normalized) {
         if is_ws {
             out.push_str(tok);
         } else {
-            transcode_word_into(
-                tok,
-                rules,
-                eng,
-                sanitize,
-                &mut word_buf,
-                &mut scratch_buf,
-                &mut out,
-            );
+            transcode_word_into(tok, font, rules, eng, sanitize, &mut ws, &mut out);
         }
     }
     out
@@ -1125,18 +1619,6 @@ pub fn normalize_preeti_extended_glyphs(input: &str) -> String {
     normalize_preeti_extended_glyphs_cow(input).into_owned()
 }
 
-fn transcode_pua_normalized(pua: &str, font: LegacyFont) -> String {
-    if !font.is_legacy_nepali() {
-        return pua.to_string();
-    }
-    let pre = if matches!(font, LegacyFont::Preeti | LegacyFont::Kanchan) {
-        normalize_preeti_extended_glyphs_cow(pua)
-    } else {
-        Cow::Borrowed(pua)
-    };
-    transcode_normalized_impl(&pre, font, true)
-}
-
 /// Production pure-Rust transcoder: applies PUA normalization, font-scoped MacRoman/extended Preeti
 /// normalization, `map.json` rules, and Devanagari syllable AST reordering/sanitization.
 pub fn transcode(input: &str, font: LegacyFont) -> String {
@@ -1144,12 +1626,131 @@ pub fn transcode(input: &str, font: LegacyFont) -> String {
     if !font.is_legacy_nepali() {
         return pua.into_owned();
     }
-    let pre = if matches!(font, LegacyFont::Preeti | LegacyFont::Kanchan) {
+    let pre = if uses_preeti_extended_glyphs(font) {
         normalize_preeti_extended_glyphs_cow(&pua)
     } else {
         pua
     };
     transcode_normalized_impl(&pre, font, true)
+}
+
+/// Conservative inline English-run veto for Tier-1 named legacy fonts (`FontNameMatch` /
+/// `FingerprintMatch`): preserves unambiguous URLs, emails, hyphenated alphanumeric docket IDs,
+/// and multi-token English runs (`>= 2` tokens containing at least one strong alphabetic English
+/// token) while ensuring standalone Preeti digit-consonant tokens (`"5."` = `छ।`, `"3/"` = `घर`)
+/// and `(1)`..`(99)` numbering markers on digit-as-digit maps are transcoded cleanly.
+fn transcode_tier1_pua_normalized(normalized: &str, font: LegacyFont) -> String {
+    if !font.is_legacy_nepali() || contains_devanagari(normalized) {
+        return normalized.to_string();
+    }
+
+    let eng = engine();
+    let Some(rules) = eng.fonts.get(&font) else {
+        return normalized.to_string();
+    };
+    let normalize_preeti_ext = uses_preeti_extended_glyphs(font);
+    let digit_as_digit = is_digit_as_digit_font(font);
+
+    let tokens: Vec<(&str, bool)> = SplitWsRuns::new(normalized).collect();
+    let mut is_unambiguous = vec![false; tokens.len()];
+    let mut is_strong_alpha = vec![false; tokens.len()];
+    let mut is_en_candidate = vec![false; tokens.len()];
+
+    for (idx, &(tok, is_ws)) in tokens.iter().enumerate() {
+        if is_ws {
+            continue;
+        }
+        if digit_as_digit && try_extract_parenthesized_marker(tok).is_some() {
+            continue;
+        }
+        let trimmed =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '"' | '\''));
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Unambiguous single-token English: URL, valid email, or hyphenated uppercase+digit docket ID
+        if is_unambiguous_english_token(trimmed) {
+            is_unambiguous[idx] = true;
+            is_strong_alpha[idx] = true;
+            is_en_candidate[idx] = true;
+            continue;
+        }
+
+        if looks_like_preserved_english_token(tok) {
+            is_en_candidate[idx] = true;
+            if trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+                is_strong_alpha[idx] = true;
+            }
+        }
+    }
+
+    // Mark multi-token English runs (`>= 2` non-ws tokens with >= 1 strong alphabetic English token),
+    // allowing single connectors (`/`, `-`, `&`, `:`, `vs.`, `of`, `to`) sandwiched inside a run.
+    let mut preserve = is_unambiguous.clone();
+    let non_ws_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(_, is_ws))| (!is_ws).then_some(i))
+        .collect();
+
+    let mut start = 0usize;
+    while start < non_ws_indices.len() {
+        let idx = non_ws_indices[start];
+        if !is_en_candidate[idx] {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        let mut strong_alpha_count = usize::from(is_strong_alpha[idx]);
+        let mut candidate_count = 1usize;
+
+        while end + 1 < non_ws_indices.len() {
+            let next_idx = non_ws_indices[end + 1];
+            if is_en_candidate[next_idx] {
+                end += 1;
+                candidate_count += 1;
+                if is_strong_alpha[next_idx] {
+                    strong_alpha_count += 1;
+                }
+            } else if is_english_connector(tokens[next_idx].0)
+                && end + 2 < non_ws_indices.len()
+                && is_en_candidate[non_ws_indices[end + 2]]
+            {
+                let after_idx = non_ws_indices[end + 2];
+                end += 2;
+                candidate_count += 1;
+                if is_strong_alpha[after_idx] {
+                    strong_alpha_count += 1;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if candidate_count >= 2 && strong_alpha_count >= 1 {
+            for &tok_idx in &non_ws_indices[start..=end] {
+                preserve[tok_idx] = true;
+            }
+        }
+        start = end + 1;
+    }
+
+    let mut out = String::with_capacity(normalized.len() * 3);
+    let mut ws = WordScratch::new();
+    for (idx, &(tok, is_ws)) in tokens.iter().enumerate() {
+        if is_ws || preserve[idx] {
+            out.push_str(tok);
+        } else {
+            let pre = if normalize_preeti_ext {
+                normalize_preeti_extended_glyphs_cow(tok)
+            } else {
+                Cow::Borrowed(tok)
+            };
+            transcode_word_into(&pre, font, rules, eng, true, &mut ws, &mut out);
+        }
+    }
+    out
 }
 
 fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String {
@@ -1161,14 +1762,20 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
     let Some(rules) = eng.fonts.get(&font) else {
         return normalized.to_string();
     };
-    let normalize_preeti_ext = matches!(font, LegacyFont::Preeti | LegacyFont::Kanchan);
+    let normalize_preeti_ext = uses_preeti_extended_glyphs(font);
+    let digit_as_digit = is_digit_as_digit_font(font);
 
     // Tokenize keeping whitespace intact, then detect English runs vs legacy Nepali tokens.
     let tokens: Vec<(&str, bool)> = SplitWsRuns::new(normalized).collect();
+    let is_paren_marker: Vec<bool> = tokens
+        .iter()
+        .map(|&(tok, is_ws)| !is_ws && digit_as_digit && try_extract_parenthesized_marker(tok).is_some())
+        .collect();
     let is_english_token: Vec<bool> = tokens
         .iter()
-        .map(|&(tok, is_ws)| {
-            if is_ws {
+        .enumerate()
+        .map(|(i, &(tok, is_ws))| {
+            if is_ws || is_paren_marker[i] {
                 false
             } else {
                 looks_like_preserved_english_token(tok)
@@ -1177,8 +1784,7 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
         .collect();
 
     let mut out = String::with_capacity(normalized.len() * 3);
-    let mut word_buf = String::with_capacity(64);
-    let mut scratch_buf = String::with_capacity(64);
+    let mut ws = WordScratch::new();
     for (idx, &(tok, is_ws)) in tokens.iter().enumerate() {
         if is_ws {
             out.push_str(tok);
@@ -1188,10 +1794,10 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
         // directly sandwiched between two English tokens (e.g., "Core Capital / Tier-1").
         let prev_en = idx >= 2 && is_english_token[idx - 2];
         let next_en = idx + 2 < tokens.len() && is_english_token[idx + 2];
-        let is_connector_between_english =
-            prev_en && next_en && matches!(tok, "/" | "-" | "&" | ":" | "vs." | "of" | "to");
+        let is_connector_between_english = prev_en && next_en && is_english_connector(tok);
+        let is_paren_between_english = is_paren_marker[idx] && prev_en && next_en;
 
-        if is_english_token[idx] || is_connector_between_english {
+        if is_english_token[idx] || is_connector_between_english || is_paren_between_english {
             out.push_str(tok);
         } else {
             let pre = if normalize_preeti_ext {
@@ -1199,15 +1805,7 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
             } else {
                 Cow::Borrowed(tok)
             };
-            transcode_word_into(
-                &pre,
-                rules,
-                eng,
-                true,
-                &mut word_buf,
-                &mut scratch_buf,
-                &mut out,
-            );
+            transcode_word_into(&pre, font, rules, eng, true, &mut ws, &mut out);
         }
     }
     out
@@ -1224,31 +1822,56 @@ pub fn transcode_mixed(input: &str, font: LegacyFont) -> String {
     transcode_mixed_pua_normalized(&normalized, font)
 }
 
-/// Automatically resolve the font via the 3-tier pipeline and transcode the span.
+/// Automatically resolve the font via the 3-tier pipeline (before un-lifting `U+F0xx` PUA)
+/// and transcode the span.
 pub fn transcode_span(
     raw_text: &str,
     raw_font_name: &str,
     font_fingerprint: Option<&str>,
     extra_fingerprints: Option<&HashMap<String, LegacyFont>>,
 ) -> (String, FontResolution, ConfidenceReport) {
-    let normalized = normalize_pua_cow(raw_text);
-    let resolution = resolve_font_normalized(
-        raw_font_name,
-        font_fingerprint,
-        &normalized,
-        extra_fingerprints,
-    );
+    // 1. If already Unicode Devanagari, preserve verbatim without un-lifting any PUA codepoints.
+    if contains_devanagari(raw_text) {
+        let resolution = FontResolution {
+            font: LegacyFont::Unicode,
+            tier: FontResolutionTier::AlreadyUnicode,
+        };
+        let unicode = raw_text.to_string();
+        let report = lint_unicode_confidence(&unicode);
+        return (unicode, resolution, report);
+    }
+
+    // 2. Font-scoped Symbol / Wingdings PUA translation BEFORE any legacy PUA un-lifting.
+    let clean = strip_subset_prefix(raw_font_name);
+    if let Some(sym_family) = detect_symbol_font(clean) {
+        let resolution = FontResolution {
+            font: LegacyFont::Latin,
+            tier: FontResolutionTier::PreservedLatin,
+        };
+        let unicode = translate_symbol_pua(raw_text, sym_family);
+        let report = lint_unicode_confidence(&unicode);
+        return (unicode, resolution, report);
+    }
+
+    // 3. Resolve Tier-1 / Tier-2 / Tier-3 font family.
+    let resolution = resolve_font(raw_font_name, font_fingerprint, raw_text, extra_fingerprints);
     let unicode = match resolution.tier {
         FontResolutionTier::HeuristicFallback => {
+            let normalized = normalize_pua_cow(raw_text);
             transcode_mixed_pua_normalized(&normalized, resolution.font)
         }
         FontResolutionTier::FontNameMatch
         | FontResolutionTier::FingerprintMatch
         | FontResolutionTier::ManualOverride => {
-            transcode_pua_normalized(&normalized, resolution.font)
+            if resolution.font.is_legacy_nepali() {
+                let normalized = normalize_pua_cow(raw_text);
+                transcode_tier1_pua_normalized(&normalized, resolution.font)
+            } else {
+                raw_text.to_string()
+            }
         }
         FontResolutionTier::AlreadyUnicode | FontResolutionTier::PreservedLatin => {
-            normalized.into_owned()
+            raw_text.to_string()
         }
     };
     let report = lint_unicode_confidence(&unicode);
@@ -1373,19 +1996,27 @@ pub fn looks_like_legacy_preeti(text: &str) -> bool {
         if looks_like_preserved_english_token(tok) {
             english_score += 2;
         }
-        // Signature Preeti punctuation embedded inside words: ], }, {, \, |, ;, [, ', "
+        // Signature Preeti/Himali/PCS punctuation embedded inside words: ], }, {, \, |, ;, [, ', "
         let chars: Vec<char> = tok.chars().collect();
         let has_internal_preeti_punct = chars.iter().enumerate().any(|(i, &c)| {
             matches!(c, ']' | '}' | '{' | '\\' | '|' | '[' | '´' | '«' | 'å' | '¿')
                 || (c == ';' && i < chars.len().saturating_sub(1))
                 || (c == '/' && i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase())
-                || (c == '0' && i + 1 < chars.len() && chars[i + 1] == 'f')
+                || ((c == '0' || c == ')') && i + 1 < chars.len() && chars[i + 1] == 'f')
                 || (c == '\'' && i > 0 && chars[i - 1].is_ascii_alphabetic())
+                || (c == '<'
+                    && i > 0
+                    && i + 1 < chars.len()
+                    && chars[i - 1].is_ascii_alphabetic()
+                    && chars[i + 1].is_ascii_alphabetic())
+                || (matches!(c, '*' | '^' | '%' | '#' | '$' | '&')
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_lowercase())
         });
         if has_internal_preeti_punct {
             preeti_score += 3;
         }
-        // Common Preeti syllables: `sf`, `g]`, `kfn`, `xf]`, `x?`, `df`, `sf]`, `nfO{`, `af6`
+        // Common Preeti/Himali syllables: `sf`, `g]`, `kfn`, `xf]`, `x?`, `df`, `sf]`, `nfO{`, `af6`
         if tok.contains("sf]")
             || tok.contains("g]")
             || tok.contains("x?")
@@ -1398,12 +2029,267 @@ pub fn looks_like_legacy_preeti(text: &str) -> bool {
             || tok.contains("l;")
             || tok.contains("If")
             || tok.contains("0f")
+            || tok.contains(")f")
         {
             preeti_score += 2;
         }
     }
 
     preeti_score > english_score && preeti_score >= 3
+}
+
+#[inline]
+fn is_english_connector(tok: &str) -> bool {
+    matches!(tok, "/" | "-" | "&" | ":" | "vs." | "of" | "to")
+}
+
+/// Validate a genuine email address (`local@domain.tld`) so Preeti numerals containing `@` (`२`)
+/// such as `"@)*!"` (`२०८१`) or `"!@%"` (`१२५`) are never mistaken for email addresses.
+fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || !local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return false;
+    }
+    let Some(tld) = domain.rsplit('.').next() else {
+        return false;
+    };
+    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_unambiguous_english_token(trimmed: &str) -> bool {
+    if trimmed.contains("://") || trimmed.starts_with("www.") || looks_like_email(trimmed) {
+        return true;
+    }
+    // Hyphenated uppercase+digit docket/code IDs (e.g. `079-WO-1024`, `Tier-1`, `ISO-9001`)
+    if trimmed.contains('-')
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed.chars().any(|c| c.is_ascii_uppercase())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | ':'))
+    {
+        let has_preeti_digit_lowercase = trimmed
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_digit() && w[1].is_ascii_lowercase());
+        if !has_preeti_digit_lowercase {
+            return true;
+        }
+    }
+    false
+}
+
+/// Known 6+ letter all-caps banking, legal, and institutional English acronyms/headings.
+fn is_known_long_acronym(alpha_only: &str) -> bool {
+    matches!(
+        alpha_only,
+        "EBITDA"
+            | "UNESCO"
+            | "UNICEF"
+            | "BIMSTEC"
+            | "NASDAQ"
+            | "INTERPOL"
+            | "FINTRAC"
+            | "SUPREME"
+            | "LIMITED"
+            | "PRIVATE"
+            | "CAPITAL"
+            | "SECTION"
+            | "ARTICLE"
+            | "CHAPTER"
+            | "SCHEDULE"
+            | "RESERVE"
+            | "BALANCE"
+            | "SUMMARY"
+            | "DIRECTIVE"
+            | "CIRCULAR"
+            | "STATEMENT"
+            | "NOTICE"
+            | "REPORT"
+            | "AMOUNT"
+            | "CREDIT"
+            | "INCOME"
+            | "ASSETS"
+            | "EQUITY"
+            | "NEPALESE"
+    )
+}
+
+#[inline]
+const fn is_ascii_english_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+/// Valid 2-consonant word-initial onsets in English (plus common Romanized Nepali proper nouns).
+fn is_valid_english_initial_cluster(c0_lower: u8, c1_lower: u8) -> bool {
+    matches!(
+        (c0_lower, c1_lower),
+        (b'b', b'h' | b'l' | b'r')
+            | (b'c', b'h' | b'l' | b'r' | b'z')
+            | (b'd', b'h' | b'r' | b'w')
+            | (b'f', b'l' | b'r')
+            | (b'g', b'h' | b'l' | b'n' | b'r')
+            | (b'k', b'h' | b'l' | b'n' | b'r')
+            | (b'm', b'n')
+            | (b'p', b'h' | b'l' | b'r' | b's')
+            | (b'r', b'h')
+            | (
+                b's',
+                b'c' | b'h' | b'k' | b'l' | b'm' | b'n' | b'p' | b'q' | b'r' | b't' | b'w' | b'z'
+            )
+            | (b't', b'h' | b'r' | b's' | b'w')
+            | (b'v', b'l' | b'r')
+            | (b'w', b'h' | b'r')
+    )
+}
+
+/// Returns `true` if a Title-Case ASCII token looks like a genuine English word rather than a
+/// Preeti word starting with an uppercase half-consonant (e.g. `Gofo`=`न्याय`, `Gofofno`=`न्यायालय`,
+/// `Dofb`=`म्याद`, `Aofh`=`ब्याज`, `Jofh`=`व्याज`, `Wofg`=`ध्यान`, `Joo`=`व्यय`, `Tolt`=`त्यति`,
+/// `Vofn`=`ख्याल`, `Hofg`=`ज्यान`, `Nofpg`=`ल्याउन`, `Sna`=`क्लब`).
+fn looks_like_title_case_english(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_uppercase()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || *b == b'.' || *b == b'-')
+    {
+        return false;
+    }
+
+    // Explicit collision guard for high-frequency Preeti Title-Case words that happen to be
+    // phonotactically English-like (`Tolt`=त्यति, `Tofu`=त्याग, `Sna`=क्लब, `Joo`=व्यय).
+    if matches!(
+        trimmed,
+        "Tolt" | "Tofu" | "Toln" | "Tols" | "Tolg" | "Tolb" | "Kolt" | "Golt" | "Sna" | "Joo"
+    ) {
+        return false;
+    }
+
+    let lower_part: String = trimmed
+        .chars()
+        .skip(1)
+        .filter(|c| c.is_ascii_lowercase())
+        .collect();
+    if lower_part.len() < 2 {
+        return false;
+    }
+
+    let has_english_vowel = lower_part
+        .bytes()
+        .any(is_ascii_english_vowel);
+    if !has_english_vowel {
+        return false;
+    }
+
+    // Preeti half-consonant + `f` (`ा`), e.g. `If`, `Sf`, `Af`, `Kf`, `Gf`, `Df`, `Nf`.
+    if lower_part.starts_with('f') && !trimmed.starts_with("Of") && !trimmed.starts_with("Af") {
+        return false;
+    }
+
+    // Preeti half-consonant + `of` (`या`): `Gofo`, `Gofofno`, `Dofb`, `Aofh`, `Jofh`, `Wofg`,
+    // `Vofn`, `Hofg`, `Nofpg`, `Tofu`, `Zofd`, `Kofh`, etc.
+    if lower_part.starts_with("of") {
+        let allowed_english_of = lower_part.starts_with("off")
+            || matches!(
+                trimmed,
+                "Soft" | "Software" | "Softly" | "Soften" | "Sofa" | "Loft" | "Lofty"
+            );
+        if !allowed_english_of {
+            return false;
+        }
+    }
+
+    let lb = lower_part.as_bytes();
+    let first_lower = bytes[0].to_ascii_lowercase();
+
+    // 3-letter `[A-Z]oo`: only allow genuine English (`Too`, `Zoo`, `Boo`, `Woo`, `Foo`),
+    // rejecting Preeti `<Half>यय` (`Joo`, `Aoo`, `Koo`, `Goo`, `Soo`, `Doo`, `Noo`, etc.).
+    if lb == b"oo" {
+        return matches!(bytes[0], b'T' | b'Z' | b'B' | b'W' | b'F');
+    }
+
+    // Check 2-consonant initial onset (e.g. `Sn`, `Gn`, `Jn`, `Kn`, `Tn`, `Wn`, `Dn`, `Vn`).
+    if !is_ascii_english_vowel(first_lower) && !is_ascii_english_vowel(lb[0]) {
+        if !is_valid_english_initial_cluster(first_lower, lb[0]) {
+            return false;
+        }
+        // 3-letter `CCV` tokens (like `Sna` = क्लब, `Knu`, `Sno`, `Tla`): only allow genuine
+        // English 3-letter `CCV` words.
+        if lb.len() == 2 && is_ascii_english_vowel(lb[1]) {
+            return matches!(
+                trimmed,
+                "The"
+                    | "She"
+                    | "Who"
+                    | "Why"
+                    | "Two"
+                    | "Try"
+                    | "Dry"
+                    | "Fly"
+                    | "Fry"
+                    | "Cry"
+                    | "Sky"
+                    | "Shy"
+                    | "Sly"
+                    | "Spy"
+                    | "Pro"
+                    | "Pre"
+                    | "Spa"
+                    | "Bra"
+                    | "Flu"
+                    | "Ply"
+                    | "Pry"
+                    | "Thy"
+                    | "Wry"
+                    | "Sri"
+                    | "Cha"
+                    | "Pho"
+                    | "Tri"
+            );
+        }
+    }
+
+    // Reject Preeti `f` (`ा`) followed by consonants that never follow single `f` in English
+    // (e.g. `Dofb`, `Aofh`, `Jofh`, `Wofg`, `Vofn`, `Hofg`, `Nofpg`, `Gofofno`).
+    for i in 0..lb.len().saturating_sub(1) {
+        if lb[i] == b'f' {
+            let prev_is_f_or_l = i > 0 && matches!(lb[i - 1], b'f' | b'l');
+            if !prev_is_f_or_l
+                && matches!(
+                    lb[i + 1],
+                    b'b' | b'g'
+                        | b'h'
+                        | b'j'
+                        | b'k'
+                        | b'n'
+                        | b'p'
+                        | b'q'
+                        | b'v'
+                        | b'w'
+                        | b'x'
+                        | b'z'
+                )
+            {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Heuristic deciding whether a single whitespace-delimited token is an inline English word,
@@ -1441,13 +2327,13 @@ pub fn looks_like_preserved_english_token(tok: &str) -> bool {
         }
     }
 
-    // URLs and emails
-    if trimmed.contains("://") || trimmed.contains('@') || trimmed.starts_with("www.") {
+    // URLs and valid emails (never mistaking Preeti `@` = `२` in `@)*!` for an email)
+    if trimmed.contains("://") || trimmed.starts_with("www.") || looks_like_email(trimmed) {
         return true;
     }
 
-    // Acronyms (2+ uppercase ASCII letters, optionally ending with '.', ':', etc.)
-    // e.g., "CAR", "CAR:", "NFRS", "NRB", "PDF", "WO", "USD", "NPR", "VAT", "BS", "AD"
+    // Acronyms: capped at 2..=5 uppercase ASCII letters (or known 6+ letter banking/legal
+    // acronyms) so long Preeti uppercase half-consonant runs are never skipped as English.
     let alpha_only: String = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     if alpha_only.len() >= 2
         && alpha_only.chars().all(|c| c.is_ascii_uppercase())
@@ -1455,16 +2341,17 @@ pub fn looks_like_preserved_english_token(tok: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_uppercase() || matches!(c, '.' | ':' | '-' | '/'))
     {
-        // Guard against Preeti half-letter clusters (which almost always end in lowercase or `f`)
-        if !matches!(alpha_only.as_str(), "IF" | "OF" | "SF") || alpha_only.len() >= 3 {
+        if (2..=5).contains(&alpha_only.len()) {
+            // Guard against 2-letter Preeti half-letter clusters (`IF`, `OF`, `SF`)
+            if !matches!(alpha_only.as_str(), "IF" | "OF" | "SF") || alpha_only.len() >= 3 {
+                return true;
+            }
+        } else if is_known_long_acronym(&alpha_only) {
             return true;
         }
     }
 
-    // Common English legal/financial/measurement words and Title-Case English words
-    // e.g., "Writ", "No.", "Core", "Capital", "Tier-1", "Sq.", "M.", "Act", "Rule", "Section",
-    // "Article", "Schedule", "Bank", "Nepal", "Supreme", "Court", "Notice", "Date", "Page",
-    // "Ltd.", "Pvt.", "Rs.", "USD", "Total", "Rate", "Ratio", "Annex"
+    // Common English legal/financial/measurement abbreviations
     if matches!(
         trimmed,
         "No."
@@ -1494,30 +2381,9 @@ pub fn looks_like_preserved_english_token(tok: &str) -> bool {
         return true;
     }
 
-    // Title-Case English words: starts with uppercase ASCII, followed by 2+ lowercase ASCII
-    // with standard English vowel/consonant distribution (excludes Preeti patterns like `ZjLs[lt`, `If]q`).
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || *b == b'.' || *b == b'-')
-    {
-        let lower_part: String = trimmed
-            .chars()
-            .skip(1)
-            .filter(|c| c.is_ascii_lowercase())
-            .collect();
-        let has_english_vowel = lower_part
-            .chars()
-            .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'));
-        // Preeti title-case tokens almost always have `f` right after uppercase (like `If` = क्ष,
-        // `Sf`, `Af`, `Kf`, `Gf`, `Df`, `Nf`) or end in `f` without normal English vowel structure.
-        let looks_like_preeti_half_plus_aa =
-            lower_part.starts_with('f') && !trimmed.starts_with("Of") && !trimmed.starts_with("Af");
-        if has_english_vowel && !looks_like_preeti_half_plus_aa {
-            return true;
-        }
+    // Title-Case English words with Preeti half-consonant guards
+    if looks_like_title_case_english(trimmed) {
+        return true;
     }
 
     false
@@ -1567,7 +2433,7 @@ pub fn lint_unicode_confidence(text: &str) -> ConfidenceReport {
         if ('\u{E000}'..='\u{F8FF}').contains(&c) {
             pua_count += 1;
         }
-        if c == '\u{FFFD}' {
+        if c == '\u{FFFD}' || c == '\u{0000}' || ('\u{F0000}'..='\u{FFFFD}').contains(&c) {
             unresolved_cid_count += 1;
         }
         if prev_any == Some('\u{094D}') && c == '\u{094D}' {
@@ -1834,5 +2700,247 @@ mod tests {
                 .iter()
                 .any(|i| i.kind == ConfidenceIssueKind::UnresolvedCid)
         );
+
+        let bad_nul = lint_unicode_confidence("नेपाल\u{0000}सरकार");
+        assert!(bad_nul.needs_review);
+        assert!(bad_nul.score < 0.85);
+        assert!(
+            bad_nul
+                .issues
+                .iter()
+                .any(|i| i.kind == ConfidenceIssueKind::UnresolvedCid)
+        );
+
+        for plane15 in ["नेपाल\u{F0000}सरकार", "नेपाल\u{F0123}सरकार", "नेपाल\u{FFFFD}सरकार"] {
+            let report = lint_unicode_confidence(plane15);
+            assert!(report.needs_review, "Plane-15 CID should require review: {plane15:?}");
+            assert!(report.score < 0.85);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.kind == ConfidenceIssueKind::UnresolvedCid)
+            );
+        }
+    }
+
+    #[test]
+    fn issue10_title_case_preeti_words_not_vetoed_as_english() {
+        let preeti_words = [
+            ("Gofo", "न्याय"),
+            ("Gofofno", "न्यायालय"),
+            ("Dofb", "म्याद"),
+            ("Aofh", "ब्याज"),
+            ("Jofh", "व्याज"),
+            ("Wofg", "ध्यान"),
+            ("Joo", "व्यय"),
+            ("Tolt", "त्यति"),
+            ("Vofn", "ख्याल"),
+            ("Hofg", "ज्यान"),
+            ("Nofpg", "ल्याउन"),
+            ("Sna", "क्लब"),
+        ];
+        for (raw, expected) in preeti_words {
+            assert!(
+                !looks_like_preserved_english_token(raw),
+                "Preeti word {raw:?} ({expected}) was falsely classified as English"
+            );
+            assert_eq!(
+                transcode_mixed(raw, LegacyFont::Preeti),
+                expected,
+                "transcode_mixed failed for {raw:?}"
+            );
+        }
+
+        // Also check inside Tier-3 HeuristicFallback mixed sentence
+        let sentence = "g]kfn ;/sf/ Gofo Gofofno Dofb Aofh Jofh Wofg Joo Tolt Vofn Hofg Nofpg Sna";
+        let (out, res, _) = transcode_span(sentence, "F1", None, None);
+        assert_eq!(res.tier, FontResolutionTier::HeuristicFallback);
+        assert_eq!(
+            out,
+            "नेपाल सरकार न्याय न्यायालय म्याद ब्याज व्याज ध्यान व्यय त्यति ख्याल ज्यान ल्याउन क्लब"
+        );
+
+        // Real inline English still preserved byte-for-byte
+        for en in [
+            "Writ",
+            "No.",
+            "079-WO-1024",
+            "Core",
+            "Capital",
+            "Tier-1",
+            "CAR:",
+            "8.50%",
+            "500.25",
+            "Sq.",
+            "M.",
+            "NFRS",
+            "9",
+            "https://nrb.org.np",
+            "info@nrb.org.np",
+            "Supreme",
+            "Court",
+            "Office",
+            "Software",
+            "Coffee",
+            "EBITDA",
+        ] {
+            assert!(
+                looks_like_preserved_english_token(en),
+                "Real English token {en:?} was not preserved"
+            );
+        }
+
+        // Long uppercase Preeti half-consonant runs are NOT skipped as acronyms,
+        // and Preeti numerals containing `@` (`२`) are NOT mistaken for emails.
+        assert!(!looks_like_preserved_english_token("GKTWSD"));
+        assert!(!looks_like_preserved_english_token("STGKDHL"));
+        assert!(!looks_like_preserved_english_token("@)*!"));
+        assert!(!looks_like_preserved_english_token("!@%"));
+    }
+
+    #[test]
+    fn issue10_tier1_conservative_inline_english_veto() {
+        let (out1, res1, _) = transcode_span(
+            "g]kfn ;jf]{Rr cbfnt Writ No. 079-WO-1024 pTk|]if0fo'St",
+            "ABCDEF+Preeti",
+            None,
+            None,
+        );
+        assert_eq!(res1.font, LegacyFont::Preeti);
+        assert_eq!(res1.tier, FontResolutionTier::FontNameMatch);
+        assert_eq!(out1, "नेपाल सर्वोच्च अदालत Writ No. 079-WO-1024 उत्प्रेषणयुक्त");
+
+        let (out2, _, _) = transcode_span(
+            "g]kfn /fi6« a}+s Core Capital / Tier-1 CAR: 8.50% NFRS 9 lgb]{zg",
+            "Preeti",
+            None,
+            None,
+        );
+        assert!(out2.contains("Core Capital / Tier-1 CAR: 8.50% NFRS 9"));
+        assert!(out2.contains("नेपाल राष्ट्र बैंक"));
+        assert!(out2.contains("निर्देशन"));
+
+        // Standalone Preeti digit-consonant words (`5.` = `छ।`, `3/` = `घर`) are NEVER vetoed
+        let (out3, _, _) = transcode_span("sfd k'/f ePsf] 5. 3/ 5.", "Preeti", None, None);
+        assert_eq!(out3, "काम पुरा भएको छ। घर छ।");
+    }
+
+    #[test]
+    fn issue11_font_routing_siddhi_tier3_ranking_and_parenthesized_markers() {
+        // PCS NEPAL (without trailing I) -> PcsNepali
+        assert_eq!(
+            resolve_font("ABCDEF+PCS NEPAL", None, "g]kfn", None).font,
+            LegacyFont::PcsNepali
+        );
+        assert_eq!(
+            resolve_font("PCS NEPAL,Bold", None, "g]kfn", None).font,
+            LegacyFont::PcsNepali
+        );
+
+        // Himalb -> Preeti, Himali -> FontasyHimaliTt, Himalaya -> NOT Nepali
+        assert_eq!(
+            resolve_font("Himalb", None, "g]kfn", None).font,
+            LegacyFont::Preeti
+        );
+        assert_eq!(
+            resolve_font("ABCDEF+Himalb,Bold", None, "g]kfn", None).font,
+            LegacyFont::Preeti
+        );
+        assert_eq!(
+            resolve_font("FONTASY_HIMALI_TT", None, "g]kfn", None).font,
+            LegacyFont::FontasyHimaliTt
+        );
+        assert_eq!(
+            resolve_font("Microsoft Himalaya", None, "Hello world", None).font,
+            LegacyFont::Latin
+        );
+        assert_eq!(match_clean_font_name("Himalaya"), None);
+
+        // Spins -> Preeti; Siddhi -> Siddhi with `<` -> `र`
+        assert_eq!(
+            resolve_font("Spins,Bold", None, "g]kfn", None).font,
+            LegacyFont::Preeti
+        );
+        let (siddhi_out, siddhi_res, _) = transcode_span("g]kfn ;<sf<", "ABCDEF+Siddhi", None, None);
+        assert_eq!(siddhi_res.font, LegacyFont::Siddhi);
+        assert_eq!(siddhi_res.tier, FontResolutionTier::FontNameMatch);
+        assert_eq!(siddhi_out, "नेपाल सरकार");
+
+        // Tier-3 comparative candidate scoring: Himali & PCS NEPALI beat Preeti when digits differ
+        let (himali_out, himali_res, _) =
+            transcode_span("*f= /fd ;/sf/ g]kfn /fi^«", "TT0", None, None);
+        assert_eq!(himali_res.tier, FontResolutionTier::HeuristicFallback);
+        assert_eq!(himali_res.font, LegacyFont::FontasyHimaliTt);
+        assert_eq!(himali_out, "डा. राम सरकार नेपाल राष्ट्र");
+
+        let (pcs_out, pcs_res, _) = transcode_span("k<df)f lg)f{o", "F1", None, None);
+        assert_eq!(pcs_res.tier, FontResolutionTier::HeuristicFallback);
+        assert_eq!(pcs_res.font, LegacyFont::PcsNepali);
+        assert_eq!(pcs_out, "प्रमाण निर्णय");
+
+        // Parenthesized numbering markers `(1)`..`(99)` strictly on FontasyHimaliTt & PcsNepali
+        assert_eq!(
+            transcode("(1) g]kfn (12) ;/sf/ (99)=", LegacyFont::FontasyHimaliTt),
+            "(१) नेपाल (१२) सरकार (९९)."
+        );
+        assert_eq!(
+            transcode("(1) g]kfn", LegacyFont::PcsNepali),
+            "(१) नेपाल"
+        );
+        // Preeti and oracle-compat remain untouched
+        assert_eq!(transcode("(1)", LegacyFont::Preeti), "९ज्ञ०");
+        assert_eq!(
+            transcode_oracle_compat("(1)", LegacyFont::FontasyHimaliTt),
+            "ढ१ण्"
+        );
+    }
+
+    #[test]
+    fn issue12_font_scoped_pua_symbol_wingdings_arap11_and_unicode() {
+        // Symbol / SymbolMT PUA translation
+        let (sym_out, sym_res, sym_rep) =
+            transcode_span("\u{F0B7} \u{F0A3} \u{F061}", "ABCDEF+SymbolMT", None, None);
+        assert_eq!(sym_res.font, LegacyFont::Latin);
+        assert_eq!(sym_res.tier, FontResolutionTier::PreservedLatin);
+        assert_eq!(sym_out, "• ≤ α");
+        assert!(!sym_rep.needs_review);
+
+        // Wingdings & Wingdings 2 arrows/checks/bullets + unknown ornament kept in PUA
+        let (wd_out, _, wd_rep) =
+            transcode_span("\u{F0FC} \u{F0E8} \u{F06E}", "Wingdings", None, None);
+        assert_eq!(wd_out, "✓ → ■");
+        assert!(!wd_rep.needs_review);
+
+        let (wd2_out, _, wd2_rep) =
+            transcode_span("\u{F050} \u{F09E}", "Wingdings 2", None, None);
+        assert_eq!(wd2_out, "✓ •");
+        assert!(!wd2_rep.needs_review);
+
+        let (wd_unk, _, wd_unk_rep) = transcode_span("\u{F04A}", "Wingdings", None, None);
+        assert_eq!(wd_unk, "\u{F04A}");
+        assert!(wd_unk_rep.needs_review);
+        assert!(
+            wd_unk_rep
+                .issues
+                .iter()
+                .any(|i| i.kind == ConfidenceIssueKind::UnresolvedPua)
+        );
+
+        // ARAP 11 -> FontasyHimaliTt: PUA-lifted `*f=` decodes to `डा.` instead of `८ा.`
+        let (arap_out, arap_res, arap_rep) =
+            transcode_span("\u{F02A}\u{F066}\u{F03D}", "ABCDEF+ARAP 11", None, None);
+        assert_eq!(arap_res.font, LegacyFont::FontasyHimaliTt);
+        assert_eq!(arap_res.tier, FontResolutionTier::FontNameMatch);
+        assert_eq!(arap_out, "डा.");
+        assert!(!arap_rep.needs_review);
+
+        // Known Unicode fonts never un-lift U+F0xx into Latin punctuation
+        let (uni_out, uni_res, uni_rep) =
+            transcode_span("\u{F067}\u{F05D}\u{F06B}", "ABCDEF+Kalimati", None, None);
+        assert_eq!(uni_res.font, LegacyFont::Unicode);
+        assert_eq!(uni_res.tier, FontResolutionTier::AlreadyUnicode);
+        assert_eq!(uni_out, "\u{F067}\u{F05D}\u{F06B}");
+        assert!(uni_rep.needs_review);
     }
 }
