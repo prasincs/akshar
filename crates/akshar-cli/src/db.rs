@@ -5,7 +5,7 @@ use akshar_types::{
     ArenaVoteResponse, BBox, BlockDto, BlockStyle, BsDateMention, DocumentDetail, DocumentSummary,
     DomainTag, FailureTag, FontAuditEntry, LegacyFont, PageDetail, PageSummary, RevisionDto,
     SearchHitDto, UpdateBlockRequest, UpdateDocumentMetaRequest, UpdateSettingsRequest,
-    VerificationState, devanagari_digits_to_ascii,
+    VerificationState, aggregate_document_fonts, devanagari_digits_to_ascii,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -396,7 +396,8 @@ impl Database {
                  d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
                  COUNT(b.id) AS total_blocks,
                  COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
-                 json_group_array(DISTINCT b.font_name) AS fonts_json
+                 json_group_array(DISTINCT b.font_name) AS fonts_json,
+                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
              FROM documents d
              LEFT JOIN pages p ON p.document_id = d.id
              LEFT JOIN blocks b ON b.page_id = p.id
@@ -409,7 +410,8 @@ impl Database {
                  d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
                  COUNT(b.id) AS total_blocks,
                  COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
-                 json_group_array(DISTINCT b.font_name) AS fonts_json
+                 json_group_array(DISTINCT b.font_name) AS fonts_json,
+                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
              FROM documents d
              LEFT JOIN pages p ON p.document_id = d.id
              LEFT JOIN blocks b ON b.page_id = p.id
@@ -1318,14 +1320,37 @@ fn row_to_document_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSu
     let bs_json = r.get_ref(7)?.as_str()?;
     let tags_json = r.get_ref(8)?.as_str()?;
     let fonts_json = r.get_ref(14)?.as_str()?;
+    let page_audits_json = r.get_ref(15)?.as_str().unwrap_or("[]");
     let bs_dates: Vec<BsDateMention> = serde_json::from_str(bs_json).unwrap_or_default();
     let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
-    let fonts: Vec<String> = serde_json::from_str::<Vec<Option<String>>>(fonts_json)
+
+    let mut all_audits: Vec<FontAuditEntry> = Vec::new();
+    for raw_page_audit in serde_json::from_str::<Vec<Option<String>>>(page_audits_json)
         .unwrap_or_default()
         .into_iter()
         .flatten()
-        .take(6)
-        .collect();
+    {
+        if let Ok(entries) = serde_json::from_str::<Vec<FontAuditEntry>>(&raw_page_audit) {
+            all_audits.extend(entries);
+        }
+    }
+    let font_provenance = aggregate_document_fonts(&all_audits);
+    let fonts: Vec<String> = if !font_provenance.is_empty() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        font_provenance
+            .iter()
+            .filter(|fp| seen.insert(fp.display_name.as_str()))
+            .map(|fp| fp.display_name.clone())
+            .take(6)
+            .collect()
+    } else {
+        serde_json::from_str::<Vec<Option<String>>>(fonts_json)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .take(6)
+            .collect()
+    };
 
     Ok(DocumentSummary {
         id: r.get(0)?,
@@ -1338,6 +1363,7 @@ fn row_to_document_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSu
         bs_dates,
         tags,
         fonts,
+        font_provenance,
         notes: r.get(9)?,
         total_blocks: r.get::<_, i64>(12)? as usize,
         verified_blocks: r.get::<_, i64>(13)? as usize,
@@ -1353,7 +1379,8 @@ fn get_document_summary_conn(conn: &Connection, doc_id: &str) -> Result<Option<D
              d.status, d.bs_dates_json, d.tags_json, d.notes, d.created_at, d.updated_at,
              COUNT(b.id) AS total_blocks,
              COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
-             json_group_array(DISTINCT b.font_name) AS fonts_json
+             json_group_array(DISTINCT b.font_name) AS fonts_json,
+             (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
          FROM documents d
          LEFT JOIN pages p ON p.document_id = d.id
          LEFT JOIN blocks b ON b.page_id = p.id
@@ -1611,5 +1638,168 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].block_id, *blk0_id);
         assert!(hits[0].bbox.is_some());
+    }
+
+    #[test]
+    fn list_and_summary_aggregate_exact_font_provenance_across_pages() {
+        use akshar_pdf::{ExtractedBlock, ExtractedDocument, ExtractedPage};
+        use akshar_types::{CmapHealth, ConfidenceReport, FontEncodingKind, FontResolutionTier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("prov.sqlite")).unwrap();
+
+        let mk_block = |order: usize, font_name: &str, resolved: LegacyFont, text: &str| ExtractedBlock {
+            block_order: order,
+            bbox: BBox::clamped(0.1, 0.1 + order as f32 * 0.05, 0.9, 0.14 + order as f32 * 0.05),
+            raw_text: text.to_string(),
+            font_name: font_name.to_string(),
+            font_fingerprint: format!("fp-{font_name}"),
+            resolved_font: resolved,
+            resolution_tier: FontResolutionTier::FontNameMatch,
+            transcoded_text: text.to_string(),
+            confidence: ConfidenceReport::perfect(),
+            style: BlockStyle::default(),
+        };
+
+        let extracted = ExtractedDocument {
+            page_count: 2,
+            pages: vec![
+                ExtractedPage {
+                    page_number: 1,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    extraction_mode: "unicode_cmap_repaired".to_string(),
+                    font_audit: vec![
+                        FontAuditEntry {
+                            raw_font_name: "ABCDEE+Kalimati".to_string(),
+                            font_fingerprint: "fp-kal".to_string(),
+                            resolved_font: LegacyFont::Unicode,
+                            tier: FontResolutionTier::FontNameMatch,
+                            span_count: 50,
+                            cmap_health: CmapHealth::Ok,
+                            recovered_cid_count: 0,
+                            unresolved_cid_count: 0,
+                        },
+                        FontAuditEntry {
+                            raw_font_name: "BCDEFG+Preeti".to_string(),
+                            font_fingerprint: "fp-preeti".to_string(),
+                            resolved_font: LegacyFont::Preeti,
+                            tier: FontResolutionTier::FontNameMatch,
+                            span_count: 25,
+                            cmap_health: CmapHealth::Ok,
+                            recovered_cid_count: 0,
+                            unresolved_cid_count: 0,
+                        },
+                    ],
+                    raw_spans: Vec::new(),
+                    blocks: vec![
+                        mk_block(0, "ABCDEE+Kalimati", LegacyFont::Unicode, "नेपाल सरकार"),
+                        mk_block(1, "BCDEFG+Preeti", LegacyFont::Preeti, "नेपाल राजपत्र"),
+                    ],
+                },
+                ExtractedPage {
+                    page_number: 2,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    extraction_mode: "unicode_cmap_repaired".to_string(),
+                    font_audit: vec![
+                        FontAuditEntry {
+                            raw_font_name: "XYZUVW+Kalimati".to_string(),
+                            font_fingerprint: "fp-kal".to_string(),
+                            resolved_font: LegacyFont::Unicode,
+                            tier: FontResolutionTier::FontNameMatch,
+                            span_count: 40,
+                            cmap_health: CmapHealth::PartialToUnicodeRepaired,
+                            recovered_cid_count: 9,
+                            unresolved_cid_count: 0,
+                        },
+                        FontAuditEntry {
+                            raw_font_name: "TimesNewRomanPSMT".to_string(),
+                            font_fingerprint: "fp-tnr".to_string(),
+                            resolved_font: LegacyFont::Latin,
+                            tier: FontResolutionTier::PreservedLatin,
+                            span_count: 10,
+                            cmap_health: CmapHealth::Ok,
+                            recovered_cid_count: 0,
+                            unresolved_cid_count: 0,
+                        },
+                    ],
+                    raw_spans: Vec::new(),
+                    blocks: vec![mk_block(0, "XYZUVW+Kalimati", LegacyFont::Unicode, "आर्थिक ऐन")],
+                },
+            ],
+            bs_dates: Vec::new(),
+        };
+
+        let inserted = db
+            .insert_extracted_document(
+                "mixed_fonts.pdf",
+                "sha-mixed",
+                DomainTag::Rajpatra,
+                false,
+                "/tmp/mixed_fonts.pdf",
+                &extracted,
+            )
+            .unwrap();
+
+        assert_eq!(inserted.fonts, vec!["Kalimati", "Preeti", "TimesNewRomanPSMT"]);
+        assert_eq!(inserted.font_provenance.len(), 3);
+        assert_eq!(inserted.font_provenance[0].display_name, "Kalimati");
+        assert_eq!(inserted.font_provenance[0].encoding, FontEncodingKind::Unicode);
+        assert_eq!(inserted.font_provenance[0].span_count, 90);
+        assert_eq!(
+            inserted.font_provenance[0].cmap_health,
+            CmapHealth::PartialToUnicodeRepaired
+        );
+        assert_eq!(inserted.font_provenance[0].recovered_cid_count, 9);
+        assert_eq!(
+            inserted.font_provenance[0].provenance_tag(),
+            "Unicode · CMap repaired"
+        );
+
+        assert_eq!(inserted.font_provenance[1].display_name, "Preeti");
+        assert_eq!(
+            inserted.font_provenance[1].encoding,
+            FontEncodingKind::LegacyAscii
+        );
+        assert_eq!(inserted.font_provenance[1].provenance_tag(), "ASCII");
+
+        assert_eq!(inserted.font_provenance[2].display_name, "TimesNewRomanPSMT");
+        assert_eq!(inserted.font_provenance[2].encoding, FontEncodingKind::Latin);
+        assert_eq!(inserted.font_provenance[2].provenance_tag(), "Latin");
+
+        // Verify list_documents and get_document_detail return identical provenance
+        let listed = db.list_documents(None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].font_provenance, inserted.font_provenance);
+
+        let detail = db.get_document_detail(&inserted.id).unwrap().unwrap();
+        assert_eq!(detail.document.font_provenance, inserted.font_provenance);
+        assert_eq!(detail.pages[0].page.font_audit.len(), 2);
+        assert_eq!(detail.pages[1].page.font_audit.len(), 2);
+    }
+
+    #[test]
+    fn document_summary_deserializes_legacy_json_without_font_provenance() {
+        let legacy_json = serde_json::json!({
+            "id": "doc-legacy",
+            "filename": "old.pdf",
+            "sha256": "deadbeef",
+            "domain_tag": "private",
+            "is_gold_honeypot_doc": false,
+            "page_count": 1,
+            "status": "ingested",
+            "bs_dates": [],
+            "tags": [],
+            "fonts": ["Preeti", "Kalimati"],
+            "notes": "",
+            "total_blocks": 2,
+            "verified_blocks": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        let summary: DocumentSummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(summary.fonts, vec!["Preeti", "Kalimati"]);
+        assert!(summary.font_provenance.is_empty());
     }
 }

@@ -1,6 +1,8 @@
 use crate::api;
+use akshar_transcode::resolve_font;
 use akshar_types::{
-    AppConfigDto, DocumentSummary, DomainTag, SearchHitDto, UpdateDocumentMetaRequest,
+    AppConfigDto, CmapHealth, DocumentFontInfo, DocumentSummary, DomainTag, FontEncodingKind,
+    SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -739,10 +741,85 @@ fn DocumentRow(
             </td>
 
             <td>
-                <div class="row" style="gap: 0.25rem;">
-                    {doc.fonts.iter().take(3).map(|f| view! {
-                        <span class="badge">{f.clone()}</span>
-                    }).collect_view()}
+                <div class="row" style="gap: 0.28rem; flex-wrap: wrap;" data-testid="doc-fonts-cell">
+                    {
+                        let font_items: Vec<DocumentFontInfo> = if !doc.font_provenance.is_empty() {
+                            doc.font_provenance.clone()
+                        } else {
+                            doc.fonts
+                                .iter()
+                                .map(|raw| {
+                                    let res = resolve_font(raw, None, "", None);
+                                    let clean = clean_pdf_font_name(raw);
+                                    DocumentFontInfo {
+                                        display_name: if clean.is_empty() {
+                                            res.font.as_str().to_string()
+                                        } else {
+                                            clean.to_string()
+                                        },
+                                        raw_font_name: raw.clone(),
+                                        resolved_font: res.font,
+                                        encoding: res.font.encoding_kind(),
+                                        tier: res.tier,
+                                        cmap_health: CmapHealth::Ok,
+                                        span_count: 0,
+                                        recovered_cid_count: 0,
+                                        unresolved_cid_count: 0,
+                                    }
+                                })
+                                .collect()
+                        };
+                        let overflow_count = font_items.len().saturating_sub(3);
+                        let overflow_tip = if overflow_count > 0 {
+                            font_items
+                                .iter()
+                                .skip(3)
+                                .map(|f| format!("{} ({})", f.badge_name(), f.provenance_tag()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            String::new()
+                        };
+                        view! {
+                            {font_items.into_iter().take(3).map(|fi| {
+                                let cls = if fi.cmap_health == CmapHealth::UnresolvedCids {
+                                    "font-prov-badge font-prov-warn"
+                                } else {
+                                    match fi.encoding {
+                                        FontEncodingKind::Unicode => "font-prov-badge font-prov-unicode",
+                                        FontEncodingKind::LegacyAscii => "font-prov-badge font-prov-ascii",
+                                        FontEncodingKind::Latin => "font-prov-badge font-prov-latin",
+                                        FontEncodingKind::Unknown => "font-prov-badge font-prov-unknown",
+                                    }
+                                };
+                                let enc_attr = match fi.encoding {
+                                    FontEncodingKind::Unicode => "unicode",
+                                    FontEncodingKind::LegacyAscii => "legacy_ascii",
+                                    FontEncodingKind::Latin => "latin",
+                                    FontEncodingKind::Unknown => "unknown",
+                                };
+                                let name = fi.badge_name();
+                                let name_attr = name.clone();
+                                let tag = fi.provenance_tag();
+                                let tip = fi.tooltip();
+                                view! {
+                                    <span
+                                        class=cls
+                                        title=tip
+                                        data-testid="doc-font-badge"
+                                        data-font-name=name_attr
+                                        data-font-encoding=enc_attr
+                                    >
+                                        <span class="font-prov-name">{name}</span>
+                                        <span class="font-prov-tag">{tag}</span>
+                                    </span>
+                                }
+                            }).collect_view()}
+                            {(overflow_count > 0).then(|| view! {
+                                <span class="badge" title=overflow_tip>{format!("+{overflow_count}")}</span>
+                            })}
+                        }
+                    }
                 </div>
             </td>
 
