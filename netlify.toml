@@ -1,0 +1,38 @@
+# Netlify configuration for akshar static browser Wasm PR previews.
+#
+# Builds are handled exclusively by GitHub Actions (.github/workflows/netlify-preview.yml)
+# ONLY when a PR carries the `preview` label, uploading pre-built `target/static-dist`
+# via `actions-netlify` (0 Netlify build minutes consumed).
+# `ignore = "exit 0"` disables Netlify's own Git-triggered buildbot so pushes without
+# the `preview` label never consume Netlify build credits.
+
+[build]
+  publish = "target/static-dist"
+  ignore = "exit 0"
+
+# Proper MIME type and aggressive caching for content-hashed Wasm & static assets
+[[headers]]
+  for = "/*.wasm"
+  [headers.values]
+    Content-Type = "application/wasm"
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/fonts/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "SAMEORIGIN"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+
+# SPA client-side routing fallback (`/doc/:id`, `/scratchpad`, etc.)
+# `force = false` ensures real files (.wasm, .js, .css, .ttf, .svg) are served directly.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+  force = false

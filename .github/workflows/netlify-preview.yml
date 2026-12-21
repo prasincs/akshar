@@ -1,0 +1,154 @@
+name: Deploy Wasm Preview (Netlify)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: "netlify-preview-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
+# Required repository secret (Settings -> Secrets and variables -> Actions):
+#   NETLIFY_AUTH_TOKEN - Netlify personal access token
+# Optional repository secret:
+#   NETLIFY_SITE_ID    - Netlify site API ID (if omitted, auto-resolves or creates `prasincs-akshar-previews`)
+
+jobs:
+  build-and-deploy-preview:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Netlify credentials and resolve Site ID
+        id: check_creds
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            ALIAS="pr-${PR_NUMBER}"
+          else
+            ALIAS="$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//' | cut -c1-50)"
+          fi
+          echo "alias=${ALIAS:-preview}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$NETLIFY_AUTH_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Netlify PR Preview Skipped"
+              echo "Set \`NETLIFY_AUTH_TOKEN\` repository secret to enable automatic PR Wasm previews (fork PRs do not expose repository secrets)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SITE_ID="$NETLIFY_SITE_ID"
+          if [ -z "$SITE_ID" ]; then
+            TARGET_NAME="$(printf '%s-%s-previews' "$REPO_OWNER" "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
+            SITE_ID="$(curl -fsSL -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+              "https://api.netlify.com/api/v1/sites?filter=all&per_page=100" \
+              | jq -r --arg name "$TARGET_NAME" 'map(select(.name == $name or .name == "akshar-preview" or .name == "akshar-previews" or .name == "akshar")) | .[0].id // empty')"
+            if [ -z "$SITE_ID" ]; then
+              SITE_ID="$(curl -sS -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "{\"name\":\"${TARGET_NAME}\"}" \
+                "https://api.netlify.com/api/v1/sites" | jq -r '.id // empty')"
+            fi
+            if [ -z "$SITE_ID" ]; then
+              SITE_ID="$(curl -fsSL -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d '{}' \
+                "https://api.netlify.com/api/v1/sites" | jq -r '.id // empty')"
+            fi
+          fi
+
+          if [ -n "$SITE_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "site_id=${SITE_ID}" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Netlify PR Preview Skipped"
+              echo "Could not resolve or create a Netlify Site ID automatically. Set \`NETLIFY_SITE_ID\` repository secret."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_creds.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32)
+        if: steps.check_creds.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        if: steps.check_creds.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Trunk is installed
+        if: steps.check_creds.outputs.enabled == 'true'
+        env:
+          TRUNK_VERSION: "0.21.14"
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if command -v trunk >/dev/null 2>&1 && [ "$(trunk --version | awk '{print $2}')" = "$TRUNK_VERSION" ]; then
+            echo "Trunk $TRUNK_VERSION already installed: $(command -v trunk)"
+          else
+            echo "Installing Trunk $TRUNK_VERSION..."
+            curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin"
+          fi
+          trunk --version
+
+      - name: Build static Wasm bundle (root public URL for Netlify preview)
+        if: steps.check_creds.outputs.enabled == 'true'
+        run: |
+          cargo xtask build-static --public-url "/"
+          # Ensure SPA fallback works even on direct artifact deploys
+          printf '/* /index.html 200\n' > target/static-dist/_redirects
+          ls -lh target/static-dist/*.wasm
+          du -sh target/static-dist
+
+      - name: Deploy PR Preview to Netlify
+        if: steps.check_creds.outputs.enabled == 'true'
+        id: netlify
+        uses: nwtgck/actions-netlify@v4.0.0
+        with:
+          publish-dir: './target/static-dist'
+          netlify-config-path: './netlify.toml'
+          production-deploy: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          deploy-message: "PR #${{ github.event.pull_request.number || 'manual' }} preview (${{ github.sha }})"
+          alias: ${{ steps.check_creds.outputs.alias }}
+          enable-pull-request-comment: ${{ github.event_name == 'pull_request' }}
+          enable-commit-comment: false
+          enable-commit-status: true
+          overwrites-pull-request-comment: true
+          fails-without-credentials: false
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ steps.check_creds.outputs.site_id }}
+        timeout-minutes: 5
+
+      - name: Publish preview summary
+        if: steps.check_creds.outputs.enabled == 'true'
+        run: |
+          {
+            echo "### 🚀 Netlify Wasm Preview Deployed"
+            echo "- **Preview URL:** ${{ steps.netlify.outputs.deploy-url }}"
+            echo "- **Netlify Logs:** ${{ steps.netlify.outputs.logs }}"
+          } >> "$GITHUB_STEP_SUMMARY"
