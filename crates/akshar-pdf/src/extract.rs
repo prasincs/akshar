@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdf_extract::{MediaBox, OutputDev, OutputError, Transform};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Raw text span extracted from a PDF page before block grouping.
 #[derive(Debug, Clone)]
@@ -60,12 +60,20 @@ pub struct ExtractedDocument {
     pub bs_dates: Vec<BsDateMention>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimpleBaseEncoding {
+    WinAnsi,
+    MacRoman,
+    Standard,
+}
+
 #[derive(Debug, Clone)]
 struct PdfFontMeta {
     raw_base_font: String,
     fingerprint: String,
     is_type0_cid: bool,
-    is_mac_roman: bool,
+    base_encoding: SimpleBaseEncoding,
+    encoding_differences: HashMap<u8, String>,
     has_to_unicode: bool,
     to_unicode_map: HashMap<u16, String>,
     /// True when reliable PDF width metrics (`/W`+`/DW` for Type0, `/Widths`+`/FirstChar`
@@ -347,37 +355,42 @@ pub fn extract_document_from_bytes(
 
     for (&page_num_u32, &page_id) in &page_map {
         let page_number = page_num_u32 as usize;
-        let (llx, lly, width_pt, height_pt) = page_media_box(&doc, page_id);
-        let font_table = collect_page_fonts(&doc, page_id);
+        let page_geom = page_visual_box_and_rotation(&doc, page_id);
+        let width_pt = page_geom.vis_width;
+        let height_pt = page_geom.vis_height;
+        let page_resources = collect_page_resources(&doc, page_id);
 
-        // Extract exact per-font spans from lopdf content streams
+        // Extract exact per-font spans from lopdf content streams (including nested Form XObjects)
         let mut cmap_stats: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut all_page_fonts: Vec<PdfFontMeta> = page_resources.fonts.values().cloned().collect();
         let lopdf_entries = extract_lopdf_page_spans(
             &doc,
             page_id,
             page_number,
-            llx,
-            lly,
-            width_pt,
-            height_pt,
-            &font_table,
+            &page_geom,
+            &page_resources,
+            &mut all_page_fonts,
             &mut cmap_stats,
         );
 
-        // Decide whether to use lopdf spans directly or merge with pdf-extract collector spans
-        // (for Type0/CIDFont PDFs like krilla-exported Unicode Devanagari PDFs).
-        let any_cid_to_unicode = font_table
-            .values()
+        // Decide whether to use lopdf spans directly or fall back to pdf-extract collector spans
+        // (for Type0/CIDFont PDFs with exotic CMaps, e.g. named /UseCMap streams).
+        let any_cid_to_unicode = all_page_fonts
+            .iter()
             .any(|f| f.is_type0_cid && f.has_to_unicode);
         let any_cid_repaired = cmap_stats.values().any(|&(rec, _)| rec > 0);
         let any_cid_unresolved = cmap_stats.values().any(|&(_, unres)| unres > 0);
-        let lopdf_has_unicode = lopdf_entries
-            .iter()
-            .any(|(s, _)| contains_devanagari(&s.raw_text));
-        let needs_collector = !lopdf_has_unicode
-            && !any_cid_repaired
-            && !any_cid_unresolved
-            && (any_cid_to_unicode || lopdf_entries.is_empty());
+        let (lopdf_healthy_chars, lopdf_fffd_chars, lopdf_dev_chars) =
+            spans_text_quality(lopdf_entries.iter().map(|(s, _)| s.raw_text.as_str()));
+        let lopdf_total_chars = lopdf_healthy_chars + lopdf_fffd_chars;
+        let lopdf_mostly_unresolved =
+            lopdf_total_chars > 0 && lopdf_fffd_chars * 2 >= lopdf_total_chars;
+        let lopdf_has_healthy_unicode = lopdf_dev_chars > 0 && !lopdf_mostly_unresolved;
+
+        let needs_collector = lopdf_entries.is_empty()
+            || (any_cid_to_unicode
+                && (lopdf_mostly_unresolved
+                    || (!lopdf_has_healthy_unicode && !any_cid_repaired && !any_cid_unresolved)));
         let collector_spans = if needs_collector {
             let c = collector.get_or_insert_with(|| {
                 let mut dev = SpanCollectorDev::new();
@@ -391,73 +404,93 @@ pub fn extract_document_from_bytes(
             None
         };
 
-        let span_entries: Vec<(RawSpan, SpanGapHint)> =
-            if lopdf_has_unicode || any_cid_repaired || any_cid_unresolved {
-                lopdf_entries
-        } else if any_cid_to_unicode
-            && collector_spans.is_some_and(|cs| {
-                cs.iter().any(|s| contains_devanagari(&s.text) || !s.text.trim().is_empty())
+        let collector_better_than_unresolved = if lopdf_mostly_unresolved {
+            collector_spans.is_some_and(|cs| {
+                let (c_healthy, c_fffd, _) =
+                    spans_text_quality(cs.iter().map(|s| s.text.as_str()));
+                c_healthy > lopdf_healthy_chars && c_fffd < lopdf_fffd_chars
             })
-        {
-            // Pair pdf-extract's decoded Unicode spans with the page's primary font metadata
-            let primary_font = font_table
-                .values()
-                .find(|f| f.is_type0_cid)
-                .or_else(|| font_table.values().next());
-            let (fname, ffp) = primary_font
-                .map(|f| (f.raw_base_font.clone(), f.fingerprint.clone()))
-                .unwrap_or_else(|| ("Unicode".to_string(), String::new()));
-
-            collector_spans
-                .unwrap()
-                .iter()
-                .map(|cs| {
-                    (
-                        RawSpan {
-                            page_number,
-                            bbox: cs.bbox,
-                            raw_font_name: fname.clone(),
-                            font_fingerprint: ffp.clone(),
-                            font_size: cs.font_size,
-                            raw_text: cs.text.clone(),
-                            is_faux_bold: false,
-                        },
-                        SpanGapHint::default(),
-                    )
-                })
-                .collect()
-        } else if !lopdf_entries.is_empty() {
-            lopdf_entries
-        } else if let Some(cs) = collector_spans {
-            let primary_font = font_table.values().next();
-            let (fname, ffp) = primary_font
-                .map(|f| (f.raw_base_font.clone(), f.fingerprint.clone()))
-                .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
-            cs.iter()
-                .map(|s| {
-                    (
-                        RawSpan {
-                            page_number,
-                            bbox: s.bbox,
-                            raw_font_name: fname.clone(),
-                            font_fingerprint: ffp.clone(),
-                            font_size: s.font_size,
-                            raw_text: s.text.clone(),
-                            is_faux_bold: false,
-                        },
-                        SpanGapHint::default(),
-                    )
-                })
-                .collect()
         } else {
-            Vec::new()
+            false
         };
+
+        let mut used_collector = false;
+        let mut span_entries: Vec<(RawSpan, SpanGapHint)> =
+            if !lopdf_mostly_unresolved
+                && (lopdf_has_healthy_unicode || any_cid_repaired || any_cid_unresolved)
+            {
+                lopdf_entries
+            } else if collector_better_than_unresolved
+                || (!lopdf_mostly_unresolved
+                    && any_cid_to_unicode
+                    && collector_spans.is_some_and(|cs| {
+                        cs.iter()
+                            .any(|s| contains_devanagari(&s.text) || !s.text.trim().is_empty())
+                    }))
+            {
+                used_collector = true;
+                // Pair pdf-extract's decoded Unicode spans with the page's primary font metadata
+                let primary_font = all_page_fonts
+                    .iter()
+                    .find(|f| f.is_type0_cid)
+                    .or_else(|| all_page_fonts.first());
+                let (fname, ffp) = primary_font
+                    .map(|f| (f.raw_base_font.clone(), f.fingerprint.clone()))
+                    .unwrap_or_else(|| ("Unicode".to_string(), String::new()));
+
+                collector_spans
+                    .unwrap()
+                    .iter()
+                    .map(|cs| {
+                        (
+                            RawSpan {
+                                page_number,
+                                bbox: remap_collector_bbox(cs.bbox, &page_geom),
+                                raw_font_name: fname.clone(),
+                                font_fingerprint: ffp.clone(),
+                                font_size: cs.font_size,
+                                raw_text: cs.text.clone(),
+                                is_faux_bold: false,
+                            },
+                            SpanGapHint::default(),
+                        )
+                    })
+                    .collect()
+            } else if !lopdf_entries.is_empty() {
+                lopdf_entries
+            } else if let Some(cs) = collector_spans {
+                used_collector = true;
+                let primary_font = all_page_fonts.first();
+                let (fname, ffp) = primary_font
+                    .map(|f| (f.raw_base_font.clone(), f.fingerprint.clone()))
+                    .unwrap_or_else(|| ("Unknown".to_string(), String::new()));
+                cs.iter()
+                    .map(|s| {
+                        (
+                            RawSpan {
+                                page_number,
+                                bbox: remap_collector_bbox(s.bbox, &page_geom),
+                                raw_font_name: fname.clone(),
+                                font_fingerprint: ffp.clone(),
+                                font_size: s.font_size,
+                                raw_text: s.text.clone(),
+                                is_faux_bold: false,
+                            },
+                            SpanGapHint::default(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        deduplicate_overprint_spans(&mut span_entries, width_pt, height_pt);
 
         let raw_spans: Vec<RawSpan> = span_entries.iter().map(|(s, _)| s.clone()).collect();
 
         let extraction_mode = if raw_spans.is_empty() {
             "scanned_image".to_string()
-        } else if any_cid_repaired || any_cid_unresolved {
+        } else if !used_collector && (any_cid_repaired || any_cid_unresolved) {
             "unicode_cmap_repaired".to_string()
         } else if any_cid_to_unicode {
             "unicode_cmap".to_string()
@@ -466,8 +499,8 @@ pub fn extract_document_from_bytes(
         };
 
         // Map (raw_base_font, fingerprint) -> CmapHealth for font_audit telemetry
-        let font_repair_meta: HashMap<(String, String), &Type0CmapRepair> = font_table
-            .values()
+        let font_repair_meta: HashMap<(String, String), &Type0CmapRepair> = all_page_fonts
+            .iter()
             .filter_map(|f| {
                 f.cmap_repair
                     .as_ref()
@@ -544,6 +577,107 @@ pub fn extract_document_from_bytes(
     })
 }
 
+/// Count `(healthy_non_ws_chars, fffd_chars, devanagari_chars)` across span texts.
+fn spans_text_quality<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize, usize) {
+    let mut healthy = 0usize;
+    let mut fffd = 0usize;
+    let mut devanagari = 0usize;
+    for t in texts {
+        for ch in t.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == '\u{FFFD}' || ch == '\u{0000}' {
+                fffd += 1;
+            } else {
+                healthy += 1;
+                if ('\u{0900}'..='\u{097F}').contains(&ch) {
+                    devanagari += 1;
+                }
+            }
+        }
+    }
+    (healthy, fffd, devanagari)
+}
+
+/// Deduplicate overprint faux-bold duplicate draws (`|dx| < 1.5pt` AND `|dy| < 1.5pt` with
+/// identical trimmed text on the same visual line) while marking `is_faux_bold = true` on the
+/// surviving span so double-struck bold text is never duplicated.
+fn deduplicate_overprint_spans(
+    entries: &mut Vec<(RawSpan, SpanGapHint)>,
+    page_width: f32,
+    page_height: f32,
+) {
+    if entries.len() < 2 {
+        return;
+    }
+
+    let mut kept: Vec<(RawSpan, SpanGapHint)> = Vec::with_capacity(entries.len());
+    // Spatial bucket by y0 (2pt buckets) so duplicate checks stay O(N) on large pages.
+    let mut y_buckets: HashMap<i32, Vec<usize>> = HashMap::new();
+
+    for (span, hint) in entries.drain(..) {
+        let trimmed = span.raw_text.trim();
+        let yb = ((span.bbox.y0 * page_height) / 2.0).floor() as i32;
+        let mut matched_idx: Option<usize> = None;
+
+        if !trimmed.is_empty() {
+            let multi_char = trimmed.chars().count() > 1;
+            'search: for bucket_key in (yb - 1)..=(yb + 1) {
+                if let Some(indices) = y_buckets.get(&bucket_key) {
+                    for &k_idx in indices {
+                        let existing = &kept[k_idx].0;
+                        if existing.raw_text.trim() != trimmed {
+                            continue;
+                        }
+                        let dy_pt = (span.bbox.y0 - existing.bbox.y0).abs() * page_height;
+                        if dy_pt >= 1.5 {
+                            continue;
+                        }
+                        let fs_diff = (span.font_size - existing.font_size).abs();
+                        let max_fs = span.font_size.max(existing.font_size);
+                        if fs_diff > max_fs * 0.25 + 0.5 {
+                            continue;
+                        }
+                        let existing_w_pt =
+                            (existing.bbox.x1 - existing.bbox.x0).abs() * page_width;
+                        let max_dx = if multi_char {
+                            1.5
+                        } else {
+                            // For single-character spans, avoid falsely colliding adjacent
+                            // narrow glyphs (like `".."` at small sizes) that do not overlap.
+                            1.5f32.min((existing_w_pt * 0.5).max(0.6))
+                        };
+                        let dx_pt = (span.bbox.x0 - existing.bbox.x0).abs() * page_width;
+                        if dx_pt < max_dx {
+                            matched_idx = Some(k_idx);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(k_idx) = matched_idx {
+            let (ref mut surviving, ref mut surviving_hint) = kept[k_idx];
+            surviving.is_faux_bold = true;
+            surviving.bbox.x0 = surviving.bbox.x0.min(span.bbox.x0);
+            surviving.bbox.y0 = surviving.bbox.y0.min(span.bbox.y0);
+            surviving.bbox.x1 = surviving.bbox.x1.max(span.bbox.x1);
+            surviving.bbox.y1 = surviving.bbox.y1.max(span.bbox.y1);
+            if !surviving_hint.exact_width && hint.exact_width {
+                *surviving_hint = hint;
+            }
+        } else {
+            let new_idx = kept.len();
+            kept.push((span, hint));
+            y_buckets.entry(yb).or_default().push(new_idx);
+        }
+    }
+
+    *entries = kept;
+}
+
 /// Group spans sitting on the same visual line into logical blocks while preserving
 /// exact normalized `[x0, y0, x1, y1]` bounds and per-span transcoded output.
 fn group_spans_into_blocks(
@@ -564,33 +698,111 @@ fn group_spans_into_blocks(
         ba.y0.total_cmp(&bb.y0).then_with(|| ba.x0.total_cmp(&bb.x0))
     });
 
-    let mut line_buckets: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut line_buckets: Vec<(f32, f32, Vec<usize>)> = Vec::new();
     for idx in y_sorted {
-        let y0 = spans[idx].0.bbox.y0;
-        if let Some((anchor_y, bucket)) = line_buckets.last_mut()
-            && (y0 - *anchor_y).abs() < 0.014
-        {
-            bucket.push(idx);
-            continue;
+        let sp = &spans[idx].0;
+        let y0 = sp.bbox.y0;
+        if let Some((anchor_y, anchor_fs, bucket)) = line_buckets.last_mut() {
+            let eff_fs = sp.font_size.max(*anchor_fs).max(6.0);
+            let y_tol = ((eff_fs * 0.55) / page_height.max(1.0)).clamp(0.006, 0.014);
+            if (y0 - *anchor_y).abs() < y_tol {
+                *anchor_fs = (*anchor_fs).max(sp.font_size);
+                bucket.push(idx);
+                continue;
+            }
         }
-        line_buckets.push((y0, vec![idx]));
+        line_buckets.push((y0, sp.font_size, vec![idx]));
     }
 
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (_anchor_y, mut bucket) in line_buckets {
+    for (_, _, bucket) in &mut line_buckets {
         bucket.sort_by(|&a, &b| spans[a].0.bbox.x0.total_cmp(&spans[b].0.bbox.x0));
+    }
+
+    // Detect cross-row column stops (both left-aligned x0 and right-aligned numeric x1) so
+    // multi-column layouts (Rajpatra/NKP) and mixed-data financial tables split cleanly even
+    // when fonts omit explicit `/Widths` metrics.
+    let mut non_first_x0_by_line: Vec<Vec<f32>> = Vec::with_capacity(line_buckets.len());
+    let mut non_first_x1_by_line: Vec<Vec<f32>> = Vec::with_capacity(line_buckets.len());
+    for (_, _, bucket) in &line_buckets {
+        let mut xs0 = Vec::new();
+        let mut xs1 = Vec::new();
+        for &idx in bucket.iter().skip(1) {
+            xs0.push(spans[idx].0.bbox.x0 * page_width);
+            xs1.push(spans[idx].0.bbox.x1 * page_width);
+        }
+        non_first_x0_by_line.push(xs0);
+        non_first_x1_by_line.push(xs1);
+    }
+
+    let is_aligned_column_stop = |line_idx: usize, x0_pt: f32, x1_pt: f32| -> bool {
+        for other_line in 0..non_first_x0_by_line.len() {
+            if other_line == line_idx {
+                continue;
+            }
+            if non_first_x0_by_line[other_line]
+                .iter()
+                .any(|&ox0| (ox0 - x0_pt).abs() <= 10.0)
+                || non_first_x1_by_line[other_line]
+                    .iter()
+                    .any(|&ox1| (ox1 - x1_pt).abs() <= 10.0)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (line_idx, (_anchor_y, _anchor_fs, bucket)) in line_buckets.into_iter().enumerate() {
+        // Count wide gaps within this row to identify single-row multi-column tables (3+ columns).
+        let mut wide_gaps_on_row = 0usize;
+        let mut row_max_x1: Option<f32> = None;
+        for (pos, &idx) in bucket.iter().enumerate() {
+            let sp = &spans[idx].0;
+            if pos > 0
+                && let Some(prev_max_x1) = row_max_x1
+            {
+                let prev_sp = &spans[bucket[pos - 1]].0;
+                let eff_fs = prev_sp.font_size.max(sp.font_size).max(6.0);
+                let gap_pt = (sp.bbox.x0 - prev_max_x1) * page_width;
+                if gap_pt >= (2.5 * eff_fs).clamp(18.0, 36.0) {
+                    wide_gaps_on_row += 1;
+                }
+            }
+            row_max_x1 = Some(row_max_x1.map_or(sp.bbox.x1, |mx| mx.max(sp.bbox.x1)));
+        }
+        let is_multi_cell_row = wide_gaps_on_row >= 2;
+
+        let mut cur_group_max_x1: f32 = 0.0;
+        let mut cur_line_started = false;
         for idx in bucket {
-            let bbox = spans[idx].0.bbox;
-            if let Some(last_group) = groups.last_mut() {
-                let prev = &spans[*last_group.last().unwrap()].0;
-                let same_line = (bbox.y0 - prev.bbox.y0).abs() < 0.014;
-                let horiz_gap = bbox.x0 - prev.bbox.x1;
-                if same_line && horiz_gap < 0.25 {
+            let sp = &spans[idx].0;
+            let bbox = sp.bbox;
+            if cur_line_started && let Some(last_group) = groups.last_mut() {
+                let prev_idx = *last_group.last().unwrap();
+                let prev = &spans[prev_idx].0;
+                let prev_hint = spans[prev_idx].4;
+                let eff_fs = prev.font_size.max(sp.font_size).max(6.0);
+                let horiz_gap_pt = (bbox.x0 - cur_group_max_x1) * page_width;
+                let col_break_pt = if prev_hint.exact_width
+                    || is_multi_cell_row
+                    || is_aligned_column_stop(line_idx, bbox.x0 * page_width, bbox.x1 * page_width)
+                {
+                    (3.0 * eff_fs).clamp(22.0, 48.0)
+                } else {
+                    // Isolated 2-span line without font `/Widths` metrics: allow extra slack for
+                    // fallback width underestimation while still splitting wide column gutters.
+                    (5.5 * eff_fs).clamp(60.0, 96.0)
+                };
+                if horiz_gap_pt < col_break_pt {
                     last_group.push(idx);
+                    cur_group_max_x1 = cur_group_max_x1.max(bbox.x1);
                     continue;
                 }
             }
             groups.push(vec![idx]);
+            cur_group_max_x1 = bbox.x1;
+            cur_line_started = true;
         }
     }
 
@@ -642,7 +854,17 @@ fn group_spans_into_blocks(
                 } else {
                     gap > 0.015
                 };
-                let needs_space = geometric_space || prev_sp.raw_font_name != sp.raw_font_name;
+                // Gate font-switch spacing on a positive visual gap so mid-word subset or
+                // fallback font switches never split a single Devanagari word in two.
+                let eff_fs = prev_sp.font_size.max(sp.font_size).max(6.0);
+                let font_switch_space = if prev_sp.raw_font_name != sp.raw_font_name {
+                    let same_family = strip_subset_prefix(&prev_sp.raw_font_name)
+                        == strip_subset_prefix(&sp.raw_font_name);
+                    !same_family && gap_pt > (eff_fs * 0.12).max(1.0)
+                } else {
+                    false
+                };
+                let needs_space = geometric_space || font_switch_space;
                 if needs_space && !raw_text.ends_with(' ') && !sp.raw_text.starts_with(' ') {
                     raw_text.push(' ');
                 }
@@ -755,12 +977,137 @@ fn group_spans_into_blocks(
     blocks
 }
 
-fn page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32) {
+#[derive(Debug, Clone, Copy)]
+struct PageGeometry {
+    crop_llx: f32,
+    crop_lly: f32,
+    base_width: f32,
+    base_height: f32,
+    media_llx: f32,
+    media_lly: f32,
+    media_width: f32,
+    media_height: f32,
+    rotate: u16,
+    vis_width: f32,
+    vis_height: f32,
+}
+
+impl PageGeometry {
+    /// Map a PDF user-space point `(x_user, y_user)` into top-left Y-down visual coordinates
+    /// `[0..vis_width, 0..vis_height]` matching `hayro`'s `initial_transform(true)`.
+    fn user_to_visual(&self, x_user: f32, y_user: f32) -> (f32, f32) {
+        let u = x_user - self.crop_llx;
+        let v = y_user - self.crop_lly;
+        match self.rotate {
+            90 => (v, u),
+            180 => (self.base_width - u, v),
+            270 => (self.base_height - v, self.base_width - u),
+            _ => (u, self.base_height - v),
+        }
+    }
+
+    fn user_to_norm(&self, x_user: f32, y_user: f32) -> (f32, f32) {
+        let (vx, vy) = self.user_to_visual(x_user, y_user);
+        (vx / self.vis_width, vy / self.vis_height)
+    }
+
+    /// Project a text-space rectangle `[tx0..tx1, ty0..ty1]` through `combined = mul_matrix(tm, ctm)`
+    /// into clamped top-left `[0..=1, 0..=1]` visual page coordinates.
+    fn text_rect_to_bbox(
+        &self,
+        combined: [f32; 6],
+        tx0: f32,
+        ty0: f32,
+        tx1: f32,
+        ty1: f32,
+    ) -> BBox {
+        let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)];
+        let mut nx0 = f32::MAX;
+        let mut ny0 = f32::MAX;
+        let mut nx1 = f32::MIN;
+        let mut ny1 = f32::MIN;
+        for (tx, ty) in corners {
+            let ux = tx * combined[0] + ty * combined[2] + combined[4];
+            let uy = tx * combined[1] + ty * combined[3] + combined[5];
+            let (nx, ny) = self.user_to_norm(ux, uy);
+            nx0 = nx0.min(nx);
+            ny0 = ny0.min(ny);
+            nx1 = nx1.max(nx);
+            ny1 = ny1.max(ny);
+        }
+        BBox::clamped(nx0, ny0, nx1, ny1)
+    }
+}
+
+fn remap_collector_bbox(bbox: BBox, geom: &PageGeometry) -> BBox {
+    if geom.rotate == 0
+        && (geom.crop_llx - geom.media_llx).abs() < 1e-3
+        && (geom.crop_lly - geom.media_lly).abs() < 1e-3
+        && (geom.base_width - geom.media_width).abs() < 1e-3
+        && (geom.base_height - geom.media_height).abs() < 1e-3
+    {
+        return bbox;
+    }
+    let ux0 = geom.media_llx + bbox.x0 * geom.media_width;
+    let ux1 = geom.media_llx + bbox.x1 * geom.media_width;
+    let uy_top = geom.media_lly + (1.0 - bbox.y0) * geom.media_height;
+    let uy_bot = geom.media_lly + (1.0 - bbox.y1) * geom.media_height;
+    let corners = [(ux0, uy_bot), (ux1, uy_bot), (ux0, uy_top), (ux1, uy_top)];
+    let mut nx0 = f32::MAX;
+    let mut ny0 = f32::MAX;
+    let mut nx1 = f32::MIN;
+    let mut ny1 = f32::MIN;
+    for (ux, uy) in corners {
+        let (nx, ny) = geom.user_to_norm(ux, uy);
+        nx0 = nx0.min(nx);
+        ny0 = ny0.min(ny);
+        nx1 = nx1.max(nx);
+        ny1 = ny1.max(ny);
+    }
+    BBox::clamped(nx0, ny0, nx1, ny1)
+}
+
+/// Resolve inheritable `/MediaBox`, `/CropBox` (intersected with `/MediaBox`), and `/Rotate`
+/// (`0 | 90 | 180 | 270`, normalized modulo 360) by walking the `/Pages` `/Parent` chain.
+fn page_visual_box_and_rotation(doc: &Document, page_id: ObjectId) -> PageGeometry {
+    let mut media_box: Option<(f32, f32, f32, f32)> = None;
+    let mut crop_box: Option<(f32, f32, f32, f32)> = None;
+    let mut rotate_opt: Option<u16> = None;
+
     let mut current_id = Some(page_id);
+    let mut visited: HashSet<ObjectId> = HashSet::new();
     while let Some(id) = current_id {
+        if !visited.insert(id) || visited.len() > 64 {
+            break;
+        }
         if let Ok(Object::Dictionary(dict)) = doc.get_object(id) {
-            if let Some(mb) = extract_rect_from_dict(doc, dict, b"MediaBox") {
-                return mb;
+            if media_box.is_none() {
+                media_box = extract_rect_corners(doc, dict, b"MediaBox");
+            }
+            if crop_box.is_none() {
+                crop_box = extract_rect_corners(doc, dict, b"CropBox");
+            }
+            if rotate_opt.is_none()
+                && let Some(raw_rot) = dict
+                    .get(b"Rotate")
+                    .ok()
+                    .and_then(|o| deref_obj(doc, o))
+                    .and_then(|o| match o {
+                        Object::Integer(i) => Some(*i),
+                        Object::Real(f) => Some(*f as i64),
+                        _ => None,
+                    })
+            {
+                let norm = match raw_rot.rem_euclid(360) {
+                    90 => 90,
+                    180 => 180,
+                    270 => 270,
+                    _ => 0,
+                };
+                rotate_opt = Some(norm);
+            }
+            if media_box.is_some() && crop_box.is_some() && rotate_opt.is_some() {
+                break;
             }
             current_id = dict
                 .get(b"Parent")
@@ -770,10 +1117,50 @@ fn page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32) {
             break;
         }
     }
-    (0.0, 0.0, 612.0, 792.0)
+
+    let (m_llx, m_lly, m_urx, m_ury) = media_box.unwrap_or((0.0, 0.0, 612.0, 792.0));
+    let media_width = (m_urx - m_llx).abs().max(1.0);
+    let media_height = (m_ury - m_lly).abs().max(1.0);
+
+    let (c_llx, c_lly, c_urx, c_ury) = if let Some((cx0, cy0, cx1, cy1)) = crop_box {
+        let ix0 = cx0.max(m_llx);
+        let iy0 = cy0.max(m_lly);
+        let ix1 = cx1.min(m_urx);
+        let iy1 = cy1.min(m_ury);
+        if ix1 - ix0 > 1e-3 && iy1 - iy0 > 1e-3 {
+            (ix0, iy0, ix1, iy1)
+        } else {
+            (m_llx, m_lly, m_urx, m_ury)
+        }
+    } else {
+        (m_llx, m_lly, m_urx, m_ury)
+    };
+
+    let base_width = (c_urx - c_llx).abs().max(1.0);
+    let base_height = (c_ury - c_lly).abs().max(1.0);
+    let rotate = rotate_opt.unwrap_or(0);
+    let (vis_width, vis_height) = if rotate == 90 || rotate == 270 {
+        (base_height, base_width)
+    } else {
+        (base_width, base_height)
+    };
+
+    PageGeometry {
+        crop_llx: c_llx,
+        crop_lly: c_lly,
+        base_width,
+        base_height,
+        media_llx: m_llx,
+        media_lly: m_lly,
+        media_width,
+        media_height,
+        rotate,
+        vis_width,
+        vis_height,
+    }
 }
 
-fn extract_rect_from_dict(
+fn extract_rect_corners(
     doc: &Document,
     dict: &Dictionary,
     key: &[u8],
@@ -783,29 +1170,88 @@ fn extract_rect_from_dict(
     if arr.len() < 4 {
         return None;
     }
-    let llx = obj_as_f32(&arr[0])?;
-    let lly = obj_as_f32(&arr[1])?;
-    let urx = obj_as_f32(&arr[2])?;
-    let ury = obj_as_f32(&arr[3])?;
-    Some((llx, lly, (urx - llx).abs().max(1.0), (ury - lly).abs().max(1.0)))
+    let x0 = deref_obj(doc, &arr[0]).and_then(obj_as_f32)?;
+    let y0 = deref_obj(doc, &arr[1]).and_then(obj_as_f32)?;
+    let x1 = deref_obj(doc, &arr[2]).and_then(obj_as_f32)?;
+    let y1 = deref_obj(doc, &arr[3]).and_then(obj_as_f32)?;
+    Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
 }
 
-fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfFontMeta> {
-    let mut fonts = HashMap::new();
-    let Ok(page_dict) = doc.get_dictionary(page_id) else {
-        return fonts;
-    };
-    let Some(res_obj) = page_dict.get(b"Resources").ok().and_then(|o| deref_obj(doc, o)) else {
-        return fonts;
-    };
-    let Ok(res_dict) = res_obj.as_dict() else {
-        return fonts;
-    };
-    let Some(font_obj) = res_dict.get(b"Font").ok().and_then(|o| deref_obj(doc, o)) else {
-        return fonts;
-    };
-    let Ok(font_dict) = font_obj.as_dict() else {
-        return fonts;
+#[derive(Debug, Clone)]
+struct ResourceScope<'a> {
+    fonts: HashMap<String, PdfFontMeta>,
+    xobjects: HashMap<String, &'a Object>,
+}
+
+impl<'a> ResourceScope<'a> {
+    fn new() -> Self {
+        Self {
+            fonts: HashMap::new(),
+            xobjects: HashMap::new(),
+        }
+    }
+}
+
+/// Collect inheritable `/Resources` (`/Font` and `/XObject`) by walking the `/Pages` `/Parent`
+/// chain so ancestor resources are inherited and child page entries override parent entries.
+fn collect_page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> ResourceScope<'a> {
+    let mut resource_dicts: Vec<&'a Dictionary> = Vec::new();
+    let mut current_id = Some(page_id);
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+
+    while let Some(id) = current_id {
+        if !visited.insert(id) || visited.len() > 64 {
+            break;
+        }
+        let Ok(Object::Dictionary(dict)) = doc.get_object(id) else {
+            break;
+        };
+        if let Some(res_dict) = dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(|o| o.as_dict().ok())
+        {
+            resource_dicts.push(res_dict);
+        }
+        current_id = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok());
+    }
+
+    let mut scope = ResourceScope::new();
+    // Apply from root ancestor down to the page so child entries override parent entries.
+    for res_dict in resource_dicts.into_iter().rev() {
+        merge_resources_dict(doc, res_dict, &mut scope);
+    }
+    scope
+}
+
+fn merge_resources_dict<'a>(
+    doc: &'a Document,
+    res_dict: &'a Dictionary,
+    scope: &mut ResourceScope<'a>,
+) {
+    if let Some(xobj_dict) = res_dict
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_dict().ok())
+    {
+        for (name_bytes, val) in xobj_dict.iter() {
+            let resource_name = String::from_utf8_lossy(name_bytes).to_string();
+            scope.xobjects.insert(resource_name, val);
+        }
+    }
+
+    let Some(font_dict) = res_dict
+        .get(b"Font")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_dict().ok())
+    else {
+        return;
     };
 
     for (name_bytes, val) in font_dict.iter() {
@@ -816,164 +1262,224 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
         let Ok(fdict) = fobj.as_dict() else {
             continue;
         };
+        let meta = parse_font_meta(doc, &resource_name, fdict);
+        scope.fonts.insert(resource_name, meta);
+    }
+}
 
-        let subtype = fdict
-            .get(b"Subtype")
-            .ok()
-            .and_then(|o| o.as_name().ok())
-            .map(|n| String::from_utf8_lossy(n).to_string())
-            .unwrap_or_else(|| "Unknown".to_string());
+fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> PdfFontMeta {
+    let subtype = fdict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| String::from_utf8_lossy(n).to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
 
-        let base_font = fdict
-            .get(b"BaseFont")
-            .ok()
-            .and_then(|o| o.as_name().ok())
-            .map(|n| String::from_utf8_lossy(n).to_string())
-            .unwrap_or_else(|| resource_name.clone());
+    let base_font = fdict
+        .get(b"BaseFont")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| String::from_utf8_lossy(n).to_string())
+        .unwrap_or_else(|| resource_name.to_string());
 
-        let first_char = fdict.get(b"FirstChar").ok().and_then(|o| o.as_i64().ok());
-        let last_char = fdict.get(b"LastChar").ok().and_then(|o| o.as_i64().ok());
+    let first_char = fdict.get(b"FirstChar").ok().and_then(|o| o.as_i64().ok());
+    let last_char = fdict.get(b"LastChar").ok().and_then(|o| o.as_i64().ok());
 
-        let widths_obj = fdict
-            .get(b"Widths")
-            .ok()
-            .and_then(|o| deref_obj(doc, o))
-            .and_then(|o| o.as_array().ok());
+    let widths_obj = fdict
+        .get(b"Widths")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_array().ok());
 
-        let widths: Vec<i64> = widths_obj
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| match v {
-                        Object::Integer(i) => Some(*i),
-                        Object::Real(f) => Some(*f as i64),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    let widths: Vec<i64> = widths_obj
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Object::Integer(i) => Some(*i),
+                    Object::Real(f) => Some(*f as i64),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-        let simple_widths: Vec<f32> = widths_obj
-            .map(|arr| arr.iter().filter_map(obj_as_f32).collect())
-            .unwrap_or_default();
+    let simple_widths: Vec<f32> = widths_obj
+        .map(|arr| arr.iter().filter_map(obj_as_f32).collect())
+        .unwrap_or_default();
 
-        let missing_width = fdict
-            .get(b"FontDescriptor")
-            .ok()
-            .and_then(|o| deref_obj(doc, o))
-            .and_then(|o| o.as_dict().ok())
-            .and_then(|d| d.get(b"MissingWidth").ok())
-            .and_then(|o| deref_obj(doc, o))
-            .and_then(obj_as_f32)
-            .unwrap_or(0.0);
+    let missing_width = fdict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"MissingWidth").ok())
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(obj_as_f32)
+        .unwrap_or(0.0);
 
-        let has_to_unicode = fdict.has(b"ToUnicode");
-        let to_unicode_bytes = fdict
-            .get(b"ToUnicode")
-            .ok()
-            .and_then(|o| deref_obj(doc, o))
-            .and_then(|o| o.as_stream().ok())
-            .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()));
+    let has_to_unicode = fdict.has(b"ToUnicode");
+    let to_unicode_bytes = fdict
+        .get(b"ToUnicode")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_stream().ok())
+        .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()));
 
-        let to_unicode_sig = to_unicode_bytes.as_ref().map(|bytes| {
-            let sample = &bytes[..bytes.len().min(256)];
-            String::from_utf8_lossy(sample).to_string()
-        });
-        let to_unicode_map = to_unicode_bytes
-            .as_deref()
-            .map(parse_to_unicode_cmap)
-            .unwrap_or_default();
+    let to_unicode_sig = to_unicode_bytes.as_ref().map(|bytes| {
+        let sample = &bytes[..bytes.len().min(256)];
+        String::from_utf8_lossy(sample).to_string()
+    });
+    let to_unicode_map = to_unicode_bytes
+        .as_deref()
+        .map(parse_to_unicode_cmap)
+        .unwrap_or_default();
 
-        let clean_name = strip_subset_prefix(&base_font);
-        let fingerprint = compute_font_fingerprint(
-            &subtype,
-            clean_name,
-            first_char,
-            last_char,
-            &widths,
-            to_unicode_sig.as_deref(),
-        );
+    let clean_name = strip_subset_prefix(&base_font);
+    let fingerprint = compute_font_fingerprint(
+        &subtype,
+        clean_name,
+        first_char,
+        last_char,
+        &widths,
+        to_unicode_sig.as_deref(),
+    );
 
-        let is_mac_roman = fdict
-            .get(b"Encoding")
-            .ok()
-            .and_then(|o| deref_obj(doc, o))
-            .map(|o| match o {
-                Object::Name(n) => n.as_slice() == b"MacRomanEncoding",
-                Object::Dictionary(d) => d
-                    .get(b"BaseEncoding")
-                    .ok()
-                    .and_then(|b| b.as_name().ok())
-                    .is_some_and(|n| n == b"MacRomanEncoding"),
-                _ => false,
-            })
-            .unwrap_or(false);
+    let (base_encoding, encoding_differences) = parse_simple_font_encoding(doc, fdict);
 
-        let is_type0_cid = subtype.eq_ignore_ascii_case("Type0");
-        let cid_metrics = if is_type0_cid {
-            parse_type0_cid_widths(doc, fdict)
-        } else {
-            CidWidthMetrics::default()
-        };
-        let cmap_repair = if is_type0_cid {
-            Some(Type0CmapRepair::from_type0_dict(
-                doc,
-                fdict,
-                &base_font,
-                has_to_unicode,
-            ))
-        } else {
-            None
-        };
-
-        let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
-        let has_simple_metrics = !is_type0_cid
-            && !subtype.eq_ignore_ascii_case("Type3")
-            && first_char_u8.is_some()
-            && !simple_widths.is_empty();
-        let has_width_metrics = if is_type0_cid {
-            cid_metrics.has_metrics
-        } else {
-            has_simple_metrics
-        };
-
-        let mut meta = PdfFontMeta {
-            raw_base_font: base_font,
-            fingerprint,
-            is_type0_cid,
-            is_mac_roman,
+    let is_type0_cid = subtype.eq_ignore_ascii_case("Type0");
+    let cid_metrics = if is_type0_cid {
+        parse_type0_cid_widths(doc, fdict)
+    } else {
+        CidWidthMetrics::default()
+    };
+    let cmap_repair = if is_type0_cid {
+        Some(Type0CmapRepair::from_type0_dict(
+            doc,
+            fdict,
+            &base_font,
             has_to_unicode,
-            to_unicode_map,
-            has_width_metrics,
-            first_char: first_char_u8,
-            simple_widths,
-            missing_width,
-            cid_widths: cid_metrics.widths,
-            cid_width_ranges: cid_metrics.ranges,
-            cid_default_width: cid_metrics.default_width,
-            space_width_1000: None,
-            cmap_repair,
-        };
-        if meta.has_width_metrics {
-            meta.space_width_1000 = if meta.is_type0_cid {
-                meta.to_unicode_map
-                    .iter()
-                    .find_map(|(&cid, s)| {
-                        if s == " " {
-                            let w = meta.cid_width(cid);
-                            (w > 0.0).then_some(w)
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                meta.simple_width(b' ').filter(|&w| w > 0.0)
-            };
-        }
+        ))
+    } else {
+        None
+    };
 
-        fonts.insert(resource_name, meta);
+    let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
+    let has_simple_metrics = !is_type0_cid
+        && !subtype.eq_ignore_ascii_case("Type3")
+        && first_char_u8.is_some()
+        && !simple_widths.is_empty();
+    let has_width_metrics = if is_type0_cid {
+        cid_metrics.has_metrics
+    } else {
+        has_simple_metrics
+    };
+
+    let mut meta = PdfFontMeta {
+        raw_base_font: base_font,
+        fingerprint,
+        is_type0_cid,
+        base_encoding,
+        encoding_differences,
+        has_to_unicode,
+        to_unicode_map,
+        has_width_metrics,
+        first_char: first_char_u8,
+        simple_widths,
+        missing_width,
+        cid_widths: cid_metrics.widths,
+        cid_width_ranges: cid_metrics.ranges,
+        cid_default_width: cid_metrics.default_width,
+        space_width_1000: None,
+        cmap_repair,
+    };
+    if meta.has_width_metrics {
+        meta.space_width_1000 = if meta.is_type0_cid {
+            meta.to_unicode_map.iter().find_map(|(&cid, s)| {
+                if s == " " {
+                    let w = meta.cid_width(cid);
+                    (w > 0.0).then_some(w)
+                } else {
+                    None
+                }
+            })
+        } else {
+            let space_code = meta
+                .encoding_differences
+                .iter()
+                .find_map(|(&code, s)| (s == " ").then_some(code))
+                .unwrap_or(b' ');
+            meta.simple_width(space_code).filter(|&w| w > 0.0)
+        };
     }
 
-    fonts
+    meta
+}
+
+fn parse_simple_font_encoding(
+    doc: &Document,
+    fdict: &Dictionary,
+) -> (SimpleBaseEncoding, HashMap<u8, String>) {
+    let mut base = SimpleBaseEncoding::WinAnsi;
+    let mut differences = HashMap::new();
+
+    let Some(enc_obj) = fdict.get(b"Encoding").ok().and_then(|o| deref_obj(doc, o)) else {
+        return (base, differences);
+    };
+
+    match enc_obj {
+        Object::Name(n) => {
+            base = match n.as_slice() {
+                b"MacRomanEncoding" => SimpleBaseEncoding::MacRoman,
+                b"StandardEncoding" => SimpleBaseEncoding::Standard,
+                _ => SimpleBaseEncoding::WinAnsi,
+            };
+        }
+        Object::Dictionary(d) => {
+            if let Some(base_name) = d
+                .get(b"BaseEncoding")
+                .ok()
+                .and_then(|o| deref_obj(doc, o))
+                .and_then(|o| o.as_name().ok())
+            {
+                base = match base_name {
+                    b"MacRomanEncoding" => SimpleBaseEncoding::MacRoman,
+                    b"StandardEncoding" => SimpleBaseEncoding::Standard,
+                    _ => SimpleBaseEncoding::WinAnsi,
+                };
+            }
+            if let Some(diff_arr) = d
+                .get(b"Differences")
+                .ok()
+                .and_then(|o| deref_obj(doc, o))
+                .and_then(|o| o.as_array().ok())
+            {
+                let mut cur_code: Option<u8> = None;
+                for item in diff_arr {
+                    let Some(val) = deref_obj(doc, item) else {
+                        continue;
+                    };
+                    match val {
+                        Object::Integer(n) => {
+                            cur_code = u8::try_from(*n).ok();
+                        }
+                        Object::Name(glyph_bytes) => {
+                            if let Some(code) = cur_code {
+                                let glyph_name = String::from_utf8_lossy(glyph_bytes);
+                                if let Some(decoded) = adobe_glyph_name_to_str(&glyph_name) {
+                                    differences.insert(code, decoded);
+                                }
+                                cur_code = code.checked_add(1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (base, differences)
 }
 
 #[derive(Debug, Clone)]
@@ -1076,39 +1582,85 @@ fn parse_type0_cid_widths(doc: &Document, type0_dict: &Dictionary) -> CidWidthMe
     metrics
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_lopdf_page_spans(
-    doc: &Document,
+const MAX_XOBJECT_DEPTH: usize = 8;
+
+#[derive(Debug, Clone)]
+struct StreamGraphicsState {
+    ctm: [f32; 6],
+    cur_tr: i64,
+    char_spacing: f32,
+    word_spacing: f32,
+    horiz_scale: f32,
+    cur_font_key: String,
+    cur_font_size: f32,
+    leading: f32,
+}
+
+impl Default for StreamGraphicsState {
+    fn default() -> Self {
+        Self {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            cur_tr: 0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horiz_scale: 1.0,
+            cur_font_key: String::new(),
+            cur_font_size: 12.0,
+            leading: 14.0,
+        }
+    }
+}
+
+fn extract_lopdf_page_spans<'a>(
+    doc: &'a Document,
     page_id: ObjectId,
     page_number: usize,
-    llx: f32,
-    lly: f32,
-    page_width: f32,
-    page_height: f32,
-    font_table: &HashMap<String, PdfFontMeta>,
+    page_geom: &PageGeometry,
+    page_resources: &ResourceScope<'a>,
+    all_page_fonts: &mut Vec<PdfFontMeta>,
     cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
 ) -> Vec<(RawSpan, SpanGapHint)> {
     let Ok(content_bytes) = doc.get_page_content(page_id) else {
         return Vec::new();
     };
-    let Ok(content) = Content::decode(&content_bytes) else {
-        return Vec::new();
+    let mut spans: Vec<(RawSpan, SpanGapHint)> = Vec::new();
+    let initial_gs = StreamGraphicsState::default();
+    extract_content_stream_spans(
+        doc,
+        &content_bytes,
+        page_number,
+        page_geom,
+        page_resources,
+        initial_gs,
+        0,
+        all_page_fonts,
+        cmap_stats,
+        &mut spans,
+    );
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_content_stream_spans<'a>(
+    doc: &'a Document,
+    content_bytes: &[u8],
+    page_number: usize,
+    page_geom: &PageGeometry,
+    scope: &ResourceScope<'a>,
+    mut gs: StreamGraphicsState,
+    depth: usize,
+    all_page_fonts: &mut Vec<PdfFontMeta>,
+    cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
+    spans: &mut Vec<(RawSpan, SpanGapHint)>,
+) {
+    let Ok(content) = Content::decode(content_bytes) else {
+        return;
     };
 
-    let mut spans: Vec<(RawSpan, SpanGapHint)> = Vec::new();
-    let mut cur_font_key = String::new();
-    let mut cur_font_size: f32 = 12.0;
-    let mut leading: f32 = 14.0;
-    let mut char_spacing: f32 = 0.0;
-    let mut word_spacing: f32 = 0.0;
-    let mut horiz_scale: f32 = 1.0;
     // Text matrix [a, b, c, d, tx, ty]
     let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut line_tm = tm;
-    // Graphics CTM + text state stack
-    let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut cur_tr: i64 = 0;
-    let mut gs_stack: Vec<([f32; 6], i64, f32, f32, f32)> = Vec::new();
+    let mut gs_stack: Vec<StreamGraphicsState> = Vec::new();
     // Marked-content /ActualText stack (used by Chromium/Skia, krilla, & modern PDF writers)
     let mut actual_text_stack: Vec<Option<ActualTextEntry>> = Vec::new();
     // Tracks standalone whitespace `Tj`/`TJ` operators (e.g. Chromium/Skia `<0003> Tj`) so the
@@ -1140,43 +1692,129 @@ fn extract_lopdf_page_spans(
             "EMC" => {
                 actual_text_stack.pop();
             }
-            "q" => gs_stack.push((ctm, cur_tr, char_spacing, word_spacing, horiz_scale)),
+            "q" => gs_stack.push(gs.clone()),
             "Q" => {
-                if let Some((prev_ctm, prev_tr, prev_tc, prev_tw, prev_tz)) = gs_stack.pop() {
-                    ctm = prev_ctm;
-                    cur_tr = prev_tr;
-                    char_spacing = prev_tc;
-                    word_spacing = prev_tw;
-                    horiz_scale = prev_tz;
+                if let Some(prev) = gs_stack.pop() {
+                    gs = prev;
                 }
             }
             "Tr" => {
                 if let Some(Object::Integer(mode)) = op.operands.first() {
-                    cur_tr = *mode;
+                    gs.cur_tr = *mode;
                 }
             }
             "Tc" => {
                 if let Some(tc) = op.operands.first().and_then(obj_as_f32) {
-                    char_spacing = tc;
+                    gs.char_spacing = tc;
                 }
             }
             "Tw" => {
                 if let Some(tw) = op.operands.first().and_then(obj_as_f32) {
-                    word_spacing = tw;
+                    gs.word_spacing = tw;
                 }
             }
             "Tz" => {
                 if let Some(tz) = op.operands.first().and_then(obj_as_f32)
                     && tz.abs() >= 1.0
                 {
-                    horiz_scale = tz / 100.0;
+                    gs.horiz_scale = tz / 100.0;
                 }
             }
             "cm" => {
                 if op.operands.len() == 6
                     && let Some(m) = parse_matrix(&op.operands)
                 {
-                    ctm = mul_matrix(m, ctm);
+                    gs.ctm = mul_matrix(m, gs.ctm);
+                }
+            }
+            "Do" => {
+                if depth >= MAX_XOBJECT_DEPTH {
+                    continue;
+                }
+                let Some(xobj_name) = op
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).to_string())
+                else {
+                    continue;
+                };
+                let Some(&xobj_ref) = scope.xobjects.get(&xobj_name) else {
+                    continue;
+                };
+                let Some(Object::Stream(stream)) = deref_obj(doc, xobj_ref) else {
+                    continue;
+                };
+                let is_form = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| deref_obj(doc, o))
+                    .and_then(|o| o.as_name().ok())
+                    .is_some_and(|s| s == b"Form");
+                if !is_form {
+                    continue;
+                }
+
+                let form_matrix = stream
+                    .dict
+                    .get(b"Matrix")
+                    .ok()
+                    .and_then(|o| deref_obj(doc, o))
+                    .and_then(|o| o.as_array().ok())
+                    .filter(|arr| arr.len() >= 6)
+                    .and_then(|arr| parse_matrix(&arr[..6]))
+                    .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+                let mut child_gs = gs.clone();
+                child_gs.ctm = mul_matrix(form_matrix, gs.ctm);
+
+                let form_bytes = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+
+                if let Some(form_res_dict) = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|o| deref_obj(doc, o))
+                    .and_then(|o| o.as_dict().ok())
+                {
+                    let mut child_scope = scope.clone();
+                    let mut local_only = ResourceScope::new();
+                    merge_resources_dict(doc, form_res_dict, &mut local_only);
+                    for (k, v) in local_only.fonts {
+                        all_page_fonts.push(v.clone());
+                        child_scope.fonts.insert(k, v);
+                    }
+                    for (k, v) in local_only.xobjects {
+                        child_scope.xobjects.insert(k, v);
+                    }
+                    extract_content_stream_spans(
+                        doc,
+                        &form_bytes,
+                        page_number,
+                        page_geom,
+                        &child_scope,
+                        child_gs,
+                        depth + 1,
+                        all_page_fonts,
+                        cmap_stats,
+                        spans,
+                    );
+                } else {
+                    extract_content_stream_spans(
+                        doc,
+                        &form_bytes,
+                        page_number,
+                        page_geom,
+                        scope,
+                        child_gs,
+                        depth + 1,
+                        all_page_fonts,
+                        cmap_stats,
+                        spans,
+                    );
                 }
             }
             "BT" => {
@@ -1192,24 +1830,34 @@ fn extract_lopdf_page_spans(
             "Tf" => {
                 if op.operands.len() >= 2 {
                     if let Ok(name) = op.operands[0].as_name() {
-                        cur_font_key = String::from_utf8_lossy(name).to_string();
+                        gs.cur_font_key = String::from_utf8_lossy(name).to_string();
                     }
                     if let Some(sz) = obj_as_f32(&op.operands[1]) {
-                        cur_font_size = sz.abs().max(1.0);
+                        gs.cur_font_size = sz.abs().max(1.0);
                     }
                 }
             }
             "TL" => {
                 if let Some(l) = op.operands.first().and_then(obj_as_f32) {
-                    leading = l;
+                    gs.leading = l;
                 }
             }
             "Tm" => {
                 if op.operands.len() == 6
                     && let Some(m) = parse_matrix(&op.operands)
                 {
-                    let vertical_move = (m[5] - tm[5]).abs() > 0.5;
-                    let backward_jump = m[4] < tm[4] - cur_font_size * 0.5;
+                    let old_lx = tm[0].hypot(tm[1]).max(1e-4);
+                    let old_ly = tm[2].hypot(tm[3]).max(1e-4);
+                    let new_lx = m[0].hypot(m[1]).max(1e-4);
+                    let dx_u = m[4] - tm[4];
+                    let dy_u = m[5] - tm[5];
+                    let along = (dx_u * tm[0] + dy_u * tm[1]) / (old_lx * old_lx);
+                    let perp = (dx_u * tm[2] + dy_u * tm[3]) / (old_ly * old_ly);
+                    let orientation_changed =
+                        (m[0] / new_lx - tm[0] / old_lx).abs() > 0.05
+                            || (m[1] / new_lx - tm[1] / old_lx).abs() > 0.05;
+                    let vertical_move = orientation_changed || perp.abs() > 0.5;
+                    let backward_jump = along < -gs.cur_font_size * 0.5;
                     if vertical_move || backward_jump {
                         pending_space = false;
                     }
@@ -1226,10 +1874,10 @@ fn extract_lopdf_page_spans(
                         (obj_as_f32(&op.operands[0]), obj_as_f32(&op.operands[1]))
                 {
                     if op.operator == "TD" {
-                        leading = -ty;
+                        gs.leading = -ty;
                     }
                     let vertical_move = ty.abs() > 0.5;
-                    let backward_jump = tx < -cur_font_size * 0.5;
+                    let backward_jump = tx < -gs.cur_font_size * 0.5;
                     if vertical_move || backward_jump {
                         pending_space = false;
                     }
@@ -1244,29 +1892,29 @@ fn extract_lopdf_page_spans(
             "T*" => {
                 pending_space = false;
                 line_has_span = false;
-                let t = [1.0, 0.0, 0.0, 1.0, 0.0, -leading];
+                let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                 line_tm = mul_matrix(t, line_tm);
                 tm = line_tm;
             }
             "Tj" | "'" | "\"" => {
                 if op.operator == "\"" {
                     if let Some(aw) = op.operands.first().and_then(obj_as_f32) {
-                        word_spacing = aw;
+                        gs.word_spacing = aw;
                     }
                     if let Some(ac) = op.operands.get(1).and_then(obj_as_f32) {
-                        char_spacing = ac;
+                        gs.char_spacing = ac;
                     }
                 }
                 if op.operator == "'" || op.operator == "\"" {
                     pending_space = false;
                     line_has_span = false;
-                    let t = [1.0, 0.0, 0.0, 1.0, 0.0, -leading];
+                    let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                     line_tm = mul_matrix(t, line_tm);
                     tm = line_tm;
                 }
 
                 let str_idx = if op.operator == "\"" { 2 } else { 0 };
-                let fmeta = font_table.get(&cur_font_key);
+                let fmeta = scope.fonts.get(&gs.cur_font_key);
                 let raw_bytes = match op.operands.get(str_idx) {
                     Some(Object::String(bytes, _)) => Some(bytes.as_slice()),
                     _ => None,
@@ -1275,10 +1923,10 @@ fn extract_lopdf_page_spans(
                     fmeta.and_then(|f| {
                         f.string_advance_text_space(
                             bytes,
-                            cur_font_size,
-                            char_spacing,
-                            word_spacing,
-                            horiz_scale,
+                            gs.cur_font_size,
+                            gs.char_spacing,
+                            gs.word_spacing,
+                            gs.horiz_scale,
                         )
                     })
                 });
@@ -1290,22 +1938,19 @@ fn extract_lopdf_page_spans(
                             let text = apply_pending_space(
                                 entry.text.clone(),
                                 &mut pending_space,
-                                &spans,
+                                spans,
                             );
                             let (idx, advance) = push_span(
-                                &mut spans,
+                                spans,
                                 page_number,
-                                llx,
-                                lly,
-                                page_width,
-                                page_height,
+                                page_geom,
                                 tm,
-                                ctm,
-                                cur_font_size,
-                                &cur_font_key,
-                                font_table,
+                                gs.ctm,
+                                gs.cur_font_size,
+                                &gs.cur_font_key,
+                                &scope.fonts,
                                 text,
-                                cur_tr == 2,
+                                gs.cur_tr == 2,
                                 exact_advance,
                             );
                             entry.span_idx = Some(idx);
@@ -1318,26 +1963,33 @@ fn extract_lopdf_page_spans(
                                 pending_space = true;
                             }
                             let adv = exact_advance
-                                .unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                                .unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
                             advance_tm(&mut tm, adv);
                         }
                     } else {
-                        // Subsequent glyph(s) belonging to the same /ActualText span: keep bbox.x1
+                        // Subsequent glyph(s) belonging to the same /ActualText span: keep bbox
                         // and `tm` accurate so intra-word glyphs never leave artificial gaps.
                         if let Some(dx) = exact_advance {
                             if let Some(idx) = entry.span_idx {
-                                extend_span_x(
+                                extend_span_bbox(
                                     &mut spans[idx].0,
+                                    page_geom,
                                     tm,
-                                    ctm,
+                                    gs.ctm,
                                     dx,
-                                    llx,
-                                    page_width,
+                                    gs.cur_font_size,
                                 );
                             }
                             advance_tm(&mut tm, dx);
                         } else if let Some(idx) = entry.span_idx {
-                            extend_span_x(&mut spans[idx].0, tm, ctm, 0.0, llx, page_width);
+                            extend_span_bbox(
+                                &mut spans[idx].0,
+                                page_geom,
+                                tm,
+                                gs.ctm,
+                                0.0,
+                                gs.cur_font_size,
+                            );
                         }
                     }
                     continue;
@@ -1364,21 +2016,18 @@ fn extract_lopdf_page_spans(
                         }
                     }
                     if !raw.trim().is_empty() {
-                        let text = apply_pending_space(raw, &mut pending_space, &spans);
+                        let text = apply_pending_space(raw, &mut pending_space, spans);
                         let (_idx, advance) = push_span(
-                            &mut spans,
+                            spans,
                             page_number,
-                            llx,
-                            lly,
-                            page_width,
-                            page_height,
+                            page_geom,
                             tm,
-                            ctm,
-                            cur_font_size,
-                            &cur_font_key,
-                            font_table,
+                            gs.ctm,
+                            gs.cur_font_size,
+                            &gs.cur_font_key,
+                            &scope.fonts,
                             text,
-                            cur_tr == 2,
+                            gs.cur_tr == 2,
                             exact_advance,
                         );
                         line_has_span = true;
@@ -1390,14 +2039,14 @@ fn extract_lopdf_page_spans(
                             pending_space = true;
                         }
                         let adv =
-                            exact_advance.unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                            exact_advance.unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
                         advance_tm(&mut tm, adv);
                     }
                 }
             }
             "TJ" => {
                 if let Some(Object::Array(items)) = op.operands.first() {
-                    let fmeta = font_table.get(&cur_font_key);
+                    let fmeta = scope.fonts.get(&gs.cur_font_key);
                     let tj_thresh = fmeta.map_or(-160.0, PdfFontMeta::tj_space_threshold);
 
                     // Compute leading numeric adjustments before the first string so `tm` sits
@@ -1423,10 +2072,10 @@ fn extract_lopdf_page_spans(
                                     if let Some(adv) = fmeta.and_then(|f| {
                                         f.string_advance_text_space(
                                             bytes,
-                                            cur_font_size,
-                                            char_spacing,
-                                            word_spacing,
-                                            horiz_scale,
+                                            gs.cur_font_size,
+                                            gs.char_spacing,
+                                            gs.word_spacing,
+                                            gs.horiz_scale,
                                         )
                                     }) {
                                         *acc += adv;
@@ -1437,7 +2086,7 @@ fn extract_lopdf_page_spans(
                             }
                             Object::Integer(adj) => {
                                 let adj_f = *adj as f32;
-                                let delta = -adj_f / 1000.0 * cur_font_size * horiz_scale;
+                                let delta = -adj_f / 1000.0 * gs.cur_font_size * gs.horiz_scale;
                                 if !seen_string {
                                     leading_adj_text += delta;
                                 } else {
@@ -1454,7 +2103,7 @@ fn extract_lopdf_page_spans(
                             }
                             Object::Real(adj) => {
                                 let adj_f = *adj;
-                                let delta = -adj_f / 1000.0 * cur_font_size * horiz_scale;
+                                let delta = -adj_f / 1000.0 * gs.cur_font_size * gs.horiz_scale;
                                 if !seen_string {
                                     leading_adj_text += delta;
                                 } else {
@@ -1489,22 +2138,19 @@ fn extract_lopdf_page_spans(
                                 let text = apply_pending_space(
                                     entry.text.clone(),
                                     &mut pending_space,
-                                    &spans,
+                                    spans,
                                 );
                                 let (idx, advance) = push_span(
-                                    &mut spans,
+                                    spans,
                                     page_number,
-                                    llx,
-                                    lly,
-                                    page_width,
-                                    page_height,
+                                    page_geom,
                                     tm,
-                                    ctm,
-                                    cur_font_size,
-                                    &cur_font_key,
-                                    font_table,
+                                    gs.ctm,
+                                    gs.cur_font_size,
+                                    &gs.cur_font_key,
+                                    &scope.fonts,
                                     text,
-                                    cur_tr == 2,
+                                    gs.cur_tr == 2,
                                     exact_advance,
                                 );
                                 entry.span_idx = Some(idx);
@@ -1519,23 +2165,30 @@ fn extract_lopdf_page_spans(
                                     pending_space = true;
                                 }
                                 let adv = exact_advance
-                                    .unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                                    .unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
                                 advance_tm(&mut tm, adv);
                             }
                         } else if let Some(dx) = exact_advance {
                             if let Some(idx) = entry.span_idx {
-                                extend_span_x(
+                                extend_span_bbox(
                                     &mut spans[idx].0,
+                                    page_geom,
                                     tm,
-                                    ctm,
+                                    gs.ctm,
                                     dx,
-                                    llx,
-                                    page_width,
+                                    gs.cur_font_size,
                                 );
                             }
                             advance_tm(&mut tm, dx);
                         } else if let Some(idx) = entry.span_idx {
-                            extend_span_x(&mut spans[idx].0, tm, ctm, 0.0, llx, page_width);
+                            extend_span_bbox(
+                                &mut spans[idx].0,
+                                page_geom,
+                                tm,
+                                gs.ctm,
+                                0.0,
+                                gs.cur_font_size,
+                            );
                         }
                         continue;
                     }
@@ -1557,21 +2210,18 @@ fn extract_lopdf_page_spans(
                         }
                     }
                     if !combined.trim().is_empty() {
-                        let text = apply_pending_space(combined, &mut pending_space, &spans);
+                        let text = apply_pending_space(combined, &mut pending_space, spans);
                         let (_idx, advance) = push_span(
-                            &mut spans,
+                            spans,
                             page_number,
-                            llx,
-                            lly,
-                            page_width,
-                            page_height,
+                            page_geom,
                             tm,
-                            ctm,
-                            cur_font_size,
-                            &cur_font_key,
-                            font_table,
+                            gs.ctm,
+                            gs.cur_font_size,
+                            &gs.cur_font_key,
+                            &scope.fonts,
                             text,
-                            cur_tr == 2,
+                            gs.cur_tr == 2,
                             exact_advance,
                         );
                         line_has_span = true;
@@ -1583,7 +2233,7 @@ fn extract_lopdf_page_spans(
                             pending_space = true;
                         }
                         let adv =
-                            exact_advance.unwrap_or(cur_font_size * 0.26 * horiz_scale);
+                            exact_advance.unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
                         advance_tm(&mut tm, adv);
                     } else if let Some(dx) = exact_advance
                         && dx.abs() > f32::EPSILON
@@ -1595,8 +2245,6 @@ fn extract_lopdf_page_spans(
             _ => {}
         }
     }
-
-    spans
 }
 
 fn apply_pending_space(
@@ -1618,32 +2266,31 @@ fn advance_tm(tm: &mut [f32; 6], dx_text: f32) {
     *tm = mul_matrix([1.0, 0.0, 0.0, 1.0, dx_text, 0.0], *tm);
 }
 
-fn extend_span_x(
+fn extend_span_bbox(
     span: &mut RawSpan,
+    page_geom: &PageGeometry,
     tm: [f32; 6],
     ctm: [f32; 6],
     dx_text: f32,
-    llx: f32,
-    page_width: f32,
+    font_size: f32,
 ) {
     let combined = mul_matrix(tm, ctm);
-    let x_pt = combined[4];
-    let scale_x = combined[0].hypot(combined[1]);
-    let w_pt = dx_text * scale_x;
-    let nx0 = ((x_pt - llx) / page_width).clamp(0.0, 1.0);
-    let nx1 = ((x_pt + w_pt - llx) / page_width).clamp(0.0, 1.0);
-    span.bbox.x0 = span.bbox.x0.min(nx0.min(nx1));
-    span.bbox.x1 = span.bbox.x1.max(nx0.max(nx1));
+    let scale_y = combined[2].hypot(combined[3]).max(0.01);
+    let eff_fs = (font_size * scale_y).max(4.0);
+    let asc_text = (eff_fs * 0.85) / scale_y;
+    let desc_text = -(eff_fs * 0.25) / scale_y;
+    let ext = page_geom.text_rect_to_bbox(combined, 0.0, desc_text, dx_text.max(0.0), asc_text);
+    span.bbox.x0 = span.bbox.x0.min(ext.x0);
+    span.bbox.y0 = span.bbox.y0.min(ext.y0);
+    span.bbox.x1 = span.bbox.x1.max(ext.x1);
+    span.bbox.y1 = span.bbox.y1.max(ext.y1);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_span(
     spans: &mut Vec<(RawSpan, SpanGapHint)>,
     page_number: usize,
-    llx: f32,
-    lly: f32,
-    page_width: f32,
-    page_height: f32,
+    page_geom: &PageGeometry,
     tm: [f32; 6],
     ctm: [f32; 6],
     font_size: f32,
@@ -1654,25 +2301,27 @@ fn push_span(
     exact_advance_text_space: Option<f32>,
 ) -> (usize, f32) {
     let combined = mul_matrix(tm, ctm);
-    let x_pt = combined[4];
-    let y_pt = combined[5];
     let scale_x = combined[0].hypot(combined[1]).max(0.01);
-    let eff_fs = (font_size * (combined[3].hypot(combined[2])).max(0.01)).max(4.0);
+    let scale_y = combined[2].hypot(combined[3]).max(0.01);
+    let eff_fs = (font_size * scale_y).max(4.0);
 
-    let (w_pt, advance_text, exact_width) = if let Some(adv_text) = exact_advance_text_space {
-        ((adv_text * scale_x).max(0.0), adv_text, true)
+    let (advance_text, exact_width) = if let Some(adv_text) = exact_advance_text_space {
+        (adv_text, true)
     } else {
         // Fallback estimate (~0.52 * font_size per glyph) when font widths are unavailable
         let approx_w = (raw_text.chars().count() as f32 * eff_fs * 0.52).max(eff_fs * 0.5);
-        (approx_w, approx_w / scale_x, false)
+        (approx_w / scale_x, false)
     };
 
-    let x0 = (x_pt - llx) / page_width;
-    let x1 = (x_pt + w_pt - llx) / page_width;
-    let y_top = page_height - (y_pt - lly) - eff_fs * 0.85;
-    let y_bot = page_height - (y_pt - lly) + eff_fs * 0.25;
-    let y0 = y_top / page_height;
-    let y1 = y_bot / page_height;
+    let asc_text = (eff_fs * 0.85) / scale_y;
+    let desc_text = -(eff_fs * 0.25) / scale_y;
+    let bbox = page_geom.text_rect_to_bbox(
+        combined,
+        0.0,
+        desc_text,
+        advance_text.max(0.0),
+        asc_text,
+    );
 
     let fmeta = font_table.get(font_key);
     let (raw_font_name, font_fingerprint) = fmeta
@@ -1694,7 +2343,7 @@ fn push_span(
     spans.push((
         RawSpan {
             page_number,
-            bbox: BBox::clamped(x0, y0, x1, y1),
+            bbox,
             raw_font_name,
             font_fingerprint,
             font_size: eff_fs,
@@ -1709,7 +2358,7 @@ fn push_span(
 
 /// Decode PDF string bytes using the font's `/ToUnicode` CMap when present (handling both
 /// 2-byte Type0 CID glyph IDs with embedded-TTF fallback recovery and 1-byte simple font codes),
-/// falling back to MacRoman or WinAnsi/CP1252.
+/// then `/Encoding /Differences`, falling back to MacRoman, StandardEncoding, or WinAnsi/CP1252.
 fn decode_with_font_tracked(
     bytes: &[u8],
     font: Option<&PdfFontMeta>,
@@ -1751,8 +2400,11 @@ fn decode_with_font_tracked(
                     if let Some(mapped) = f.to_unicode_map.get(&(b as u16)) {
                         out.push_str(mapped);
                         matched = true;
+                    } else if let Some(diff) = f.encoding_differences.get(&b) {
+                        out.push_str(diff);
+                        matched = true;
                     } else {
-                        out.push(char::from(b));
+                        out.push(decode_simple_base_byte(b, f.base_encoding));
                     }
                 }
                 if matched {
@@ -1760,17 +2412,41 @@ fn decode_with_font_tracked(
                 }
             }
         }
-    }
-    if font.is_some_and(|f| f.is_mac_roman) {
-        return decode_mac_roman_bytes(bytes);
+        if !f.encoding_differences.is_empty() {
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                if let Some(diff) = f.encoding_differences.get(&b) {
+                    out.push_str(diff);
+                } else {
+                    out.push(decode_simple_base_byte(b, f.base_encoding));
+                }
+            }
+            return out;
+        }
+        return match f.base_encoding {
+            SimpleBaseEncoding::MacRoman => decode_mac_roman_bytes(bytes),
+            SimpleBaseEncoding::Standard => bytes
+                .iter()
+                .map(|&b| decode_standard_encoding_byte(b))
+                .collect(),
+            SimpleBaseEncoding::WinAnsi => bytes.iter().map(|&b| decode_winansi_byte(b)).collect(),
+        };
     }
     decode_pdf_string_bytes(bytes)
+}
+
+fn decode_simple_base_byte(b: u8, enc: SimpleBaseEncoding) -> char {
+    match enc {
+        SimpleBaseEncoding::MacRoman => decode_mac_roman_byte(b),
+        SimpleBaseEncoding::Standard => decode_standard_encoding_byte(b),
+        SimpleBaseEncoding::WinAnsi => decode_winansi_byte(b),
+    }
 }
 
 /// Decode PDF MacRomanEncoding byte strings into Unicode (critical for macOS-authored Preeti PDFs
 /// where 0xA4 = `§` (`ट्ट`), 0xD0 = `–`, 0xD6 = `÷` (`/`), 0xBB = `ª` (`ङ`), 0xC7 = `«` (`्र`),
 /// 0xE8 = `Ë` (`ङ्ग`), 0xF6 = `ˆ` (`फ्`)).
-fn decode_mac_roman_bytes(bytes: &[u8]) -> String {
+fn decode_mac_roman_byte(b: u8) -> char {
     const MAC_ROMAN_HIGH: [char; 128] = [
         '\u{00C4}', '\u{00C5}', '\u{00C7}', '\u{00C9}', '\u{00D1}', '\u{00D6}', '\u{00DC}', '\u{00E1}',
         '\u{00E0}', '\u{00E2}', '\u{00E4}', '\u{00E3}', '\u{00E5}', '\u{00E7}', '\u{00E9}', '\u{00E8}',
@@ -1789,80 +2465,562 @@ fn decode_mac_roman_bytes(bytes: &[u8]) -> String {
         '\u{F8FF}', '\u{00D2}', '\u{00DA}', '\u{00DB}', '\u{00D9}', '\u{0131}', '\u{02C6}', '\u{02DC}',
         '\u{00AF}', '\u{02D8}', '\u{02D9}', '\u{02DA}', '\u{00B8}', '\u{02DD}', '\u{02DB}', '\u{02C7}',
     ];
+    if b < 0x80 {
+        if b == b'\t' { ' ' } else { char::from(b) }
+    } else {
+        MAC_ROMAN_HIGH[(b - 0x80) as usize]
+    }
+}
+
+fn decode_mac_roman_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
-        if b < 0x80 {
-            out.push(if b == b'\t' { ' ' } else { char::from(b) });
-        } else {
-            out.push(MAC_ROMAN_HIGH[(b - 0x80) as usize]);
-        }
+        out.push(decode_mac_roman_byte(b));
     }
     out
 }
 
-/// Lightweight parser for PDF `/ToUnicode` CMap `beginbfchar` and `beginbfrange` sections.
-fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut map = HashMap::new();
-    let mut in_bfchar = false;
-    let mut in_bfrange = false;
+fn decode_standard_encoding_byte(b: u8) -> char {
+    match b {
+        0xA1 => '\u{00A1}', // exclamdown
+        0xA2 => '\u{00A2}', // cent
+        0xA3 => '\u{00A3}', // sterling
+        0xA4 => '\u{2044}', // fraction
+        0xA5 => '\u{00A5}', // yen
+        0xA6 => '\u{0192}', // florin
+        0xA7 => '\u{00A7}', // section
+        0xA8 => '\u{00A4}', // currency
+        0xA9 => '\u{0027}', // quotesingle
+        0xAA => '\u{201C}', // quotedblleft
+        0xAB => '\u{00AB}', // guillemotleft
+        0xAC => '\u{2039}', // guilsinglleft
+        0xAD => '\u{203A}', // guilsinglright
+        0xAE => '\u{FB01}', // fi
+        0xAF => '\u{FB02}', // fl
+        0xB1 => '\u{2013}', // endash
+        0xB2 => '\u{2020}', // dagger
+        0xB3 => '\u{2021}', // daggerdbl
+        0xB4 => '\u{00B7}', // periodcentered
+        0xB6 => '\u{00B6}', // paragraph
+        0xB7 => '\u{2022}', // bullet
+        0xB8 => '\u{201A}', // quotesinglbase
+        0xB9 => '\u{201E}', // quotedblbase
+        0xBA => '\u{201D}', // quotedblright
+        0xBB => '\u{00BB}', // guillemotright
+        0xBC => '\u{2026}', // ellipsis
+        0xBD => '\u{2030}', // perthousand
+        0xBF => '\u{00BF}', // questiondown
+        0xC1 => '\u{0060}', // grave
+        0xC2 => '\u{00B4}', // acute
+        0xC3 => '\u{02C6}', // circumflex
+        0xC4 => '\u{02DC}', // tilde
+        0xC5 => '\u{00AF}', // macron
+        0xC6 => '\u{02D8}', // breve
+        0xC7 => '\u{02D9}', // dotaccent
+        0xC8 => '\u{00A8}', // dieresis
+        0xCA => '\u{02DA}', // ring
+        0xCB => '\u{00B8}', // cedilla
+        0xCD => '\u{02DD}', // hungarumlaut
+        0xCE => '\u{02DB}', // ogonek
+        0xCF => '\u{02C7}', // caron
+        0xD0 => '\u{2014}', // emdash
+        0xE1 => '\u{00C6}', // AE
+        0xE3 => '\u{00AA}', // ordfeminine
+        0xE8 => '\u{0141}', // Lslash
+        0xE9 => '\u{00D8}', // Oslash
+        0xEA => '\u{0152}', // OE
+        0xEB => '\u{00BA}', // ordmasculine
+        0xF1 => '\u{00E6}', // ae
+        0xF5 => '\u{0131}', // dotlessi
+        0xF8 => '\u{0142}', // lslash
+        0xF9 => '\u{00F8}', // oslash
+        0xFA => '\u{0153}', // oe
+        0xFB => '\u{00DF}', // germandbls
+        other => char::from(other),
+    }
+}
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.ends_with("beginbfchar") {
-            in_bfchar = true;
-            continue;
-        }
-        if line.starts_with("endbfchar") {
-            in_bfchar = false;
-            continue;
-        }
-        if line.ends_with("beginbfrange") {
-            in_bfrange = true;
-            continue;
-        }
-        if line.starts_with("endbfrange") {
-            in_bfrange = false;
-            continue;
-        }
+/// Resolve an Adobe Glyph List (AGL) / PDF `/Encoding /Differences` glyph name to Unicode text.
+/// Supports standard Latin/WinAnsi/MacRoman/Standard/Preeti high-byte glyph names, `uniXXXX...`
+/// multi-scalar sequences, `uXXXX[XX]`, and `.suffix` variants.
+fn adobe_glyph_name_to_str(name: &str) -> Option<String> {
+    if name.is_empty() || name == ".notdef" {
+        return None;
+    }
+    if let Some(s) = lookup_agl_exact(name) {
+        return Some(s.to_string());
+    }
+    // Strip optional glyph variant suffix (e.g. `section.alt`, `space.001`)
+    let base = name.split('.').next().unwrap_or(name);
+    if base != name
+        && let Some(s) = lookup_agl_exact(base)
+    {
+        return Some(s.to_string());
+    }
+    // Adobe `uniXXXX` or multi-scalar `uniXXXXYYYY...`
+    if let Some(hex) = base.strip_prefix("uni")
+        && !hex.is_empty()
+        && hex.len().is_multiple_of(4)
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return decode_utf16be_hex(hex);
+    }
+    // Adobe `uXXXX` / `uXXXXX` / `uXXXXXX`
+    if let Some(hex) = base.strip_prefix('u')
+        && (4..=6).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(cp) = u32::from_str_radix(hex, 16)
+        && let Some(ch) = char::from_u32(cp)
+    {
+        return Some(ch.to_string());
+    }
+    None
+}
 
-        if in_bfchar {
-            let tokens = extract_hex_tokens(line);
-            for pair in tokens.as_chunks::<2>().0 {
-                if let (Ok(code), Some(uni)) =
-                    (u16::from_str_radix(pair[0], 16), decode_utf16be_hex(pair[1]))
-                {
-                    map.insert(code, uni);
+fn lookup_agl_exact(name: &str) -> Option<&'static str> {
+    // Single ASCII letter
+    if name.len() == 1 {
+        let b = name.as_bytes()[0];
+        if b.is_ascii_alphabetic() {
+            return Some(match b {
+                b'A' => "A", b'B' => "B", b'C' => "C", b'D' => "D", b'E' => "E",
+                b'F' => "F", b'G' => "G", b'H' => "H", b'I' => "I", b'J' => "J",
+                b'K' => "K", b'L' => "L", b'M' => "M", b'N' => "N", b'O' => "O",
+                b'P' => "P", b'Q' => "Q", b'R' => "R", b'S' => "S", b'T' => "T",
+                b'U' => "U", b'V' => "V", b'W' => "W", b'X' => "X", b'Y' => "Y",
+                b'Z' => "Z",
+                b'a' => "a", b'b' => "b", b'c' => "c", b'd' => "d", b'e' => "e",
+                b'f' => "f", b'g' => "g", b'h' => "h", b'i' => "i", b'j' => "j",
+                b'k' => "k", b'l' => "l", b'm' => "m", b'n' => "n", b'o' => "o",
+                b'p' => "p", b'q' => "q", b'r' => "r", b's' => "s", b't' => "t",
+                b'u' => "u", b'v' => "v", b'w' => "w", b'x' => "x", b'y' => "y",
+                b'z' => "z",
+                _ => return None,
+            });
+        }
+    }
+    Some(match name {
+        // ASCII punctuation & digits
+        "space" | "nbspace" | "nonbreakingspace" => " ",
+        "exclam" => "!",
+        "quotedbl" => "\"",
+        "numbersign" => "#",
+        "dollar" => "$",
+        "percent" => "%",
+        "ampersand" => "&",
+        "quotesingle" => "'",
+        "parenleft" => "(",
+        "parenright" => ")",
+        "asterisk" => "*",
+        "plus" => "+",
+        "comma" => ",",
+        "hyphen" | "sfthyphen" | "softhyphen" => "-",
+        "period" => ".",
+        "slash" => "/",
+        "zero" => "0",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        "colon" => ":",
+        "semicolon" => ";",
+        "less" => "<",
+        "equal" => "=",
+        "greater" => ">",
+        "question" => "?",
+        "at" => "@",
+        "bracketleft" => "[",
+        "backslash" => "\\",
+        "bracketright" => "]",
+        "asciicircum" => "^",
+        "underscore" => "_",
+        "grave" => "`",
+        "braceleft" => "{",
+        "bar" => "|",
+        "braceright" => "}",
+        "asciitilde" => "~",
+
+        // WinAnsi / CP1252 / MacRoman / StandardEncoding / Preeti high-byte glyph names
+        "Euro" => "\u{20AC}",
+        "quotesinglbase" => "\u{201A}",
+        "florin" => "\u{0192}",
+        "quotedblbase" => "\u{201E}",
+        "ellipsis" => "\u{2026}",
+        "dagger" => "\u{2020}",
+        "daggerdbl" => "\u{2021}",
+        "circumflex" => "\u{02C6}",
+        "perthousand" => "\u{2030}",
+        "Scaron" => "\u{0160}",
+        "guilsinglleft" => "\u{2039}",
+        "OE" => "\u{0152}",
+        "Zcaron" => "\u{017D}",
+        "quoteleft" => "\u{2018}",
+        "quoteright" => "\u{2019}",
+        "quotedblleft" => "\u{201C}",
+        "quotedblright" => "\u{201D}",
+        "bullet" => "\u{2022}",
+        "endash" => "\u{2013}",
+        "emdash" => "\u{2014}",
+        "tilde" => "\u{02DC}",
+        "trademark" => "\u{2122}",
+        "scaron" => "\u{0161}",
+        "guilsinglright" => "\u{203A}",
+        "oe" => "\u{0153}",
+        "zcaron" => "\u{017E}",
+        "Ydieresis" => "\u{0178}",
+        "exclamdown" => "\u{00A1}",
+        "cent" => "\u{00A2}",
+        "sterling" => "\u{00A3}",
+        "currency" => "\u{00A4}",
+        "yen" => "\u{00A5}",
+        "brokenbar" => "\u{00A6}",
+        "section" => "\u{00A7}",
+        "dieresis" => "\u{00A8}",
+        "copyright" => "\u{00A9}",
+        "ordfeminine" => "\u{00AA}",
+        "guillemotleft" => "\u{00AB}",
+        "logicalnot" => "\u{00AC}",
+        "registered" => "\u{00AE}",
+        "macron" => "\u{00AF}",
+        "degree" => "\u{00B0}",
+        "plusminus" => "\u{00B1}",
+        "twosuperior" => "\u{00B2}",
+        "threesuperior" => "\u{00B3}",
+        "acute" => "\u{00B4}",
+        "mu" | "mu1" => "\u{00B5}",
+        "paragraph" => "\u{00B6}",
+        "periodcentered" | "middot" => "\u{00B7}",
+        "cedilla" => "\u{00B8}",
+        "onesuperior" => "\u{00B9}",
+        "ordmasculine" => "\u{00BA}",
+        "guillemotright" => "\u{00BB}",
+        "onequarter" => "\u{00BC}",
+        "onehalf" => "\u{00BD}",
+        "threequarters" => "\u{00BE}",
+        "questiondown" => "\u{00BF}",
+        "Agrave" => "\u{00C0}",
+        "Aacute" => "\u{00C1}",
+        "Acircumflex" => "\u{00C2}",
+        "Atilde" => "\u{00C3}",
+        "Adieresis" => "\u{00C4}",
+        "Aring" => "\u{00C5}",
+        "AE" => "\u{00C6}",
+        "Ccedilla" => "\u{00C7}",
+        "Egrave" => "\u{00C8}",
+        "Eacute" => "\u{00C9}",
+        "Ecircumflex" => "\u{00CA}",
+        "Edieresis" => "\u{00CB}",
+        "Igrave" => "\u{00CC}",
+        "Iacute" => "\u{00CD}",
+        "Icircumflex" => "\u{00CE}",
+        "Idieresis" => "\u{00CF}",
+        "Eth" => "\u{00D0}",
+        "Ntilde" => "\u{00D1}",
+        "Ograve" => "\u{00D2}",
+        "Oacute" => "\u{00D3}",
+        "Ocircumflex" => "\u{00D4}",
+        "Otilde" => "\u{00D5}",
+        "Odieresis" => "\u{00D6}",
+        "multiply" => "\u{00D7}",
+        "Oslash" => "\u{00D8}",
+        "Ugrave" => "\u{00D9}",
+        "Uacute" => "\u{00DA}",
+        "Ucircumflex" => "\u{00DB}",
+        "Udieresis" => "\u{00DC}",
+        "Yacute" => "\u{00DD}",
+        "Thorn" => "\u{00DE}",
+        "germandbls" => "\u{00DF}",
+        "agrave" => "\u{00E0}",
+        "aacute" => "\u{00E1}",
+        "acircumflex" => "\u{00E2}",
+        "atilde" => "\u{00E3}",
+        "adieresis" => "\u{00E4}",
+        "aring" => "\u{00E5}",
+        "ae" => "\u{00E6}",
+        "ccedilla" => "\u{00E7}",
+        "egrave" => "\u{00E8}",
+        "eacute" => "\u{00E9}",
+        "ecircumflex" => "\u{00EA}",
+        "edieresis" => "\u{00EB}",
+        "igrave" => "\u{00EC}",
+        "iacute" => "\u{00ED}",
+        "icircumflex" => "\u{00EE}",
+        "idieresis" => "\u{00EF}",
+        "eth" => "\u{00F0}",
+        "ntilde" => "\u{00F1}",
+        "ograve" => "\u{00F2}",
+        "oacute" => "\u{00F3}",
+        "ocircumflex" => "\u{00F4}",
+        "otilde" => "\u{00F5}",
+        "odieresis" => "\u{00F6}",
+        "divide" => "\u{00F7}",
+        "oslash" => "\u{00F8}",
+        "ugrave" => "\u{00F9}",
+        "uacute" => "\u{00FA}",
+        "ucircumflex" => "\u{00FB}",
+        "udieresis" => "\u{00FC}",
+        "yacute" => "\u{00FD}",
+        "thorn" => "\u{00FE}",
+        "ydieresis" => "\u{00FF}",
+
+        // Extra MacRoman / Standard / Math / Ligature AGL names
+        "dotlessi" => "\u{0131}",
+        "Lslash" => "\u{0141}",
+        "lslash" => "\u{0142}",
+        "breve" => "\u{02D8}",
+        "dotaccent" => "\u{02D9}",
+        "ring" => "\u{02DA}",
+        "ogonek" => "\u{02DB}",
+        "hungarumlaut" => "\u{02DD}",
+        "caron" => "\u{02C7}",
+        "minus" => "\u{2212}",
+        "fraction" => "\u{2044}",
+        "fi" => "fi",
+        "fl" => "fl",
+        "ff" => "ff",
+        "ffi" => "ffi",
+        "ffl" => "ffl",
+        "Delta" => "\u{2206}",
+        "Omega" => "\u{2126}",
+        "pi" => "\u{03C0}",
+        "partialdiff" => "\u{2202}",
+        "product" => "\u{220F}",
+        "summation" => "\u{2211}",
+        "radical" => "\u{221A}",
+        "infinity" => "\u{221E}",
+        "integral" => "\u{222B}",
+        "approxequal" => "\u{2248}",
+        "notequal" => "\u{2260}",
+        "lessequal" => "\u{2264}",
+        "greaterequal" => "\u{2265}",
+        "lozenge" => "\u{25CA}",
+        "apple" => "\u{F8FF}",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CmapToken {
+    Hex(String),
+    LBracket,
+    RBracket,
+    Word(String),
+}
+
+fn tokenize_cmap_stream(bytes: &[u8]) -> Vec<CmapToken> {
+    let mut tokens = Vec::new();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // PostScript `%` comment to end of line
+        if b == b'%' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Literal string `(...)` with nested parens and backslash escapes
+        if b == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
                 }
             }
-        } else if in_bfrange {
-            let tokens = extract_hex_tokens(line);
-            if tokens.len() >= 3
-                && let (Ok(start), Ok(end)) = (
-                    u16::from_str_radix(tokens[0], 16),
-                    u16::from_str_radix(tokens[1], 16),
-                )
+            continue;
+        }
+        // Dictionary delimiters `<<` and `>>`
+        if b == b'<' {
+            if bytes.get(i + 1) == Some(&b'<') {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            let mut hex = String::new();
+            while i < len && bytes[i] != b'>' {
+                let c = bytes[i];
+                if c.is_ascii_hexdigit() {
+                    hex.push(char::from(c));
+                }
+                i += 1;
+            }
+            if i < len && bytes[i] == b'>' {
+                i += 1;
+            }
+            if !hex.is_empty() {
+                tokens.push(CmapToken::Hex(hex));
+            }
+            continue;
+        }
+        if b == b'>' {
+            if bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            tokens.push(CmapToken::LBracket);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            tokens.push(CmapToken::RBracket);
+            i += 1;
+            continue;
+        }
+        // Word / keyword / name
+        let start = i;
+        if b == b'/' {
+            i += 1;
+        }
+        while i < len {
+            let c = bytes[i];
+            if c.is_ascii_whitespace()
+                || matches!(c, b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%' | b'/')
             {
-                if line.contains('[') {
-                    for (offset, dst) in tokens[2..].iter().enumerate() {
-                        let Some(code) = start.checked_add(offset as u16) else {
-                            break;
-                        };
-                        if code > end {
-                            break;
-                        }
-                        if let Some(uni) = decode_utf16be_hex(dst) {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            tokens.push(CmapToken::Word(
+                String::from_utf8_lossy(&bytes[start..i]).to_string(),
+            ));
+        } else {
+            i += 1;
+        }
+    }
+
+    tokens
+}
+
+/// Token-stream parser for PDF `/ToUnicode` CMap `beginbfchar` and `beginbfrange` sections.
+/// Supports multi-line `beginbfrange` `[ ... ]` destination arrays, multi-scalar UTF-16BE
+/// ligatures (e.g. `<092A094D0930>` = `प्र`), and UTF-16BE surrogate pairs.
+fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
+    let tokens = tokenize_cmap_stream(bytes);
+    let mut map = HashMap::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        match &tokens[i] {
+            CmapToken::Word(w) if w == "beginbfchar" => {
+                i += 1;
+                while i < tokens.len() {
+                    if matches!(&tokens[i], CmapToken::Word(w) if w == "endbfchar") {
+                        i += 1;
+                        break;
+                    }
+                    if let (Some(CmapToken::Hex(src)), Some(CmapToken::Hex(dst))) =
+                        (tokens.get(i), tokens.get(i + 1))
+                    {
+                        if let (Ok(code), Some(uni)) =
+                            (u16::from_str_radix(src, 16), decode_utf16be_hex(dst))
+                        {
                             map.insert(code, uni);
                         }
-                    }
-                } else if let Ok(base_cp) = u32::from_str_radix(tokens[2], 16) {
-                    for code in start..=end {
-                        let cp = base_cp + (code - start) as u32;
-                        if let Some(ch) = char::from_u32(cp) {
-                            map.insert(code, ch.to_string());
-                        }
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
                 }
+            }
+            CmapToken::Word(w) if w == "beginbfrange" => {
+                i += 1;
+                while i < tokens.len() {
+                    if matches!(&tokens[i], CmapToken::Word(w) if w == "endbfrange") {
+                        i += 1;
+                        break;
+                    }
+                    let (Some(CmapToken::Hex(start_hex)), Some(CmapToken::Hex(end_hex))) =
+                        (tokens.get(i), tokens.get(i + 1))
+                    else {
+                        i += 1;
+                        continue;
+                    };
+                    let (Ok(start), Ok(end)) = (
+                        u16::from_str_radix(start_hex, 16),
+                        u16::from_str_radix(end_hex, 16),
+                    ) else {
+                        i += 2;
+                        continue;
+                    };
+                    i += 2;
+                    match tokens.get(i) {
+                        Some(CmapToken::LBracket) => {
+                            i += 1;
+                            let mut offset = 0u16;
+                            while i < tokens.len() {
+                                match &tokens[i] {
+                                    CmapToken::RBracket => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    CmapToken::Word(w) if w == "endbfrange" => {
+                                        break;
+                                    }
+                                    CmapToken::Hex(dst) => {
+                                        if let Some(code) = start.checked_add(offset)
+                                            && code <= end
+                                            && let Some(uni) = decode_utf16be_hex(dst)
+                                        {
+                                            map.insert(code, uni);
+                                        }
+                                        offset = offset.saturating_add(1);
+                                        i += 1;
+                                    }
+                                    _ => {
+                                        i += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Some(CmapToken::Hex(dst_hex)) => {
+                            if start <= end
+                                && let Some(base_units) = hex_to_utf16be_units(dst_hex)
+                                && let Some(&last_base) = base_units.last()
+                            {
+                                let last_idx = base_units.len() - 1;
+                                let mut units = base_units;
+                                for code in start..=end {
+                                    let delta = code - start;
+                                    if let Some(val) = last_base.checked_add(delta) {
+                                        units[last_idx] = val;
+                                        map.insert(code, String::from_utf16_lossy(&units));
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                i += 1;
             }
         }
     }
@@ -1870,36 +3028,63 @@ fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
     map
 }
 
-fn extract_hex_tokens(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(open) = rest.find('<') {
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('>') {
-            let tok = after[..close].trim();
-            if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_hexdigit()) {
-                out.push(tok);
-            }
-            rest = &after[close + 1..];
-        } else {
-            break;
-        }
+fn hex_to_utf16be_units(hex_str: &str) -> Option<Vec<u16>> {
+    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    out
+    if hex_str.len().is_multiple_of(4) {
+        let mut units = Vec::with_capacity(hex_str.len() / 4);
+        for i in (0..hex_str.len()).step_by(4) {
+            units.push(u16::from_str_radix(&hex_str[i..i + 4], 16).ok()?);
+        }
+        return Some(units);
+    }
+    if hex_str.len() <= 4 {
+        return Some(vec![u16::from_str_radix(hex_str, 16).ok()?]);
+    }
+    // Odd/6-hex-digit scalar fallback
+    let cp = u32::from_str_radix(hex_str, 16).ok()?;
+    let ch = char::from_u32(cp)?;
+    let mut buf = [0u16; 2];
+    Some(ch.encode_utf16(&mut buf).to_vec())
 }
 
 fn decode_utf16be_hex(hex_str: &str) -> Option<String> {
-    if !hex_str.len().is_multiple_of(4) {
-        return u32::from_str_radix(hex_str, 16)
-            .ok()
-            .and_then(char::from_u32)
-            .map(|c| c.to_string());
-    }
-    let mut units = Vec::with_capacity(hex_str.len() / 4);
-    for i in (0..hex_str.len()).step_by(4) {
-        units.push(u16::from_str_radix(&hex_str[i..i + 4], 16).ok()?);
-    }
+    let units = hex_to_utf16be_units(hex_str)?;
     Some(String::from_utf16_lossy(&units))
+}
+
+fn decode_winansi_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}', // „
+        0x85 => '\u{2026}', // …
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}', // ˆ
+        0x89 => '\u{2030}', // ‰
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}', // ‹
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}', // ‘
+        0x92 => '\u{2019}', // ’
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}', // •
+        0x96 => '\u{2013}', // –
+        0x97 => '\u{2014}', // —
+        0x98 => '\u{02DC}', // ˜
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}', // ›
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        other => char::from(other),
+    }
 }
 
 /// Decode PDF literal/hex string bytes preserving WinAnsi/CP1252 characters used by
@@ -1918,37 +3103,7 @@ fn decode_pdf_string_bytes(bytes: &[u8]) -> String {
 
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
-        let ch = match b {
-            0x80 => '\u{20AC}',
-            0x82 => '\u{201A}',
-            0x83 => '\u{0192}',
-            0x84 => '\u{201E}', // „
-            0x85 => '\u{2026}', // …
-            0x86 => '\u{2020}',
-            0x87 => '\u{2021}',
-            0x88 => '\u{02C6}', // ˆ
-            0x89 => '\u{2030}', // ‰
-            0x8A => '\u{0160}',
-            0x8B => '\u{2039}', // ‹
-            0x8C => '\u{0152}',
-            0x8E => '\u{017D}',
-            0x91 => '\u{2018}', // ‘
-            0x92 => '\u{2019}', // ’
-            0x93 => '\u{201C}',
-            0x94 => '\u{201D}',
-            0x95 => '\u{2022}', // •
-            0x96 => '\u{2013}', // –
-            0x97 => '\u{2014}', // —
-            0x98 => '\u{02DC}', // ˜
-            0x99 => '\u{2122}',
-            0x9A => '\u{0161}',
-            0x9B => '\u{203A}', // ›
-            0x9C => '\u{0153}',
-            0x9E => '\u{017E}',
-            0x9F => '\u{0178}',
-            other => char::from(other),
-        };
-        out.push(ch);
+        out.push(decode_winansi_byte(b));
     }
     out
 }
