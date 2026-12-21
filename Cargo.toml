@@ -8,6 +8,7 @@ members = [
     "crates/akshar-web",
     "crates/akshar-cli",
     "crates/akshar-bench",
+    "crates/akshar-release-notes",
     "xtask",
 ]
 

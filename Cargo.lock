@@ -142,6 +142,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "akshar-release-notes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "akshar-transcode"
 version = "0.1.0"
 dependencies = [
