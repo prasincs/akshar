@@ -72,6 +72,28 @@ pub enum VisualVerdict {
     Skipped,
 }
 
+/// Overall evaluation status for a page or document visual verification report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualReportStatus {
+    /// At least one text block was visually evaluated and mean score met the pass threshold.
+    Pass,
+    /// At least one text block was visually evaluated and mean score fell below the pass threshold.
+    Fail,
+    /// No text blocks were evaluated (e.g. blank or image-only page/document); never treated as a pass.
+    NotEvaluated,
+}
+
+impl VisualReportStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::NotEvaluated => "not_evaluated",
+        }
+    }
+}
+
 /// Per-block visual-semantic comparison scores and diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockVisualReport {
@@ -99,12 +121,13 @@ pub struct BlockVisualReport {
 pub struct PageVisualReport {
     pub page_number: usize,
     pub extraction_mode: String,
+    pub status: VisualReportStatus,
     pub evaluated_blocks: usize,
     pub passed_blocks: usize,
     pub warned_blocks: usize,
     pub failed_blocks: usize,
-    pub mean_visual_score: f32,
-    pub min_visual_score: f32,
+    pub mean_visual_score: Option<f32>,
+    pub min_visual_score: Option<f32>,
     pub blocks: Vec<BlockVisualReport>,
 }
 
@@ -113,12 +136,13 @@ pub struct PageVisualReport {
 pub struct DocumentVisualReport {
     pub page_count: usize,
     pub evaluated_pages: usize,
+    pub status: VisualReportStatus,
     pub evaluated_blocks: usize,
     pub passed_blocks: usize,
     pub warned_blocks: usize,
     pub failed_blocks: usize,
-    pub mean_visual_score: f32,
-    pub min_visual_score: f32,
+    pub mean_visual_score: Option<f32>,
+    pub min_visual_score: Option<f32>,
     pub pages: Vec<PageVisualReport>,
 }
 
@@ -1206,10 +1230,29 @@ pub fn verify_extracted_document_visually(
         bg_color: WHITE,
     };
 
-    let page_filter: Option<HashSet<usize>> = cfg
-        .pages
-        .as_ref()
-        .map(|ps| ps.iter().copied().collect());
+    let available_pages = extracted.page_count.min(hayro_pages.len());
+    let page_filter: Option<HashSet<usize>> = if let Some(ref requested) = cfg.pages {
+        if requested.is_empty() {
+            bail!("requested page list is empty");
+        }
+        let mut out_of_range: Vec<usize> = requested
+            .iter()
+            .copied()
+            .filter(|&p| p == 0 || p > available_pages)
+            .collect();
+        if !out_of_range.is_empty() {
+            out_of_range.sort_unstable();
+            out_of_range.dedup();
+            bail!(
+                "requested page(s) {:?} out of range (document has {} page(s))",
+                out_of_range,
+                available_pages
+            );
+        }
+        Some(requested.iter().copied().collect())
+    } else {
+        None
+    };
 
     let mut page_reports = Vec::new();
     let mut doc_eval_blocks = 0usize;
@@ -1297,36 +1340,54 @@ pub fn verify_extracted_document_visually(
             doc_min_score = doc_min_score.min(p_min);
         }
 
+        let (p_mean, p_min_opt, p_status) = if p_eval > 0 {
+            let mean = p_sum / p_eval as f32;
+            let status = if mean >= cfg.pass_threshold {
+                VisualReportStatus::Pass
+            } else {
+                VisualReportStatus::Fail
+            };
+            (Some(mean), Some(p_min), status)
+        } else {
+            (None, None, VisualReportStatus::NotEvaluated)
+        };
+
         page_reports.push(PageVisualReport {
             page_number: ep.page_number,
             extraction_mode: ep.extraction_mode.clone(),
+            status: p_status,
             evaluated_blocks: p_eval,
             passed_blocks: p_pass,
             warned_blocks: p_warn,
             failed_blocks: p_fail,
-            mean_visual_score: if p_eval > 0 { p_sum / p_eval as f32 } else { 1.0 },
-            min_visual_score: if p_eval > 0 { p_min } else { 1.0 },
+            mean_visual_score: p_mean,
+            min_visual_score: p_min_opt,
             blocks: block_reports,
         });
     }
 
+    let (doc_mean, doc_min_opt, doc_status) = if doc_eval_blocks > 0 {
+        let mean = doc_score_sum / doc_eval_blocks as f32;
+        let status = if mean >= cfg.pass_threshold {
+            VisualReportStatus::Pass
+        } else {
+            VisualReportStatus::Fail
+        };
+        (Some(mean), Some(doc_min_score), status)
+    } else {
+        (None, None, VisualReportStatus::NotEvaluated)
+    };
+
     Ok(DocumentVisualReport {
         page_count: extracted.page_count,
         evaluated_pages: page_reports.len(),
+        status: doc_status,
         evaluated_blocks: doc_eval_blocks,
         passed_blocks: doc_passed,
         warned_blocks: doc_warned,
         failed_blocks: doc_failed,
-        mean_visual_score: if doc_eval_blocks > 0 {
-            doc_score_sum / doc_eval_blocks as f32
-        } else {
-            1.0
-        },
-        min_visual_score: if doc_eval_blocks > 0 {
-            doc_min_score
-        } else {
-            1.0
-        },
+        mean_visual_score: doc_mean,
+        min_visual_score: doc_min_opt,
         pages: page_reports,
     })
 }

@@ -4,8 +4,8 @@ use akshar_cli::db::Database;
 use akshar_cli::export_feedback::{FeedbackTarget, export_feedback};
 use akshar_cli::server::{AppState, build_router};
 use akshar_pdf::{
-    DocumentVisualReport, ExportPdfBlock, ExportPdfMode, VisualVerdict, VisualVerifyConfig,
-    export_unicode_pdf, extract_document_from_bytes, verify_document_visually,
+    DocumentVisualReport, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
+    VisualVerifyConfig, export_unicode_pdf, extract_document_from_bytes, verify_document_visually,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -287,28 +287,30 @@ async fn main() -> Result<()> {
             let report = verify_document_visually(&pdf_bytes, &fonts, &cfg)?;
 
             println!(
-                "Visual-Semantic Verification: {} | pages={}/{} | blocks={} (pass={}, warn={}, fail={}) | mean={:.3} min={:.3}",
+                "Visual-Semantic Verification: {} | status={} | pages={}/{} | blocks={} (pass={}, warn={}, fail={}) | mean={} min={}",
                 input.display(),
+                report.status.as_str(),
                 report.evaluated_pages,
                 report.page_count,
                 report.evaluated_blocks,
                 report.passed_blocks,
                 report.warned_blocks,
                 report.failed_blocks,
-                report.mean_visual_score,
-                report.min_visual_score,
+                fmt_opt_score(report.mean_visual_score),
+                fmt_opt_score(report.min_visual_score),
             );
             for p in &report.pages {
                 println!(
-                    "  p.{:<3} [{}] blocks={} pass={} warn={} fail={} mean={:.3} min={:.3}",
+                    "  p.{:<3} [{} | {}] blocks={} pass={} warn={} fail={} mean={} min={}",
                     p.page_number,
                     p.extraction_mode,
+                    p.status.as_str(),
                     p.evaluated_blocks,
                     p.passed_blocks,
                     p.warned_blocks,
                     p.failed_blocks,
-                    p.mean_visual_score,
-                    p.min_visual_score
+                    fmt_opt_score(p.mean_visual_score),
+                    fmt_opt_score(p.min_visual_score)
                 );
                 for b in &p.blocks {
                     if b.verdict == VisualVerdict::Fail {
@@ -341,12 +343,20 @@ async fn main() -> Result<()> {
                 println!("Wrote HTML visual diff report to {}", html_path.display());
             }
 
-            if report.evaluated_blocks > 0 && report.mean_visual_score < min_score {
-                bail!(
-                    "mean visual-semantic score {:.3} fell below --min-score {:.3}",
-                    report.mean_visual_score,
-                    min_score
-                );
+            match report.status {
+                VisualReportStatus::Pass => {}
+                VisualReportStatus::NotEvaluated => {
+                    bail!(
+                        "visual verification was not evaluated: 0 text blocks found in selected page(s) (blank or image-only PDF)"
+                    );
+                }
+                VisualReportStatus::Fail => {
+                    bail!(
+                        "mean visual-semantic score {} fell below --min-score {:.3}",
+                        fmt_opt_score(report.mean_visual_score),
+                        min_score
+                    );
+                }
             }
         }
     }
@@ -378,7 +388,17 @@ fn parse_page_spec(spec: &str) -> Result<Vec<usize>> {
             pages.push(p);
         }
     }
+    if pages.is_empty() {
+        bail!("--pages must specify at least one 1-based page number");
+    }
     Ok(pages)
+}
+
+fn fmt_opt_score(score: Option<f32>) -> String {
+    match score {
+        Some(v) => format!("{v:.3}"),
+        None => "n/a".to_string(),
+    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -432,27 +452,30 @@ fn render_visual_report_html(title: &str, report: &DocumentVisualReport) -> Stri
          <div class=\"legend\">Each strip shows: <strong>Top</strong> = Original PDF crop · <strong>Middle</strong> = Re-rendered parsed Unicode · <strong>Bottom</strong> = Diff overlay (charcoal = match, <span style=\"color:#b91c1c\">red = only in PDF</span>, <span style=\"color:#1d4ed8\">blue = only in parsed</span>)</div>\
          <div class=\"summary\">\
          <span class=\"pill\">File: {esc_title}</span>\
+         <span class=\"pill\">Status: {}</span>\
          <span class=\"pill\">Pages: {}/{}</span>\
          <span class=\"pill\">Blocks: {} (Pass {}, Warn {}, Fail {})</span>\
-         <span class=\"pill\">Mean Score: {:.3}</span>\
-         <span class=\"pill\">Min Score: {:.3}</span>\
+         <span class=\"pill\">Mean Score: {}</span>\
+         <span class=\"pill\">Min Score: {}</span>\
          </div>",
+        report.status.as_str(),
         report.evaluated_pages,
         report.page_count,
         report.evaluated_blocks,
         report.passed_blocks,
         report.warned_blocks,
         report.failed_blocks,
-        report.mean_visual_score,
-        report.min_visual_score,
+        fmt_opt_score(report.mean_visual_score),
+        fmt_opt_score(report.min_visual_score),
     );
 
     for p in &report.pages {
         out.push_str(&format!(
-            "<h2>Page {} ({}) — mean {:.3}, fail {}</h2>",
+            "<h2>Page {} ({} · {}) — mean {}, fail {}</h2>",
             p.page_number,
             html_escape(&p.extraction_mode),
-            p.mean_visual_score,
+            p.status.as_str(),
+            fmt_opt_score(p.mean_visual_score),
             p.failed_blocks
         ));
         for b in &p.blocks {

@@ -579,3 +579,118 @@ async fn e2e_public_corpus_auth_guard_honeypot_k2_consensus_and_feedback_export(
     let decoded = image::load_from_memory(&crop_bytes).unwrap();
     assert!(decoded.width() > 10 && decoded.height() > 5);
 }
+
+#[test]
+fn cli_verify_visual_rejects_out_of_range_pages_and_blank_pdf_while_passing_positive_control() {
+    use akshar_cli::assets::embedded_font_bytes;
+    use akshar_pdf::{ExportPdfBlock, ExportPdfMode, export_unicode_pdf};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fonts = embedded_font_bytes().unwrap();
+
+    // Positive 1-page control PDF
+    let pos_pdf_bytes = export_unicode_pdf(
+        "positive-control",
+        &[ExportPdfBlock::simple(
+            1,
+            "नेपाल सरकार — सार्वजनिक प्रशासन तथा कानून मन्त्रालय".to_string(),
+            None,
+        )],
+        ExportPdfMode::Nepali,
+        &fonts,
+    )
+    .unwrap();
+    let pos_path = tmp.path().join("positive_1p.pdf");
+    std::fs::write(&pos_path, &pos_pdf_bytes).unwrap();
+
+    // Blank 1-page PDF (0 text blocks)
+    let mut blank_doc = Document::with_version("1.4");
+    let pages_id = blank_doc.new_object_id();
+    let content_id = blank_doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+    let page_id = blank_doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    blank_doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = blank_doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    blank_doc.trailer.set("Root", catalog_id);
+    let mut blank_bytes = Vec::new();
+    blank_doc.save_to(&mut blank_bytes).unwrap();
+    let blank_path = tmp.path().join("blank_1p.pdf");
+    std::fs::write(&blank_path, &blank_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_akshar");
+
+    // 1. Positive control (--pages 1) exits 0 and prints status=pass
+    let out_ok = Command::new(bin)
+        .args(["verify-visual", pos_path.to_str().unwrap(), "--pages", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "expected exit 0 on positive control: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_ok.stdout).contains("status=pass"));
+
+    // 2. Out-of-range --pages 2 on 1-page PDF must exit non-zero
+    let out_oob = Command::new(bin)
+        .args(["verify-visual", pos_path.to_str().unwrap(), "--pages", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        !out_oob.status.success(),
+        "--pages 2 on 1-page PDF must NOT exit 0"
+    );
+    assert!(String::from_utf8_lossy(&out_oob.stderr).contains("out of range"));
+
+    // 3. Mixed --pages 1,2 on 1-page PDF must ALSO exit non-zero
+    let out_mixed = Command::new(bin)
+        .args([
+            "verify-visual",
+            pos_path.to_str().unwrap(),
+            "--pages",
+            "1,2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_mixed.status.success(),
+        "--pages 1,2 on 1-page PDF must NOT exit 0"
+    );
+    assert!(String::from_utf8_lossy(&out_mixed.stderr).contains("out of range"));
+
+    // 4. Blank 1-page PDF must report not_evaluated (not 1.0) and exit non-zero
+    let out_blank = Command::new(bin)
+        .args(["verify-visual", blank_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let blank_stdout = String::from_utf8_lossy(&out_blank.stdout);
+    let blank_stderr = String::from_utf8_lossy(&out_blank.stderr);
+    assert!(
+        !out_blank.status.success(),
+        "blank PDF must NOT exit 0: stdout={blank_stdout} stderr={blank_stderr}"
+    );
+    assert!(
+        blank_stdout.contains("status=not_evaluated") && blank_stdout.contains("mean=n/a"),
+        "expected status=not_evaluated & mean=n/a, got: {blank_stdout}"
+    );
+    assert!(
+        !blank_stdout.contains("mean=1.000"),
+        "blank PDF must never print mean=1.000: {blank_stdout}"
+    );
+}

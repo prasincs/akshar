@@ -23,6 +23,6 @@ pub use render::{
 pub use ttf_embed::{OriginalTtfBundle, extract_original_ttf_fonts};
 pub use visual_verify::{
     BlockVisualReport, DocumentVisualReport, PageVisualReport, SemanticTextSimilarity,
-    VisualVerdict, VisualVerifyConfig, compare_block_visual_against_text,
+    VisualReportStatus, VisualVerdict, VisualVerifyConfig, compare_block_visual_against_text,
     semantic_text_similarity, verify_document_visually, verify_extracted_document_visually,
 };

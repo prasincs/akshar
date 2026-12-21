@@ -1,8 +1,9 @@
 use akshar_pdf::{
-    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VisualVerdict, VisualVerifyConfig,
-    compare_block_visual_against_text, export_unicode_pdf, extract_document_from_bytes,
-    semantic_text_similarity, verify_document_visually,
+    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
+    VisualVerifyConfig, compare_block_visual_against_text, export_unicode_pdf,
+    extract_document_from_bytes, semantic_text_similarity, verify_document_visually,
 };
+use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,15 +55,16 @@ fn visual_verify_clean_nepali_and_mixed_english_pdf_passes_with_high_fidelity() 
     let report = verify_document_visually(&pdf, &fonts, &cfg).expect("visual verify");
 
     assert_eq!(report.evaluated_pages, 1);
+    assert_eq!(report.status, VisualReportStatus::Pass);
     assert!(report.evaluated_blocks >= 4, "got {}", report.evaluated_blocks);
     assert_eq!(
         report.failed_blocks, 0,
         "Expected 0 failed blocks on clean PDF, got report: {report:#?}"
     );
+    let mean = report.mean_visual_score.expect("mean score present");
     assert!(
-        report.mean_visual_score >= 0.85,
-        "Expected high mean visual score >= 0.85 on clean PDF, got {:.3}",
-        report.mean_visual_score
+        mean >= 0.85,
+        "Expected high mean visual score >= 0.85 on clean PDF, got {mean:.3}"
     );
     // Verify diff strip PNGs are valid PNG headers
     for blk in &report.pages[0].blocks {
@@ -287,4 +289,94 @@ fn semantic_text_similarity_handles_human_reading_tolerances_and_flags_defects()
         scrambled.semantic_score < 0.65,
         "Scrambled text should fail semantic threshold, got {scrambled:#?}"
     );
+}
+
+fn build_blank_one_page_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save blank 1-page PDF");
+    out
+}
+
+#[test]
+fn visual_verify_rejects_out_of_range_pages_and_marks_blank_pdf_not_evaluated() {
+    let fonts = load_repo_fonts();
+
+    // Positive control: 1-page Nepali fixture passes with --pages 1
+    let positive_pdf = build_unicode_nepali_sample_pdf(
+        &["नेपाल सरकार — सार्वजनिक प्रशासन तथा कानून मन्त्रालय"],
+        &fonts,
+    );
+    let ok_cfg = VisualVerifyConfig {
+        pages: Some(vec![1]),
+        ..VisualVerifyConfig::default()
+    };
+    let ok_report = verify_document_visually(&positive_pdf, &fonts, &ok_cfg)
+        .expect("page 1 on 1-page PDF should succeed");
+    assert_eq!(ok_report.status, VisualReportStatus::Pass);
+    assert!(ok_report.evaluated_blocks > 0);
+    assert!(ok_report.mean_visual_score.is_some_and(|s| s >= 0.85));
+
+    // Out-of-range single page (--pages 2 on 1-page PDF) must return Err
+    let oob_single = verify_document_visually(
+        &positive_pdf,
+        &fonts,
+        &VisualVerifyConfig {
+            pages: Some(vec![2]),
+            ..VisualVerifyConfig::default()
+        },
+    );
+    let err_single = oob_single.expect_err("page 2 on 1-page PDF must fail");
+    assert!(
+        err_single.to_string().contains("out of range"),
+        "unexpected error: {err_single}"
+    );
+
+    // Out-of-range in a mixed list (--pages 1,2 on 1-page PDF) must ALSO return Err
+    let oob_mixed = verify_document_visually(
+        &positive_pdf,
+        &fonts,
+        &VisualVerifyConfig {
+            pages: Some(vec![1, 2]),
+            ..VisualVerifyConfig::default()
+        },
+    );
+    let err_mixed = oob_mixed.expect_err("mixed page list [1, 2] on 1-page PDF must fail");
+    assert!(
+        err_mixed.to_string().contains("out of range"),
+        "unexpected error: {err_mixed}"
+    );
+
+    // Blank / image-only 1-page PDF must report NotEvaluated with None scores (never 1.0 / Pass)
+    let blank_pdf = build_blank_one_page_pdf();
+    let blank_report = verify_document_visually(&blank_pdf, &fonts, &VisualVerifyConfig::default())
+        .expect("blank PDF produces NotEvaluated report");
+    assert_eq!(blank_report.evaluated_blocks, 0);
+    assert_eq!(blank_report.status, VisualReportStatus::NotEvaluated);
+    assert_eq!(blank_report.mean_visual_score, None);
+    assert_eq!(blank_report.min_visual_score, None);
+    assert_eq!(blank_report.pages.len(), 1);
+    assert_eq!(blank_report.pages[0].status, VisualReportStatus::NotEvaluated);
+    assert_eq!(blank_report.pages[0].mean_visual_score, None);
 }
