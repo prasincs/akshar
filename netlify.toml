@@ -1,16 +1,14 @@
 # Netlify configuration for akshar static browser Wasm PR previews.
 #
-# GitHub Actions (.github/workflows/netlify-preview.yml) builds `target/static-dist`
-# via `cargo xtask build-static --public-url /` and deploys PR previews using this
-# config. If connected directly to Netlify builds, the `[build]` section below works
-# standalone as well.
+# Builds are handled exclusively by GitHub Actions (.github/workflows/netlify-preview.yml)
+# ONLY when a PR carries the `preview` label, uploading pre-built `target/static-dist`
+# via `actions-netlify` (0 Netlify build minutes consumed).
+# `ignore = "exit 0"` disables Netlify's own Git-triggered buildbot so pushes without
+# the `preview` label never consume Netlify build credits.
 
 [build]
-  command = "rustup target add wasm32-unknown-unknown && cargo xtask build-static --public-url /"
   publish = "target/static-dist"
-
-[build.environment]
-  RUSTUP_TOOLCHAIN = "stable"
+  ignore = "exit 0"
 
 # Proper MIME type and aggressive caching for content-hashed Wasm & static assets
 [[headers]]

@@ -2,18 +2,7 @@ name: Deploy Wasm Preview (Netlify)
 
 on:
   pull_request:
-    paths:
-      - 'crates/akshar-web/**'
-      - 'crates/akshar-pdf/**'
-      - 'crates/akshar-transcode/**'
-      - 'crates/akshar-types/**'
-      - 'xtask/**'
-      - 'assets/fonts/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'Trunk.static.toml'
-      - 'netlify.toml'
-      - '.github/workflows/netlify-preview.yml'
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +21,9 @@ concurrency:
 
 jobs:
   build-and-deploy-preview:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'preview')
     runs-on: ubuntu-latest
     steps:
       - name: Check Netlify credentials and resolve Site ID
@@ -65,7 +57,7 @@ jobs:
             TARGET_NAME="$(printf '%s-%s-previews' "$REPO_OWNER" "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
             SITE_ID="$(curl -fsSL -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
               "https://api.netlify.com/api/v1/sites?filter=all&per_page=100" \
-              | jq -r --arg name "$TARGET_NAME" 'map(select(.name == $name or .name == "akshar-previews" or .name == "akshar")) | .[0].id // empty')"
+              | jq -r --arg name "$TARGET_NAME" 'map(select(.name == $name or .name == "akshar-preview" or .name == "akshar-previews" or .name == "akshar")) | .[0].id // empty')"
             if [ -z "$SITE_ID" ]; then
               SITE_ID="$(curl -sS -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
                 -H "Content-Type: application/json" \
