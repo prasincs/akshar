@@ -25,21 +25,24 @@ concurrency:
   group: "netlify-preview-${{ github.event.pull_request.number || github.ref }}"
   cancel-in-progress: true
 
-# Required repository secrets (Settings -> Secrets and variables -> Actions):
+# Required repository secret (Settings -> Secrets and variables -> Actions):
 #   NETLIFY_AUTH_TOKEN - Netlify personal access token
-#   NETLIFY_SITE_ID    - Netlify site API ID for akshar previews
+# Optional repository secret:
+#   NETLIFY_SITE_ID    - Netlify site API ID (if omitted, auto-resolves or creates `prasincs-akshar-previews`)
 
 jobs:
   build-and-deploy-preview:
     runs-on: ubuntu-latest
     steps:
-      - name: Check Netlify credentials
+      - name: Check Netlify credentials and resolve Site ID
         id: check_creds
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
           NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
           if [ -n "$PR_NUMBER" ]; then
             ALIAS="pr-${PR_NUMBER}"
@@ -48,13 +51,43 @@ jobs:
           fi
           echo "alias=${ALIAS:-preview}" >> "$GITHUB_OUTPUT"
 
-          if [ -n "$NETLIFY_AUTH_TOKEN" ] && [ -n "$NETLIFY_SITE_ID" ]; then
+          if [ -z "$NETLIFY_AUTH_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Netlify PR Preview Skipped"
+              echo "Set \`NETLIFY_AUTH_TOKEN\` repository secret to enable automatic PR Wasm previews (fork PRs do not expose repository secrets)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SITE_ID="$NETLIFY_SITE_ID"
+          if [ -z "$SITE_ID" ]; then
+            TARGET_NAME="$(printf '%s-%s-previews' "$REPO_OWNER" "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
+            SITE_ID="$(curl -fsSL -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+              "https://api.netlify.com/api/v1/sites?filter=all&per_page=100" \
+              | jq -r --arg name "$TARGET_NAME" 'map(select(.name == $name or .name == "akshar-previews" or .name == "akshar")) | .[0].id // empty')"
+            if [ -z "$SITE_ID" ]; then
+              SITE_ID="$(curl -sS -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "{\"name\":\"${TARGET_NAME}\"}" \
+                "https://api.netlify.com/api/v1/sites" | jq -r '.id // empty')"
+            fi
+            if [ -z "$SITE_ID" ]; then
+              SITE_ID="$(curl -fsSL -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d '{}' \
+                "https://api.netlify.com/api/v1/sites" | jq -r '.id // empty')"
+            fi
+          fi
+
+          if [ -n "$SITE_ID" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "site_id=${SITE_ID}" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             {
               echo "### Netlify PR Preview Skipped"
-              echo "Set \`NETLIFY_AUTH_TOKEN\` and \`NETLIFY_SITE_ID\` repository secrets to enable automatic PR Wasm previews (fork PRs do not expose repository secrets)."
+              echo "Could not resolve or create a Netlify Site ID automatically. Set \`NETLIFY_SITE_ID\` repository secret."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -110,7 +143,7 @@ jobs:
           fails-without-credentials: false
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          NETLIFY_SITE_ID: ${{ steps.check_creds.outputs.site_id }}
         timeout-minutes: 5
 
       - name: Publish preview summary
