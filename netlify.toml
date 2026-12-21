@@ -1,0 +1,40 @@
+# Netlify configuration for akshar static browser Wasm PR previews.
+#
+# GitHub Actions (.github/workflows/netlify-preview.yml) builds `target/static-dist`
+# via `cargo xtask build-static --public-url /` and deploys PR previews using this
+# config. If connected directly to Netlify builds, the `[build]` section below works
+# standalone as well.
+
+[build]
+  command = "rustup target add wasm32-unknown-unknown && cargo xtask build-static --public-url /"
+  publish = "target/static-dist"
+
+[build.environment]
+  RUSTUP_TOOLCHAIN = "stable"
+
+# Proper MIME type and aggressive caching for content-hashed Wasm & static assets
+[[headers]]
+  for = "/*.wasm"
+  [headers.values]
+    Content-Type = "application/wasm"
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/fonts/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "SAMEORIGIN"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+
+# SPA client-side routing fallback (`/doc/:id`, `/scratchpad`, etc.)
+# `force = false` ensures real files (.wasm, .js, .css, .ttf, .svg) are served directly.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+  force = false

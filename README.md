@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/Rust-2024_Edition-0f172a?style=for-the-badge&logo=rust" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/WebAssembly-Zero_Backend-047857?style=for-the-badge&logo=webassembly" alt="WebAssembly" />
   <img src="https://img.shields.io/badge/Verified-5%2C000%2B_Oracle_%26_Proptest-1d4ed8?style=for-the-badge" alt="Differential Oracle & Proptest Verified" />
-  <a href="THIRD_PARTY_NOTICES.md"><img src="https://img.shields.io/badge/License-MIT_OR_Apache--2.0-475569?style=for-the-badge" alt="MIT OR Apache-2.0" /></a>
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/License-MIT_OR_Apache--2.0-475569?style=for-the-badge" alt="MIT OR Apache-2.0" /></a>
 </p>
 
 <p>
@@ -314,6 +314,6 @@ Before opening a Pull Request, read **[`AGENTS.md`](AGENTS.md)** — the authori
 
 ## Licensing & Third-Party Attributions
 
-- **Code:** Dual-licensed under **MIT OR Apache-2.0**.
+- **Code:** Dual-licensed under **MIT OR Apache-2.0** (see [`LICENSE.md`](LICENSE.md), [`LICENSE-MIT`](LICENSE-MIT), and [`LICENSE-APACHE`](LICENSE-APACHE)).
 - **Bundled Fonts (`assets/fonts/`):** `NotoSansDevanagari-{Regular,Bold}.ttf` and `NotoSans-{Regular,Bold}.ttf` are licensed under the **SIL Open Font License 1.1** (see [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)).
 - **Legacy Font Mapping Tables (`crates/akshar-transcode/src/map.json`):** Derived from `casualsnek/npttf2utf` / `globalpolicy/UnicodeToPreeti` under the **MIT License** (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
