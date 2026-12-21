@@ -10,6 +10,7 @@ description = "Pure-Rust, zero-I/O, wasm32-compatible Nepali legacy TTF (Preeti,
 
 [dependencies]
 akshar-types.workspace = true
+memchr = "2"
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
