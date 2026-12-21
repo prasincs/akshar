@@ -186,7 +186,9 @@ impl TranscodeEngine {
             );
         }
 
-        // Siddhi uses Preeti's layout except `<` (0x3C) maps to `र` instead of `?`.
+        // Siddhi uses Preeti's layout except `<` (0x3C) maps to `र` instead of `?`,
+        // and ASCII digits `0–9` map directly to Devanagari digits `०–९` (digit-as-digit
+        // like Fontasy Himali TT / PCS NEPALI).
         if !fonts.contains_key(&LegacyFont::Siddhi)
             && let Some(preeti) = fonts.get(&LegacyFont::Preeti)
         {
@@ -195,6 +197,23 @@ impl TranscodeEngine {
                 text: "र".into(),
                 flags: str_flags("र"),
             });
+            for (digit, dev) in [
+                (b'0', "०"),
+                (b'1', "१"),
+                (b'2', "२"),
+                (b'3', "३"),
+                (b'4', "४"),
+                (b'5', "५"),
+                (b'6', "६"),
+                (b'7', "७"),
+                (b'8', "८"),
+                (b'9', "९"),
+            ] {
+                siddhi_map.ascii[digit as usize] = Some(MappedValue {
+                    text: dev.into(),
+                    flags: str_flags(dev),
+                });
+            }
             fonts.insert(
                 LegacyFont::Siddhi,
                 CompiledFontRules {
@@ -1456,7 +1475,10 @@ fn try_extract_parenthesized_marker(tok: &str) -> Option<(String, &str)> {
 
 #[inline]
 fn is_digit_as_digit_font(font: LegacyFont) -> bool {
-    matches!(font, LegacyFont::FontasyHimaliTt | LegacyFont::PcsNepali)
+    matches!(
+        font,
+        LegacyFont::FontasyHimaliTt | LegacyFont::PcsNepali | LegacyFont::Siddhi
+    )
 }
 
 #[inline]

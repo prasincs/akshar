@@ -133,6 +133,31 @@ fn community_regressions_jsonl_passes() {
     assert!(count >= 5, "expected community regression records");
 }
 
+#[test]
+fn issue23_siddhi_digit_row_and_numbering_markers() {
+    // ASCII digits 0-9 map directly to Devanagari ०-९ under LegacyFont::Siddhi
+    assert_eq!(transcode("2082", LegacyFont::Siddhi), "२०८२");
+    assert_eq!(transcode("0123456789", LegacyFont::Siddhi), "०१२३४५६७८९");
+    assert_eq!(transcode("2082.03.30", LegacyFont::Siddhi), "२०८२।०३।३०");
+
+    // Parenthesized numbering markers `(1)`..`(99)` map to `(१)`..`(९९)` cleanly
+    assert_eq!(
+        transcode("(1) g]kfn (12) ;<sf<", LegacyFont::Siddhi),
+        "(१) नेपाल (१२) सरकार"
+    );
+
+    // `<` -> `र` remains intact and Tier-1 ABCDEE+Siddhi spans transcode digits cleanly
+    let (date_out, date_res, date_rep) =
+        transcode_span("2082.03.30", "ABCDEE+Siddhi", None, None);
+    assert_eq!(date_res.font, LegacyFont::Siddhi);
+    assert_eq!(date_out, "२०८२।०३।३०");
+    assert!(!date_rep.needs_review);
+
+    let (text_out, text_res, _) = transcode_span("(1) g]kfn ;<sf<", "ABCDEE+Siddhi", None, None);
+    assert_eq!(text_res.font, LegacyFont::Siddhi);
+    assert_eq!(text_out, "(१) नेपाल सरकार");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

@@ -1,7 +1,10 @@
-use crate::kalimati_cmap::{Type0CmapRepair, finalize_decoded_cid_text};
+use crate::kalimati_cmap::{
+    PRE_I_MARK, REPH_MARK, Type0CmapRepair, finalize_decoded_cid_text,
+    push_with_devanagari_digits, ttf_ascii_digits_are_devanagari,
+};
 use akshar_transcode::{
-    compute_font_fingerprint, contains_devanagari, lint_unicode_confidence, strip_subset_prefix,
-    transcode_span,
+    compute_font_fingerprint, contains_devanagari, is_devanagari, lint_unicode_confidence,
+    strip_subset_prefix, transcode_span,
 };
 use akshar_types::{
     BBox, BlockStyle, BsDateMention, CmapHealth, ConfidenceReport, FontAuditEntry,
@@ -89,6 +92,9 @@ struct PdfFontMeta {
     cid_default_width: f32,
     /// Width of the space character (`U+0020`) in 1/1000 text-space units, if known.
     space_width_1000: Option<f32>,
+    /// True when a Simple TrueType Devanagari font (e.g. `ABCDEE+Kalimati`) visually draws
+    /// Devanagari numerals `०–९` at ASCII `0–9` codepoints.
+    ascii_digits_are_devanagari: bool,
     cmap_repair: Option<Type0CmapRepair>,
 }
 
@@ -486,7 +492,16 @@ pub fn extract_document_from_bytes(
 
         deduplicate_overprint_spans(&mut span_entries, width_pt, height_pt);
 
-        let raw_spans: Vec<RawSpan> = span_entries.iter().map(|(s, _)| s.clone()).collect();
+        let raw_spans: Vec<RawSpan> = span_entries
+            .iter()
+            .map(|(s, _)| {
+                let mut clean = s.clone();
+                if clean.raw_text.contains(PRE_I_MARK) || clean.raw_text.contains(REPH_MARK) {
+                    clean.raw_text = finalize_decoded_cid_text(&clean.raw_text, true);
+                }
+                clean
+            })
+            .collect();
 
         let extraction_mode = if raw_spans.is_empty() {
             "scanned_image".to_string()
@@ -591,7 +606,7 @@ fn spans_text_quality<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize
                 fffd += 1;
             } else {
                 healthy += 1;
-                if ('\u{0900}'..='\u{097F}').contains(&ch) {
+                if ('\u{0900}'..='\u{097F}').contains(&ch) || ch == PRE_I_MARK || ch == REPH_MARK {
                     devanagari += 1;
                 }
             }
@@ -678,6 +693,87 @@ fn deduplicate_overprint_spans(
     *entries = kept;
 }
 
+/// Returns `true` when `text` consists purely of Devanagari post-base combining marks /
+/// dependent vowel signs / virama / bindus / visarga / visual repha (`REPH_MARK`) that attach
+/// to the immediately preceding base span in content-stream order.
+///
+/// Explicitly excludes visual pre-base short-i (`PRE_I_MARK` / `U+093F`), which precedes its
+/// host consonant visually and must stay at its own `x0` before its host consonant.
+fn is_devanagari_post_combining_mark_only(text: &str) -> bool {
+    if text.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        matches!(
+            c,
+            '\u{0901}'..='\u{0903}'
+                | '\u{093A}'..='\u{093E}'
+                | '\u{0940}'..='\u{094F}'
+                | '\u{0951}'..='\u{0957}'
+                | '\u{0962}'..='\u{0963}'
+                | REPH_MARK
+        )
+    })
+}
+
+/// Merge standalone Devanagari post-base combining-mark spans (e.g. MS Word GPOS-positioned `े`,
+/// `ै`, `ु`, `ू`, `ृ`, `्`, `ं`, `ँ`, `ः`, `REPH_MARK`) into their immediately preceding span
+/// in **content-stream order** BEFORE line X-sorting.
+///
+/// Word emits GPOS-positioned marks right after their base consonant at an `x0` slightly to the
+/// right of the following consonant's `x0` (then steps backward via negative `TD`), so naive
+/// X-sorting scrambles `नेपाल` -> `नपाले`, `बनेको` -> `बनकेो`, `हुनेछन्` -> `हनुछेन्`.
+fn attach_devanagari_combining_mark_spans(
+    spans: &[(RawSpan, String, LegacyFont, FontResolutionTier, SpanGapHint)],
+    page_width: f32,
+    page_height: f32,
+) -> Vec<(RawSpan, String, LegacyFont, FontResolutionTier, SpanGapHint)> {
+    let mut merged: Vec<(RawSpan, String, LegacyFont, FontResolutionTier, SpanGapHint)> =
+        Vec::with_capacity(spans.len());
+
+    for entry in spans {
+        let (sp, uni, _font, _tier, _hint) = entry;
+        if is_devanagari_post_combining_mark_only(uni)
+            && let Some((prev_sp, prev_uni, _prev_font, _prev_tier, _prev_hint)) = merged.last_mut()
+            && !prev_sp.raw_text.ends_with(' ')
+            && !prev_uni.ends_with(' ')
+            && prev_uni
+                .chars()
+                .last()
+                .is_some_and(|c| is_devanagari(c) || c == PRE_I_MARK || c == REPH_MARK)
+        {
+            let eff_fs = prev_sp.font_size.max(sp.font_size).max(6.0);
+            let y_tol = ((eff_fs * 0.55) / page_height.max(1.0)).clamp(0.006, 0.014);
+            let same_line = (sp.bbox.y0 - prev_sp.bbox.y0).abs() < y_tol;
+            let x_tol_left = (eff_fs * 0.25) / page_width.max(1.0);
+            let x_tol_right = (eff_fs * 0.5) / page_width.max(1.0);
+            let horiz_close = sp.bbox.x0 >= prev_sp.bbox.x0 - x_tol_left
+                && sp.bbox.x0 <= prev_sp.bbox.x1 + x_tol_right;
+
+            if same_line && horiz_close {
+                prev_sp.raw_text.push_str(sp.raw_text.trim());
+                prev_uni.push_str(uni.trim());
+                prev_sp.bbox.y0 = prev_sp.bbox.y0.min(sp.bbox.y0);
+                prev_sp.bbox.y1 = prev_sp.bbox.y1.max(sp.bbox.y1);
+                // Only advance `x1` for spacing marks with genuine positive width (e.g. `ा`, `ी`, `ो`).
+                // Zero-width GPOS marks (`े`, `ु`, `्`, `ं`, `REPH_MARK`) sit slightly past the base
+                // advance and must not eat into a trailing word space gap.
+                if (sp.bbox.x1 - sp.bbox.x0) * page_width > 0.5 {
+                    prev_sp.bbox.x1 = prev_sp.bbox.x1.max(sp.bbox.x1);
+                }
+                continue;
+            }
+        }
+        merged.push(entry.clone());
+    }
+
+    merged
+}
+
 /// Group spans sitting on the same visual line into logical blocks while preserving
 /// exact normalized `[x0, y0, x1, y1]` bounds and per-span transcoded output.
 fn group_spans_into_blocks(
@@ -688,6 +784,11 @@ fn group_spans_into_blocks(
     if spans.is_empty() {
         return Vec::new();
     }
+
+    // Attach standalone Devanagari combining-mark spans to their preceding base span in
+    // content-stream order BEFORE sorting lines by x0.
+    let attached = attach_devanagari_combining_mark_spans(spans, page_width, page_height);
+    let spans = attached.as_slice();
 
     // Strict total-order sort by y0 first (avoids non-transitive comparator panics),
     // then cluster into horizontal lines and sort each line left-to-right by x0.
@@ -887,8 +988,18 @@ fn group_spans_into_blocks(
             prev_x1 = Some(prev_x1.map_or(sp.bbox.x1, |px| px.max(sp.bbox.x1)));
         }
 
-        let confidence = lint_unicode_confidence(&transcoded_text);
         let primary = &spans[primary_idx];
+        let needs_dev_finalize = transcoded_text.contains(PRE_I_MARK)
+            || transcoded_text.contains(REPH_MARK)
+            || (primary.2 == LegacyFont::Unicode && contains_devanagari(&transcoded_text));
+        if needs_dev_finalize {
+            transcoded_text = finalize_decoded_cid_text(&transcoded_text, true);
+        }
+        if raw_text.contains(PRE_I_MARK) || raw_text.contains(REPH_MARK) {
+            raw_text = finalize_decoded_cid_text(&raw_text, true);
+        }
+
+        let confidence = lint_unicode_confidence(&transcoded_text);
         block_faux_bold.push(total_chars > 0 && bold_chars * 2 >= total_chars);
 
         blocks.push(ExtractedBlock {
@@ -1353,14 +1464,30 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         CidWidthMetrics::default()
     };
     let cmap_repair = if is_type0_cid {
-        Some(Type0CmapRepair::from_type0_dict(
-            doc,
-            fdict,
-            &base_font,
-            has_to_unicode,
-        ))
+        let mut repair = Type0CmapRepair::from_type0_dict(doc, fdict, &base_font, has_to_unicode);
+        repair.detect_poisoned_to_unicode(&to_unicode_map);
+        Some(repair)
     } else {
         None
+    };
+
+    let ascii_digits_are_devanagari = if is_type0_cid {
+        cmap_repair
+            .as_ref()
+            .is_some_and(|r| r.ascii_digits_are_devanagari)
+    } else if crate::kalimati_cmap::is_devanagari_unicode_font_name(&base_font) {
+        fdict
+            .get(b"FontDescriptor")
+            .ok()
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|fd| fd.get(b"FontFile2").ok())
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(|o| o.as_stream().ok())
+            .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()))
+            .is_some_and(|bytes| ttf_ascii_digits_are_devanagari(&bytes))
+    } else {
+        false
     };
 
     let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
@@ -1390,18 +1517,30 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         cid_width_ranges: cid_metrics.ranges,
         cid_default_width: cid_metrics.default_width,
         space_width_1000: None,
+        ascii_digits_are_devanagari,
         cmap_repair,
     };
     if meta.has_width_metrics {
         meta.space_width_1000 = if meta.is_type0_cid {
-            meta.to_unicode_map.iter().find_map(|(&cid, s)| {
-                if s == " " {
-                    let w = meta.cid_width(cid);
-                    (w > 0.0).then_some(w)
-                } else {
-                    None
-                }
-            })
+            let prefer_ttf = meta
+                .cmap_repair
+                .as_ref()
+                .is_some_and(|r| r.prefer_ttf_over_to_unicode);
+            if prefer_ttf
+                && let Some(space_cid) = meta.cmap_repair.as_ref().and_then(|r| r.space_cid())
+            {
+                let w = meta.cid_width(space_cid);
+                (w > 0.0).then_some(w)
+            } else {
+                meta.to_unicode_map.iter().find_map(|(&cid, s)| {
+                    if s == " " {
+                        let w = meta.cid_width(cid);
+                        (w > 0.0).then_some(w)
+                    } else {
+                        None
+                    }
+                })
+            }
         } else {
             let space_code = meta
                 .encoding_differences
@@ -1997,23 +2136,16 @@ fn extract_content_stream_spans<'a>(
                 if let Some(bytes) = raw_bytes {
                     let mut recovered = 0usize;
                     let mut unresolved = 0usize;
-                    let mut raw =
+                    let raw =
                         decode_with_font_tracked(bytes, fmeta, &mut recovered, &mut unresolved);
-                    if let Some(f) = fmeta {
-                        if recovered > 0 || unresolved > 0 {
-                            let entry = cmap_stats
-                                .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
-                                .or_insert((0, 0));
-                            entry.0 += recovered;
-                            entry.1 += unresolved;
-                        }
-                        if f.is_type0_cid {
-                            let is_dev = f
-                                .cmap_repair
-                                .as_ref()
-                                .is_some_and(|r| r.is_devanagari_font);
-                            raw = finalize_decoded_cid_text(&raw, is_dev);
-                        }
+                    if let Some(f) = fmeta
+                        && (recovered > 0 || unresolved > 0)
+                    {
+                        let entry = cmap_stats
+                            .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
+                            .or_insert((0, 0));
+                        entry.0 += recovered;
+                        entry.1 += unresolved;
                     }
                     if !raw.trim().is_empty() {
                         let text = apply_pending_space(raw, &mut pending_space, spans);
@@ -2193,21 +2325,14 @@ fn extract_content_stream_spans<'a>(
                         continue;
                     }
 
-                    if let Some(f) = fmeta {
-                        if recovered > 0 || unresolved > 0 {
-                            let entry = cmap_stats
-                                .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
-                                .or_insert((0, 0));
-                            entry.0 += recovered;
-                            entry.1 += unresolved;
-                        }
-                        if f.is_type0_cid {
-                            let is_dev = f
-                                .cmap_repair
-                                .as_ref()
-                                .is_some_and(|r| r.is_devanagari_font);
-                            combined = finalize_decoded_cid_text(&combined, is_dev);
-                        }
+                    if let Some(f) = fmeta
+                        && (recovered > 0 || unresolved > 0)
+                    {
+                        let entry = cmap_stats
+                            .entry((f.raw_base_font.clone(), f.fingerprint.clone()))
+                            .or_insert((0, 0));
+                        entry.0 += recovered;
+                        entry.1 += unresolved;
                     }
                     if !combined.trim().is_empty() {
                         let text = apply_pending_space(combined, &mut pending_space, spans);
@@ -2412,7 +2537,7 @@ fn decode_with_font_tracked(
                 }
             }
         }
-        if !f.encoding_differences.is_empty() {
+        let simple_decoded = if !f.encoding_differences.is_empty() {
             let mut out = String::with_capacity(bytes.len());
             for &b in bytes {
                 if let Some(diff) = f.encoding_differences.get(&b) {
@@ -2421,16 +2546,25 @@ fn decode_with_font_tracked(
                     out.push(decode_simple_base_byte(b, f.base_encoding));
                 }
             }
-            return out;
-        }
-        return match f.base_encoding {
-            SimpleBaseEncoding::MacRoman => decode_mac_roman_bytes(bytes),
-            SimpleBaseEncoding::Standard => bytes
-                .iter()
-                .map(|&b| decode_standard_encoding_byte(b))
-                .collect(),
-            SimpleBaseEncoding::WinAnsi => bytes.iter().map(|&b| decode_winansi_byte(b)).collect(),
+            out
+        } else {
+            match f.base_encoding {
+                SimpleBaseEncoding::MacRoman => decode_mac_roman_bytes(bytes),
+                SimpleBaseEncoding::Standard => bytes
+                    .iter()
+                    .map(|&b| decode_standard_encoding_byte(b))
+                    .collect(),
+                SimpleBaseEncoding::WinAnsi => {
+                    bytes.iter().map(|&b| decode_winansi_byte(b)).collect()
+                }
+            }
         };
+        if f.ascii_digits_are_devanagari && simple_decoded.bytes().any(|b| b.is_ascii_digit()) {
+            let mut remapped = String::with_capacity(simple_decoded.len() * 3);
+            push_with_devanagari_digits(&mut remapped, &simple_decoded);
+            return remapped;
+        }
+        return simple_decoded;
     }
     decode_pdf_string_bytes(bytes)
 }

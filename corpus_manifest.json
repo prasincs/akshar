@@ -101,6 +101,16 @@
       "sha256": null,
       "is_gold_honeypot_doc": false,
       "notes": "Modern Nepal Rajpatra gazette notice authored in Kalimati Type0 CIDFont with Devanagari ligature and ToUnicode CMap edge cases."
+    },
+    {
+      "id": "moljpa-finance-act-2082-kalimati",
+      "title": "Ministry of Law, Justice and Parliamentary Affairs — Finance Act, 2082 (आर्थिक ऐन, २०८२)",
+      "domain_tag": "rajpatra",
+      "source_url": "https://www.moljpa.gov.np/",
+      "pdf_url": "https://www.moljpa.gov.np/public/uploads/d869b9f2-3bca-429a-a795-478b4fc02d2c.pdf",
+      "sha256": null,
+      "is_gold_honeypot_doc": false,
+      "notes": "308-page MS Word PDF authored in Kalimati, Siddhi, and Fontasy Himali with poisoned /ToUnicode CMaps contradicting embedded TTF cmaps, GPOS-positioned standalone combining marks, and HS tariff tables."
     }
   ]
 }

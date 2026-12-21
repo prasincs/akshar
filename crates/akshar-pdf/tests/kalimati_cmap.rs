@@ -555,12 +555,13 @@ fn corpus_manifest_parses_with_kalimati_gov_np_entries() {
         }
     }
 
-    // Verify all 4 new public-domain Kalimati .gov.np sources are present
+    // Verify all 5 public-domain Kalimati .gov.np sources are present
     for expected_host in [
         "oag.gov.np",
         "mof.gov.np",
         "parliament.gov.np",
         "rajpatra.dop.gov.np",
+        "moljpa.gov.np",
     ] {
         assert!(
             manifest
@@ -616,5 +617,291 @@ fn independent_gsub_only_and_post_only_recovery_layers() {
     );
     let ext_no_gsub = extract_document_from_bytes(&pdf_no_gsub, None).expect("extract no-gsub PDF");
     assert_eq!(ext_no_gsub.pages[0].blocks[0].transcoded_text, expected_post);
+}
+
+/// Regression test for GitHub Issue #23: MS Word PDFs with a non-empty, non-PUA `/ToUnicode`
+/// CMap that actively contradicts `/FontFile2`'s own `cmap` (mapping `त` -> `" "`, `द` -> `ि`,
+/// `ख` -> `ि`, `य` -> `र्`, `ि` -> `क्ष`, `ः` -> `िः`) must be detected as poisoned and
+/// repaired cleanly via the embedded TTF (`cmap` + `GSUB` + `post`).
+#[test]
+fn issue23_poisoned_msword_kalimati_to_unicode_repaired_via_embedded_ttf() {
+    let ttf = load_noto_devanagari_ttf();
+    let face = rustybuzz::Face::from_slice(&ttf, 0).expect("parse NotoSansDevanagari TTF");
+
+    let gid_of = |ch: char| -> u16 {
+        face.glyph_index(ch)
+            .unwrap_or_else(|| panic!("glyph for U+{:04X} must exist", ch as u32))
+            .0
+    };
+
+    let expected_lines = [
+        "संवत् २०८२ सालको ऐन दफा मूल्य अभिवृद्धि कर",
+        "अन्तःशुल्क नेपालभित्रको कारखानाबाट उत्पादन",
+        "व्यक्तिले वार्षिक पन्ध्र प्रतिशतका दरले व्याज लगाई असुल गरिनेछ",
+    ];
+    let shaped_lines: Vec<Vec<Vec<u16>>> = expected_lines
+        .iter()
+        .map(|line| vec![shape_to_gids(&ttf, line)])
+        .collect();
+
+    // Craft an MS-Word-style poisoned /ToUnicode CMap: non-empty, valid UTF-16BE (no PUA/FFFD),
+    // yet actively contradicting the embedded TTF's direct cmap on key Devanagari scalars!
+    let gid_ta = gid_of('त');
+    let gid_da = gid_of('द');
+    let gid_kha = gid_of('ख');
+    let gid_ya = gid_of('य');
+    let gid_i = gid_of('ि');
+    let gid_visarga = gid_of('ः');
+    let gid_ka = gid_of('क');
+    let gid_na = gid_of('न');
+
+    let poisoned_cmap = format!(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         8 beginbfchar\n\
+         <{gid_ta:04X}> <0020>\n\
+         <{gid_da:04X}> <093F>\n\
+         <{gid_kha:04X}> <093F>\n\
+         <{gid_ya:04X}> <0930094D>\n\
+         <{gid_i:04X}> <0915094D0937>\n\
+         <{gid_visarga:04X}> <093F0903>\n\
+         <{gid_ka:04X}> <0915>\n\
+         <{gid_na:04X}> <0928>\n\
+         endbfchar\n\
+         endcmap\n\
+         end\n\
+         end\n"
+    );
+
+    let pdf = build_synthetic_kalimati_type0_pdf(
+        &ttf,
+        "ABCDEE+Kalimati",
+        Some(&poisoned_cmap),
+        CidMapSpec::Identity,
+        &shaped_lines,
+    );
+
+    let extracted = extract_document_from_bytes(&pdf, None).expect("extract poisoned-CMap PDF");
+    assert_eq!(extracted.page_count, 1);
+    let page = &extracted.pages[0];
+    assert_eq!(page.extraction_mode, "unicode_cmap_repaired");
+    assert_eq!(page.blocks.len(), expected_lines.len());
+
+    for (blk, expected) in page.blocks.iter().zip(expected_lines.iter()) {
+        assert_eq!(
+            blk.transcoded_text, *expected,
+            "poisoned /ToUnicode CMap was not cleanly overridden by embedded TTF"
+        );
+        assert!(
+            blk.confidence.score >= 0.99 && !blk.confidence.needs_review,
+            "expected clean confidence for `{expected}`, got {:?}",
+            blk.confidence
+        );
+    }
+
+    assert_eq!(page.font_audit.len(), 1);
+    assert_eq!(
+        page.font_audit[0].cmap_health,
+        CmapHealth::PartialToUnicodeRepaired
+    );
+    assert!(
+        page.font_audit[0].recovered_cid_count >= 10,
+        "expected overridden CIDs to be counted as recovered, got {}",
+        page.font_audit[0].recovered_cid_count
+    );
+    assert_eq!(page.font_audit[0].unresolved_cid_count, 0);
+
+    // Also verify `इ` + visual `REPH_MARK` (`\u{E052}`) normalizes to `ई` (`लगाई`, `दुई`)
+    assert_eq!(normalize_kalimati_devanagari("लगाइ\u{E052}"), "लगाई");
+    assert_eq!(normalize_kalimati_devanagari("दुइ\u{E052}"), "दुई");
+}
+
+/// Regression test for GitHub Issue #23: MS Word emits GPOS-positioned Devanagari combining
+/// marks (`े`, `ु`, `्`, `ं`, etc.) as standalone `Tj` spans immediately after their base
+/// consonant with `x0` slightly to the RIGHT of the following consonant's `x0`, then steps
+/// backward via negative `TD`. Combining-mark spans must attach to their immediately preceding
+/// span in content-stream order BEFORE line X-sorting so words never scramble (`नेपाल` != `नपाले`).
+#[test]
+fn issue23_combining_mark_spans_attach_before_line_x_sorting() {
+    let ttf = load_noto_devanagari_ttf();
+    let face = rustybuzz::Face::from_slice(&ttf, 0).expect("parse NotoSansDevanagari TTF");
+    let gid = |ch: char| -> u16 { face.glyph_index(ch).expect("glyph must exist").0 };
+
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let font_file_id = doc.add_object(Stream::new(
+        dictionary! { "Length1" => ttf.len() as i64 },
+        ttf.clone(),
+    ));
+    let fd_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "ABCDEE+Kalimati",
+        "Flags" => 32,
+        "FontBBox" => vec![(-200).into(), (-300).into(), 1200.into(), 1000.into()],
+        "ItalicAngle" => 0,
+        "Ascent" => 900,
+        "Descent" => -250,
+        "CapHeight" => 700,
+        "StemV" => 80,
+        "FontFile2" => font_file_id,
+    });
+
+    // Zero advance width (`0`) on combining marks `े`, `ु`, `्`, positive width (`600`) on bases
+    let g_e = gid('े');
+    let g_u = gid('ु');
+    let g_hal = gid('्');
+    let g_sp = gid(' ');
+    let cid_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "ABCDEE+Kalimati",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "FontDescriptor" => fd_id,
+        "DW" => 600,
+        "W" => vec![
+            (g_sp as i64).into(), vec![330.into()].into(),
+            (g_e as i64).into(), vec![0.into()].into(),
+            (g_u as i64).into(), vec![0.into()].into(),
+            (g_hal as i64).into(), vec![0.into()].into(),
+        ],
+        "CIDToGIDMap" => Object::Name(b"Identity".to_vec()),
+    });
+    let type0_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "ABCDEE+Kalimati",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid_font_id.into()],
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F3" => type0_id },
+    });
+
+    let tj = |codes: &[u16]| -> Operation {
+        Operation::new(
+            "Tj",
+            vec![Object::String(
+                encode_u16_be(codes),
+                StringFormat::Hexadecimal,
+            )],
+        )
+    };
+    let tm = |x: f32, y: f32| -> Operation {
+        Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+        )
+    };
+    let td = |dx: f32, dy: f32| -> Operation { Operation::new("TD", vec![dx.into(), dy.into()]) };
+
+    // Replicate exact MS Word coordinates from `moljpa_watermark.pdf`:
+    // Line 1: `नेपाल बनेको`
+    //   `न` at x=55.944, `े` at x=61.944 (y-0.12), `पाल` at x=61.824 (< 61.944!)
+    //   `ब` + `न` + `े` (x+6.0) then `-0.24 0.12 TD` + `क` + `ो`
+    // Line 2: `हुनेछन् असुल`
+    //   `ह` + `ु` (6.0, -0.36) then `-0.36 0.36 TD` + `न` + `े` + `छ` + `न` + `्` (6.6, 0.12)
+    //   space, then `अ` + `स` + `ु` (7.32, 0.12) then `-0.72 -0.12 TD` + `ल`
+    // Line 3: `गरिनेछ` with standalone pre-base `ि` between `ग` and `र` (must NOT attach to `ग`!)
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F3".into(), 9.96f32.into()]),
+        // Line 1: नेपाल
+        tm(55.944, 700.0),
+        tj(&[gid('न')]),
+        td(6.0, -0.12),
+        tj(&[g_e]),
+        tm(61.824, 700.0),
+        tj(&[gid('प'), gid('ा'), gid('ल'), g_sp]),
+        // बनेको
+        tm(90.0, 700.0),
+        tj(&[gid('ब')]),
+        td(6.12, 0.0),
+        tj(&[gid('न')]),
+        td(6.0, -0.12),
+        tj(&[g_e]),
+        td(-0.24, 0.12),
+        tj(&[gid('क')]),
+        td(6.0, 0.0),
+        tj(&[gid('ो')]),
+        // Line 2: हुनेछन् असुल
+        tm(55.944, 670.0),
+        tj(&[gid('ह')]),
+        td(6.0, -0.36),
+        tj(&[g_u]),
+        td(-0.36, 0.36),
+        tj(&[gid('न')]),
+        td(6.0, -0.12),
+        tj(&[g_e]),
+        td(-0.24, 0.12),
+        tj(&[gid('छ')]),
+        td(6.0, 0.0),
+        tj(&[gid('न')]),
+        td(6.6, 0.12),
+        tj(&[g_hal]),
+        td(-0.6, -0.12),
+        tj(&[g_sp]),
+        td(3.3, 0.0),
+        tj(&[gid('अ')]),
+        td(6.5, 0.0),
+        tj(&[gid('स')]),
+        td(7.32, 0.12),
+        tj(&[g_u]),
+        td(-0.72, -0.12),
+        tj(&[gid('ल')]),
+        // Line 3: गरिनेछ (standalone pre-base `ि` between `ग` and `र`)
+        tm(55.944, 640.0),
+        tj(&[gid('ग')]),
+        td(6.48, 0.0),
+        tj(&[gid('ि')]),
+        td(2.28, 0.0),
+        tj(&[gid('र')]),
+        td(4.8, 0.0),
+        tj(&[gid('न')]),
+        td(6.0, -0.12),
+        tj(&[g_e]),
+        td(-0.24, 0.12),
+        tj(&[gid('छ')]),
+        Operation::new("ET", vec![]),
+    ];
+
+    let content = Content { operations: ops };
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).expect("save combining-mark PDF");
+
+    let ext = extract_document_from_bytes(&pdf, None).expect("extract combining-mark PDF");
+    assert_eq!(ext.page_count, 1);
+    let blocks = &ext.pages[0].blocks;
+    assert_eq!(blocks.len(), 3, "got blocks: {:?}", blocks.iter().map(|b| &b.transcoded_text).collect::<Vec<_>>());
+    assert_eq!(blocks[0].transcoded_text, "नेपाल बनेको");
+    assert_eq!(blocks[1].transcoded_text, "हुनेछन् असुल");
+    assert_eq!(blocks[2].transcoded_text, "गरिनेछ");
 }
 
