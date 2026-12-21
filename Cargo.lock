@@ -57,6 +57,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "akshar-bench"
+version = "0.1.0"
+dependencies = [
+ "akshar-pdf",
+ "akshar-transcode",
+ "akshar-types",
+ "anyhow",
+ "flate2",
+ "lopdf",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "akshar-cli"
 version = "0.1.0"
 dependencies = [
