@@ -1,4 +1,5 @@
 use crate::api;
+use crate::issue_report::IssueReportModal;
 use crate::webmcp;
 use akshar_transcode::{FuzzyMatchKind, fuzzy_match_block, romanized_to_devanagari, transcode};
 use akshar_types::{
@@ -193,6 +194,8 @@ pub fn WorkbenchPage(
     let show_details = RwSignal::new(false);
     let show_export_menu = RwSignal::new(false);
     let show_search = RwSignal::new(false);
+    let show_issue_report = RwSignal::new(false);
+    let issue_report_block_id = RwSignal::new(Option::<String>::None);
     let doc_search_query = RwSignal::new(String::new());
     let doc_search_idx = RwSignal::new(0usize);
     let doc_search_ref = NodeRef::<leptos::html::Input>::new();
@@ -427,6 +430,8 @@ pub fn WorkbenchPage(
         editing_block_id.set(None);
         editing_title.set(false);
         show_export_menu.set(false);
+        show_issue_report.set(false);
+        issue_report_block_id.set(None);
         current_page.set(1);
         active_block_id.set(None);
 
@@ -519,6 +524,10 @@ pub fn WorkbenchPage(
     //   y/Y = yank block / page | m = Romanized↔Unicode | E = English | +/-/z = zoom
     let key_handle = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape" {
+            if show_issue_report.get_untracked() {
+                show_issue_report.set(false);
+                return;
+            }
             if show_search.get_untracked() {
                 show_search.set(false);
                 doc_search_query.set(String::new());
@@ -535,6 +544,9 @@ pub fn WorkbenchPage(
             if editing_title.get_untracked() {
                 editing_title.set(false);
             }
+            return;
+        }
+        if show_issue_report.get_untracked() {
             return;
         }
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
@@ -1361,6 +1373,19 @@ pub fn WorkbenchPage(
                                             {move || if show_details.get() { "Details ▴" } else { "Details ▾" }}
                                         </button>
 
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            data-testid="workbench-report-issue-btn"
+                                            title="Report a rendering or transcoding issue with local screenshot redaction"
+                                            on:click=move |_| {
+                                                issue_report_block_id.set(active_block_id.get_untracked());
+                                                show_issue_report.set(true);
+                                            }
+                                        >
+                                            "⚑ Report Issue"
+                                        </button>
+
                                         <div
                                             class="dropdown-wrap"
                                             on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
@@ -2099,6 +2124,10 @@ pub fn WorkbenchPage(
                                                                 matched_block_ids=matched_block_ids
                                                                 app_config=app_config
                                                                 toast=toast
+                                                                on_report_issue=Callback::new(move |bid: String| {
+                                                                    issue_report_block_id.set(Some(bid));
+                                                                    show_issue_report.set(true);
+                                                                })
                                                             />
                                                         }.into_any(),
                                                         None => view! { <div /> }.into_any(),
@@ -2109,6 +2138,35 @@ pub fn WorkbenchPage(
                                     </Show>
                                 </div>
                             </div>
+
+                            <Show when=move || show_issue_report.get()>
+                                {move || {
+                                    let pnum = current_page.get_untracked();
+                                    let maybe_page = detail.with_untracked(|d| {
+                                        d.as_ref().and_then(|doc| {
+                                            doc.pages
+                                                .iter()
+                                                .find(|p| p.page.page_number == pnum)
+                                                .cloned()
+                                        })
+                                    });
+                                    let img_url = page_img_src.get_untracked();
+                                    let init_bid = issue_report_block_id.get_untracked();
+                                    let version = app_config.get_untracked().version;
+                                    maybe_page.map(|pd| {
+                                        view! {
+                                            <IssueReportModal
+                                                page_detail=pd
+                                                page_image_url=img_url
+                                                initial_block_id=init_bid
+                                                app_version=version
+                                                toast=toast
+                                                on_close=Callback::new(move |_| show_issue_report.set(false))
+                                            />
+                                        }
+                                    })
+                                }}
+                            </Show>
                         }.into_any()
                     }
                 }}
@@ -2130,6 +2188,7 @@ fn ProseBlockItem(
     matched_block_ids: Memo<std::collections::HashSet<String>>,
     app_config: RwSignal<AppConfigDto>,
     toast: RwSignal<Option<String>>,
+    on_report_issue: Callback<String>,
 ) -> impl IntoView {
     let block_id_sv = StoredValue::new(block.id.clone());
     let raw_text_sv = StoredValue::new(block.raw_text.clone());
@@ -2967,6 +3026,15 @@ fn ProseBlockItem(
                             </button>
                             <button type="button" class="btn btn-sm" on:click=load_revisions>
                                 "Revisions"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                data-testid="block-report-issue-btn"
+                                title="Report a rendering or transcoding issue for this block"
+                                on:click=move |_| on_report_issue.run(block_id_sv.get_value())
+                            >
+                                "⚑ Report Rendering Issue"
                             </button>
                             <Show when=can_edit>
                                 <button

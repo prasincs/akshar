@@ -1,4 +1,5 @@
 mod api;
+mod issue_report;
 #[cfg(feature = "static-wasm")]
 mod local_backend;
 mod pages;

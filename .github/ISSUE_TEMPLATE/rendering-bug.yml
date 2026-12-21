@@ -1,0 +1,77 @@
+name: Rendering / Extraction Bug Report
+description: Report a Nepali PDF extraction, word spacing, table layout, CMap, or legacy font transcoding issue.
+title: "[Rendering]: "
+labels:
+  - bug
+  - rendering-report
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Public Issue, Sample PDF & Reproducibility Notice**
+        > - This issue is **publicly visible** on GitHub. Double-check that all personal names, citizenship/ID numbers, phone numbers, financial amounts, and sensitive document details are redacted from both text and screenshots before submitting.
+        > - **Sample PDF strongly encouraged:** For PDF-specific font, CMap, spacing, or layout artifacts, attaching a **redacted or public-domain sample PDF** makes root-cause analysis dramatically faster and more reliable (though redacted screenshots and diagnostics still help!).
+        > - **Reproducibility & Validation Policy:** If you cannot attach a reproducible sample PDF, you **must be available to test and validate candidate fixes locally** against your own document — otherwise the issue will be **closed as unreproducible**.
+        > - **Maintainer Bandwidth:** The developer currently does not have bandwidth to track or respond to every issue individually, though clean, reproducible reports help prioritize parser and transcoder fixes.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Category
+      description: Select the category that best matches the rendering or extraction issue.
+      options:
+        - Word Spacing / Joined Words
+        - Mixed-Data Table / Multi-Column Layout
+        - Broken CMap / Kalimati / Unmapped Glyphs
+        - Legacy Font Transcoding (Preeti/Kantipur/Himali/PCS)
+        - Bold / Alignment / PDF Export Fidelity
+        - Other Rendering Issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What rendered incorrectly & expected output
+      description: Describe what appeared wrong in akshar and what the expected Devanagari text or layout should look like.
+      placeholder: |
+        Observed: ...
+        Expected: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostics
+      description: Selected redacted blocks, font audit, CMap health, extraction mode, and runtime mode (pre-filled automatically from akshar's Report Issue modal).
+      placeholder: |
+        Runtime mode, page extraction mode, font audit / CMap health, and redacted block excerpts...
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Redacted Screenshot & Optional Redacted/Public-Domain Sample PDF
+      description: Paste your copied redacted PNG screenshot here using Cmd+V (macOS) or Ctrl+V (Windows/Linux), or drag-and-drop the downloaded PNG. If possible for PDF-specific artifacts, also attach a redacted or public-domain sample PDF (never upload private/unredacted PDFs!).
+      placeholder: "<!-- Press Cmd+V (macOS) or Ctrl+V (Windows/Linux) here to paste the redacted PNG already copied to your clipboard, or drag-and-drop the downloaded PNG. If possible, also attach a redacted/public-domain sample PDF. -->"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: reproducibility
+    attributes:
+      label: Reproducibility & Fix Validation
+      description: PDF font/CMap/layout bugs are easiest to track down with the actual PDF structure. Issues without a reproducible sample PDF or a reporter available to validate candidate fixes locally will be closed as unreproducible.
+      options:
+        - label: I can attach a public-domain or redacted sample PDF, OR I am available to test and validate candidate fixes locally against my own document (I understand issues without either will be closed as unreproducible).
+          required: true
+
+  - type: checkboxes
+    id: public_consent
+    attributes:
+      label: Privacy & Public Visibility Confirmation
+      options:
+        - label: I have redacted all personal, legal, financial, and identifying details from both the text and screenshot (and any attached sample PDF), and I understand this issue will be publicly visible on GitHub.
+          required: true
