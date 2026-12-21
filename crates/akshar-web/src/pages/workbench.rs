@@ -1,5 +1,6 @@
 use crate::api;
 use crate::issue_report::IssueReportModal;
+use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index, step_wrapped};
 use crate::webmcp;
 use akshar_transcode::{
     FuzzyMatchKind, fuzzy_match_block, resolve_font, romanized_to_devanagari, transcode,
@@ -250,8 +251,8 @@ pub fn WorkbenchPage(
     let input_mode = RwSignal::new(load_input_mode());
     let block_cmd = RwSignal::new(Option::<(u64, String, &'static str)>::None);
     let cmd_seq = StoredValue::new_local(0u64);
-    let pending_g = StoredValue::new_local(false);
-    let g_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
+    let vim_prefix = RwSignal::new(VimPrefixState::default());
+    let prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
 
     let zoom_pct = RwSignal::new(100u32);
     let page_img_src = RwSignal::new(String::new());
@@ -567,15 +568,8 @@ pub fn WorkbenchPage(
         let cur_idx = active_block_id
             .get_untracked()
             .and_then(|cid| ids.iter().position(|x| x == &cid));
-        let next_idx = match cur_idx {
-            Some(i) => (i as isize + delta).clamp(0, (ids.len() - 1) as isize) as usize,
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    ids.len() - 1
-                }
-            }
+        let Some(next_idx) = step_index(cur_idx, ids.len(), delta) else {
+            return;
         };
         let target_id = ids[next_idx].clone();
         highlight_sel.set(None);
@@ -583,14 +577,45 @@ pub fn WorkbenchPage(
         scroll_block_into_view(&target_id);
     };
 
+    let goto_block_1based = move |one_based: Option<usize>, default_last: bool| {
+        let pnum = current_page.get_untracked();
+        let target_id = detail.with_untracked(|d| {
+            let blocks = &d
+                .as_ref()?
+                .pages
+                .iter()
+                .find(|p| p.page.page_number == pnum)?
+                .blocks;
+            let idx = match one_based {
+                Some(n) => goto_1based_index(blocks.len(), n)?,
+                None if default_last => blocks.len().checked_sub(1)?,
+                None => 0,
+            };
+            blocks.get(idx).map(|b| b.id.clone())
+        });
+        if let Some(id) = target_id {
+            highlight_sel.set(None);
+            active_block_id.set(Some(id.clone()));
+            scroll_block_into_view(&id);
+        }
+    };
+
     // Full Vim Normal-Mode keyboard shortcuts for rapid page & block review:
-    //   j/k/↓/↑ = next/prev block | gg/G = first/last block
-    //   h/l/←/→/[/]/PgUp/PgDn = prev/next page | H/L = first/last page | : = jump to page
+    //   [N]j/[N]k/↓/↑ = move N blocks (e.g. 5j, 10k) | [N]gg/[N]G = first/last or Nth block
+    //   [N]h/[N]l/←/→/[/]/PgUp/PgDn = prev/next N pages | [N]H/[N]L = first/last or Nth page | : = jump to page
     //   i/e/Enter = edit block | a = edit + Romanized bar | v/Space = verify & advance
     //   V = toggle approve page | r/o/t/f = AI fix / Vision OCR / Translate / Raw font
-    //   y/Y = yank block / page | m = Romanized↔Unicode | E = English | +/-/z = zoom
+    //   y/Y = yank block / page | m = Romanized↔Unicode | E = English | [N]+/[N]-/z = zoom
     let key_handle = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape" {
+            if let Some(t) = prefix_timer.get_value() {
+                t.clear();
+                prefix_timer.set_value(None);
+            }
+            if vim_prefix.get_untracked().is_active() {
+                vim_prefix.set(VimPrefixState::default());
+                return;
+            }
             if show_issue_report.get_untracked() {
                 show_issue_report.set(false);
                 return;
@@ -629,96 +654,85 @@ pub fn WorkbenchPage(
         }
 
         let key = ev.key();
+        let mut st = vim_prefix.get_untracked();
+        let step = st.feed_key(&key);
+        vim_prefix.set(st);
 
-        // Handle `gg` chord -> jump to first block on page (let `gl`/`ga`/`gs` fall through to GlobalVimChords)
-        if pending_g.get_value() {
-            pending_g.set_value(false);
-            if let Some(t) = g_timer.get_value() {
-                t.clear();
-                g_timer.set_value(None);
+        // Reset/arm inactivity timer whenever a count or `g` prefix is active
+        if let Some(t) = prefix_timer.get_value() {
+            t.clear();
+            prefix_timer.set_value(None);
+        }
+        if st.is_active() {
+            let timeout_ms = if st.pending_g { 800 } else { 1500 };
+            if let Ok(h) = set_timeout_with_handle(
+                move || vim_prefix.set(VimPrefixState::default()),
+                std::time::Duration::from_millis(timeout_ms),
+            ) {
+                prefix_timer.set_value(Some(h));
             }
-            if key == "g" {
-                ev.prevent_default();
-                let pnum = current_page.get_untracked();
-                if let Some(first_id) = detail.with_untracked(|d| {
-                    d.as_ref()
-                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
-                        .and_then(|p| p.blocks.first())
-                        .map(|b| b.id.clone())
-                }) {
-                    active_block_id.set(Some(first_id.clone()));
-                    scroll_block_into_view(&first_id);
+        }
+
+        let count_opt = match step {
+            VimPrefixStep::Consumed => {
+                if !matches!(
+                    key.as_str(),
+                    "Shift" | "Control" | "Alt" | "Meta" | "CapsLock" | "OS" | "AltGraph"
+                ) {
+                    ev.prevent_default();
                 }
                 return;
             }
-            if matches!(key.as_str(), "l" | "a" | "s") {
+            VimPrefixStep::Cleared | VimPrefixStep::DeferToGlobalChord => return,
+            VimPrefixStep::GotoTopOrLine { count } => {
+                ev.prevent_default();
+                goto_block_1based(count, false);
                 return;
             }
-        }
-
-        if key == "g" {
-            pending_g.set_value(true);
-            if let Some(t) = g_timer.get_value() {
-                t.clear();
-            }
-            if let Ok(h) = set_timeout_with_handle(
-                move || pending_g.set_value(false),
-                std::time::Duration::from_millis(600),
-            ) {
-                g_timer.set_value(Some(h));
-            }
-            return;
-        }
+            VimPrefixStep::Execute { count } => count,
+        };
+        let n = count_opt.unwrap_or(1);
 
         let max_p = detail
             .with_untracked(|d| d.as_ref().map(|doc| doc.document.page_count.max(1)))
             .unwrap_or(1);
 
         match key.as_str() {
-            // Block movement
+            // Block movement (`5j`, `10k`, `G`, `12G`)
             "j" | "ArrowDown" => {
                 ev.prevent_default();
-                step_block(1);
+                step_block(n as isize);
             }
             "k" | "ArrowUp" => {
                 ev.prevent_default();
-                step_block(-1);
+                step_block(-(n as isize));
             }
             "G" => {
                 ev.prevent_default();
-                let pnum = current_page.get_untracked();
-                if let Some(last_id) = detail.with_untracked(|d| {
-                    d.as_ref()
-                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
-                        .and_then(|p| p.blocks.last())
-                        .map(|b| b.id.clone())
-                }) {
-                    active_block_id.set(Some(last_id.clone()));
-                    scroll_block_into_view(&last_id);
-                }
+                goto_block_1based(count_opt, true);
             }
-            // Page movement
+            // Page movement (`3h`, `5l`, `H`, `15L`)
             "h" | "ArrowLeft" | "PageUp" | "[" => {
                 let cur = current_page.get_untracked();
                 if cur > 1 {
                     ev.prevent_default();
-                    go_to_page(cur - 1);
+                    go_to_page(cur.saturating_sub(n).max(1));
                 }
             }
             "l" | "ArrowRight" | "PageDown" | "]" => {
                 let cur = current_page.get_untracked();
                 if cur < max_p {
                     ev.prevent_default();
-                    go_to_page(cur + 1);
+                    go_to_page((cur + n).min(max_p));
                 }
             }
             "H" => {
                 ev.prevent_default();
-                go_to_page(1);
+                go_to_page(count_opt.unwrap_or(1).clamp(1, max_p));
             }
             "L" => {
                 ev.prevent_default();
-                go_to_page(max_p);
+                go_to_page(count_opt.unwrap_or(max_p).clamp(1, max_p));
             }
             ":" => {
                 ev.prevent_default();
@@ -727,7 +741,7 @@ pub fn WorkbenchPage(
                     inp.select();
                 }
             }
-            // Vim `/` opens & focuses in-document Romanized/Devanagari fuzzy search; `n`/`N` step hits
+            // Vim `/` opens & focuses in-document search; `[N]n`/`[N]N` step hits
             "/" => {
                 ev.prevent_default();
                 show_search.set(true);
@@ -735,18 +749,15 @@ pub fn WorkbenchPage(
             }
             "n" => {
                 let len = doc_search_hits.get_untracked().len();
-                if len > 0 {
+                if let Some(next) = step_wrapped(doc_search_idx.get_untracked(), len, n, true) {
                     ev.prevent_default();
-                    let next = (doc_search_idx.get_untracked() + 1) % len;
                     jump_to_search_hit(next);
                 }
             }
             "N" => {
                 let len = doc_search_hits.get_untracked().len();
-                if len > 0 {
+                if let Some(prev) = step_wrapped(doc_search_idx.get_untracked(), len, n, false) {
                     ev.prevent_default();
-                    let cur = doc_search_idx.get_untracked();
-                    let prev = if cur == 0 { len - 1 } else { cur - 1 };
                     jump_to_search_hit(prev);
                 }
             }
@@ -898,11 +909,13 @@ pub fn WorkbenchPage(
             }
             "+" | "=" => {
                 ev.prevent_default();
-                zoom_pct.update(|z| *z = (*z + 25).min(225));
+                let step_z = (n as u32).saturating_mul(25);
+                zoom_pct.update(|z| *z = z.saturating_add(step_z).min(225));
             }
             "-" => {
                 ev.prevent_default();
-                zoom_pct.update(|z| *z = z.saturating_sub(25).max(50));
+                let step_z = (n as u32).saturating_mul(25);
+                zoom_pct.update(|z| *z = z.saturating_sub(step_z).max(50));
             }
             "z" => {
                 ev.prevent_default();
@@ -911,7 +924,13 @@ pub fn WorkbenchPage(
             _ => {}
         }
     });
-    on_cleanup(move || key_handle.remove());
+    on_cleanup(move || {
+        key_handle.remove();
+        if let Some(t) = prefix_timer.get_value() {
+            t.clear();
+            prefix_timer.set_value(None);
+        }
+    });
 
     // Close Export dropdown on outside click
     let click_handle = window_event_listener(ev::click, move |_| {
@@ -2140,8 +2159,17 @@ pub fn WorkbenchPage(
                                                     "VIM NORMAL"
                                                 }}
                                             </span>
+                                            {move || vim_prefix.get().display_label().map(|lbl| view! {
+                                                <span
+                                                    data-testid="vim-count-pill"
+                                                    class="badge badge-blue"
+                                                    style="margin-right: 0.45rem; font-family: var(--font-mono);"
+                                                >
+                                                    {lbl}
+                                                </span>
+                                            })}
                                             "Highlight any phrase or use "
-                                            <span class="kbd">"j/k"</span>" block · "
+                                            <span class="kbd">"5j/10k"</span>" block · "
                                             <span class="kbd">"h/l"</span>" page · "
                                             <span class="kbd">"i"</span>" edit · "
                                             <span class="kbd">"v"</span>" verify · "

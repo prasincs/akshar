@@ -1,4 +1,5 @@
 use crate::api;
+use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::resolve_font;
 use akshar_types::{
     AppConfigDto, CmapHealth, DocumentFontInfo, DocumentSummary, DomainTag, FontEncodingKind,
@@ -29,9 +30,11 @@ pub fn DashboardPage(
     let search_performed = RwSignal::new(false);
     let searching = RwSignal::new(false);
     let selected_doc_idx = RwSignal::new(0usize);
+    let dash_vim_prefix = RwSignal::new(VimPrefixState::default());
+    let dash_prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
     let navigate = use_navigate();
 
-    // Dashboard Vim shortcuts: `/` = focus FTS5 search, `j`/`k` = step rows, `Enter`/`o` = open selected doc
+    // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
     let dash_key_handle = window_event_listener(ev::keydown, move |ev| {
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
@@ -47,8 +50,52 @@ pub fn DashboardPage(
                 return;
             }
         }
+        let key = ev.key();
+        let mut st = dash_vim_prefix.get_untracked();
+        let step = st.feed_key(&key);
+        dash_vim_prefix.set(st);
+
+        if let Some(t) = dash_prefix_timer.get_value() {
+            t.clear();
+            dash_prefix_timer.set_value(None);
+        }
+        if st.is_active() {
+            let timeout_ms = if st.pending_g { 800 } else { 1500 };
+            if let Ok(h) = set_timeout_with_handle(
+                move || dash_vim_prefix.set(VimPrefixState::default()),
+                std::time::Duration::from_millis(timeout_ms),
+            ) {
+                dash_prefix_timer.set_value(Some(h));
+            }
+        }
+
         let docs = documents.get_untracked();
-        match ev.key().as_str() {
+        let count_opt = match step {
+            VimPrefixStep::Consumed => {
+                if !matches!(
+                    key.as_str(),
+                    "Shift" | "Control" | "Alt" | "Meta" | "CapsLock" | "OS" | "AltGraph"
+                ) {
+                    ev.prevent_default();
+                }
+                return;
+            }
+            VimPrefixStep::Cleared | VimPrefixStep::DeferToGlobalChord => return,
+            VimPrefixStep::GotoTopOrLine { count } => {
+                if !docs.is_empty() {
+                    ev.prevent_default();
+                    let target = count
+                        .and_then(|c| goto_1based_index(docs.len(), c))
+                        .unwrap_or(0);
+                    selected_doc_idx.set(target);
+                }
+                return;
+            }
+            VimPrefixStep::Execute { count } => count,
+        };
+        let n = count_opt.unwrap_or(1);
+
+        match key.as_str() {
             "/" => {
                 ev.prevent_default();
                 if let Some(inp) = search_input_ref.get() {
@@ -56,19 +103,36 @@ pub fn DashboardPage(
                 }
             }
             "j" | "ArrowDown" => {
-                if !docs.is_empty() {
+                if let Some(next) = step_index(
+                    Some(selected_doc_idx.get_untracked().min(docs.len().saturating_sub(1))),
+                    docs.len(),
+                    n as isize,
+                ) {
                     ev.prevent_default();
-                    selected_doc_idx.update(|i| *i = (*i + 1).min(docs.len() - 1));
+                    selected_doc_idx.set(next);
                 }
             }
             "k" | "ArrowUp" => {
+                if let Some(next) = step_index(
+                    Some(selected_doc_idx.get_untracked().min(docs.len().saturating_sub(1))),
+                    docs.len(),
+                    -(n as isize),
+                ) {
+                    ev.prevent_default();
+                    selected_doc_idx.set(next);
+                }
+            }
+            "G" => {
                 if !docs.is_empty() {
                     ev.prevent_default();
-                    selected_doc_idx.update(|i| *i = i.saturating_sub(1));
+                    let target = count_opt
+                        .and_then(|c| goto_1based_index(docs.len(), c))
+                        .unwrap_or(docs.len() - 1);
+                    selected_doc_idx.set(target);
                 }
             }
             "Enter" | "o" => {
-                let idx = selected_doc_idx.get_untracked();
+                let idx = selected_doc_idx.get_untracked().min(docs.len().saturating_sub(1));
                 if let Some(doc) = docs.get(idx) {
                     ev.prevent_default();
                     navigate(
@@ -83,7 +147,13 @@ pub fn DashboardPage(
             _ => {}
         }
     });
-    on_cleanup(move || dash_key_handle.remove());
+    on_cleanup(move || {
+        dash_key_handle.remove();
+        if let Some(t) = dash_prefix_timer.get_value() {
+            t.clear();
+            dash_prefix_timer.set_value(None);
+        }
+    });
 
     let reload_docs = move |domain: String| {
         loading.set(true);
@@ -403,6 +473,7 @@ pub fn DashboardPage(
                                                 <DocumentRow
                                                     doc=doc
                                                     documents=documents
+                                                    selected_doc_idx=selected_doc_idx
                                                     app_config=app_config
                                                     toast=toast
                                                 />
@@ -423,6 +494,7 @@ pub fn DashboardPage(
 fn DocumentRow(
     doc: DocumentSummary,
     documents: RwSignal<Vec<DocumentSummary>>,
+    selected_doc_idx: RwSignal<usize>,
     app_config: RwSignal<AppConfigDto>,
     toast: RwSignal<Option<String>>,
 ) -> impl IntoView {
@@ -546,8 +618,14 @@ fn DocumentRow(
         .unwrap_or(0);
     let sha_short: String = doc.sha256.chars().take(10).collect();
 
+    let is_selected = move || {
+        let id = doc_id_sv.get_value();
+        let idx = selected_doc_idx.get();
+        documents.with(|list| list.get(idx).is_some_and(|d| d.id == id))
+    };
+
     view! {
-        <tr>
+        <tr style=move || if is_selected() { "background: rgba(185, 28, 28, 0.05);" } else { "" }>
             <td style="min-width: 260px;">
                 <Show
                     when=move || editing_name.get()

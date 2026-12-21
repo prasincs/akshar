@@ -3,6 +3,7 @@ mod issue_report;
 #[cfg(feature = "static-wasm")]
 mod local_backend;
 mod pages;
+mod vim;
 mod webmcp;
 
 use akshar_types::{
@@ -1269,13 +1270,13 @@ fn App() -> impl IntoView {
                             <div>
                                 <h3 style="margin: 0 0 0.45rem; font-size: 0.88rem; color: var(--accent);">"Workbench Navigation"</h3>
                                 <div class="shortcut-list">
-                                    <div class="shortcut-row"><span><span class="kbd">"j"</span>" / "<span class="kbd">"k"</span></span><span>"Next / previous block (synced PDF)"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"gg"</span>" / "<span class="kbd">"G"</span></span><span>"First / last block on page"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"h"</span>" / "<span class="kbd">"l"</span></span><span>"Previous / next page (also ◀/▶, [/])"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"H"</span>" / "<span class="kbd">"L"</span></span><span>"First / last page of document"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]j"</span>" / "<span class="kbd">"[N]k"</span></span><span>"Move down / up N blocks (e.g. 5j, 10k)"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]gg"</span>" / "<span class="kbd">"[N]G"</span></span><span>"First / last block, or jump to block N (e.g. 12G)"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]h"</span>" / "<span class="kbd">"[N]l"</span></span><span>"Prev / next N pages (e.g. 3h, 5l, also ◀/▶, [/])"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]H"</span>" / "<span class="kbd">"[N]L"</span></span><span>"First / last page, or jump to page N (e.g. 15L)"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">":"</span></span><span>"Jump to page number"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"/"</span>" · "<span class="kbd">"n"</span>" / "<span class="kbd">"N"</span></span><span>"Fuzzy search (Romanized/Devanagari) · next/prev hit"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"+"</span>" / "<span class="kbd">"-"</span>" / "<span class="kbd">"z"</span></span><span>"Zoom PDF in / out / reset 100%"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"/"</span>" · "<span class="kbd">"[N]n"</span>" / "<span class="kbd">"[N]N"</span></span><span>"Search · jump N matches forward / back"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]+"</span>" / "<span class="kbd">"[N]-"</span>" / "<span class="kbd">"z"</span></span><span>"Zoom PDF in / out (N steps) / reset 100%"</span></div>
                                 </div>
                             </div>
 
@@ -1297,7 +1298,7 @@ fn App() -> impl IntoView {
                                 <h3 style="margin: 0 0 0.45rem; font-size: 0.88rem; color: var(--accent);">"Dashboard & Global"</h3>
                                 <div class="shortcut-list">
                                     <div class="shortcut-row"><span><span class="kbd">"/"</span></span><span>"Focus fuzzy search bar (Dashboard)"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"j"</span>" / "<span class="kbd">"k"</span>" / "<span class="kbd">"↵"</span></span><span>"Select & open document row"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"[N]j"</span>" / "<span class="kbd">"[N]k"</span>" / "<span class="kbd">"G"</span>" / "<span class="kbd">"↵"</span></span><span>"Select row (e.g. 5j, 10k, gg/G) & open doc"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">"gl"</span>" / "<span class="kbd">"gs"</span></span><span>"Go to Library / Scratchpad"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">"?"</span></span><span>"Toggle this shortcuts sheet"</span></div>
                                 </div>
