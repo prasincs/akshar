@@ -97,16 +97,22 @@ jobs:
         if: steps.check_creds.outputs.enabled == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Trunk
+      - name: Ensure Trunk is installed
         if: steps.check_creds.outputs.enabled == 'true'
         env:
           TRUNK_VERSION: "0.21.14"
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/trunk" --version
+          export PATH="$HOME/.local/bin:$PATH"
+          if command -v trunk >/dev/null 2>&1 && [ "$(trunk --version | awk '{print $2}')" = "$TRUNK_VERSION" ]; then
+            echo "Trunk $TRUNK_VERSION already installed: $(command -v trunk)"
+          else
+            echo "Installing Trunk $TRUNK_VERSION..."
+            curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin"
+          fi
+          trunk --version
 
       - name: Build static Wasm bundle (root public URL for Netlify preview)
         if: steps.check_creds.outputs.enabled == 'true'
