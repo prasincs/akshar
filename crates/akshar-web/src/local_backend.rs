@@ -1,6 +1,7 @@
 use akshar_pdf::{
-    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
-    extract_document_from_bytes, render_block_crop,
+    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VISION_OCR_MAX_PNG_BYTES,
+    export_original_ttf_pdf, export_unicode_pdf, extract_document_from_bytes,
+    render_block_crop_bounded,
 };
 use akshar_transcode::{fuzzy_match_block, unicode_to_preeti};
 use akshar_types::{
@@ -1548,8 +1549,15 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
         "vision-ocr" => {
             let model = resolve_vision_model(&cfg)?;
             let pdf_bytes = load_pdf_bytes_cached(&doc_id).await?;
-            let crop_png = render_block_crop(&pdf_bytes, page_num, block.bbox, 0.015, 300.0)
-                .map_err(|e| format!("Failed to render block crop for Vision OCR: {e}"))?;
+            let crop_png = render_block_crop_bounded(
+                &pdf_bytes,
+                page_num,
+                block.bbox,
+                0.015,
+                300.0,
+                VISION_OCR_MAX_PNG_BYTES,
+            )
+            .map_err(|e| format!("Failed to render block crop for Vision OCR: {e}"))?;
             let text = vision_ocr_direct(&cfg, &model, &crop_png).await?;
             if !text.is_empty() {
                 for p in &mut detail.pages {

@@ -1,4 +1,4 @@
-use crate::ttf_embed::{OriginalTtfBundle, extract_original_ttf_fonts};
+use crate::ttf_embed::{OriginalTtfBundle, ensure_krilla_safe_font, extract_original_ttf_fonts};
 use akshar_transcode::{contains_devanagari, unicode_to_preeti};
 use akshar_types::{BBox, BlockStyle, TextAlign};
 use anyhow::{Result, anyhow};
@@ -188,43 +188,58 @@ impl<'a> FontSet<'a> {
         fonts: &'a EmbeddedFontBytes,
         orig: Option<&'a OriginalTtfBundle>,
     ) -> Result<Self> {
-        let dev_reg_bytes = orig
+        let load_safe_font = |bytes: &Arc<Vec<u8>>, fallback_name: &str| -> Option<Font> {
+            let safe = ensure_krilla_safe_font(bytes.clone(), fallback_name)?;
+            Font::new(safe.into(), 0)
+        };
+
+        let (dev_reg, dev_reg_face) = if let Some(pair) = orig
             .and_then(|o| o.unicode_dev_regular.as_ref())
-            .unwrap_or(&fonts.devanagari_regular);
+            .and_then(|bytes| {
+                let font = load_safe_font(bytes, "DevanagariRegular")?;
+                let face = rustybuzz::Face::from_slice(bytes, 0)?;
+                Some((font, face))
+            }) {
+            pair
+        } else {
+            let font = load_safe_font(&fonts.devanagari_regular, "NotoSansDevanagari-Regular")
+                .ok_or_else(|| anyhow!("failed to load Devanagari regular TTF"))?;
+            let face = rustybuzz::Face::from_slice(&fonts.devanagari_regular, 0)
+                .ok_or_else(|| anyhow!("failed to parse Devanagari regular face"))?;
+            (font, face)
+        };
 
         let orig_preeti_reg = orig
             .and_then(|o| o.legacy_preeti_regular.as_ref())
             .and_then(|bytes| {
-                let font = Font::new(bytes.clone().into(), 0)?;
+                let font = load_safe_font(bytes, "Preeti-Regular")?;
                 let face = rustybuzz::Face::from_slice(bytes, 0)?;
                 Some((font, face))
             });
         let orig_preeti_bold = orig
             .and_then(|o| o.legacy_preeti_bold.as_ref())
             .and_then(|bytes| {
-                let font = Font::new(bytes.clone().into(), 0)?;
+                let font = load_safe_font(bytes, "Preeti-Bold")?;
                 let face = rustybuzz::Face::from_slice(bytes, 0)?;
                 Some((font, face))
             });
         let orig_latin_reg = orig
             .and_then(|o| o.latin_regular.as_ref())
             .and_then(|bytes| {
-                let font = Font::new(bytes.clone().into(), 0)?;
+                let font = load_safe_font(bytes, "Latin-Regular")?;
                 let face = rustybuzz::Face::from_slice(bytes, 0)?;
                 Some((font, face))
             });
 
         Ok(Self {
-            dev_reg: Font::new(dev_reg_bytes.clone().into(), 0)
-                .ok_or_else(|| anyhow!("failed to load Devanagari regular TTF"))?,
-            dev_bold: Font::new(fonts.devanagari_bold.clone().into(), 0)
+            dev_reg,
+            dev_bold: load_safe_font(&fonts.devanagari_bold, "NotoSansDevanagari-Bold")
                 .ok_or_else(|| anyhow!("failed to load NotoSansDevanagari-Bold.ttf"))?,
-            lat_reg: Font::new(fonts.latin_regular.clone().into(), 0)
+            lat_reg: load_safe_font(&fonts.latin_regular, "NotoSans-Regular")
                 .ok_or_else(|| anyhow!("failed to load NotoSans-Regular.ttf"))?,
-            lat_bold: Font::new(fonts.latin_bold.clone().into(), 0)
+            lat_bold: load_safe_font(&fonts.latin_bold, "NotoSans-Bold")
                 .ok_or_else(|| anyhow!("failed to load NotoSans-Bold.ttf"))?,
-            dev_reg_face: rustybuzz::Face::from_slice(dev_reg_bytes, 0)
-                .ok_or_else(|| anyhow!("failed to parse Devanagari regular face"))?,
+            dev_reg_face,
             dev_bold_face: rustybuzz::Face::from_slice(&fonts.devanagari_bold, 0)
                 .ok_or_else(|| anyhow!("failed to parse NotoSansDevanagari-Bold face"))?,
             lat_reg_face: rustybuzz::Face::from_slice(&fonts.latin_regular, 0)

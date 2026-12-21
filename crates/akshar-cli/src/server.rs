@@ -3,8 +3,9 @@ use crate::db::Database;
 use crate::local_llama::LocalLlamaManager;
 use akshar_llm::AksharLlmClient;
 use akshar_pdf::{
-    ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
-    extract_document_from_bytes, render_block_crop, render_page_png,
+    ExportPdfBlock, ExportPdfMode, VISION_OCR_MAX_PNG_BYTES, export_original_ttf_pdf,
+    export_unicode_pdf, extract_document_from_bytes, render_block_crop, render_block_crop_bounded,
+    render_page_png,
 };
 use akshar_types::{
     AppConfigDto, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest, ArenaVoteResponse, BlockDto,
@@ -690,7 +691,14 @@ async fn block_vision_ocr(
 
     let pdf_bytes = std::fs::read(&pdf_path).map_err(internal_err)?;
     let crop_png = tokio::task::spawn_blocking(move || {
-        render_block_crop(&pdf_bytes, page_num, bbox, 0.015, 300.0)
+        render_block_crop_bounded(
+            &pdf_bytes,
+            page_num,
+            bbox,
+            0.015,
+            300.0,
+            VISION_OCR_MAX_PNG_BYTES,
+        )
     })
     .await
     .map_err(internal_err)?
