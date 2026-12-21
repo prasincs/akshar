@@ -248,8 +248,10 @@ def scan_staged() -> list[str]:
 
 def scan_commit(commit_sha: str) -> list[str]:
     violations: list[str] = []
-    meta = git_text(["show", "-s", "--format=%an %ae%n%cn %ce%n%B", commit_sha])
-    violations.extend(check_text(f"commit-meta({commit_sha[:8]})", meta))
+    # Scan commit message (skip Git author/committer headers so GitHub's synthetic PR
+    # merge commits using public GitHub display names do not trigger false positives).
+    msg = git_text(["show", "-s", "--format=%B", commit_sha])
+    violations.extend(check_text(f"commit-msg({commit_sha[:8]})", msg))
 
     out = git_text(
         ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "--diff-filter=ACMR", "-z", commit_sha]
