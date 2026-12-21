@@ -3,6 +3,7 @@ pub mod extract;
 pub mod kalimati_cmap;
 pub mod render;
 pub mod ttf_embed;
+pub mod visual_verify;
 
 pub use export::{
     EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
@@ -20,3 +21,8 @@ pub use render::{
     render_page_png,
 };
 pub use ttf_embed::{OriginalTtfBundle, extract_original_ttf_fonts};
+pub use visual_verify::{
+    BlockVisualReport, DocumentVisualReport, PageVisualReport, SemanticTextSimilarity,
+    VisualVerdict, VisualVerifyConfig, compare_block_visual_against_text,
+    semantic_text_similarity, verify_document_visually, verify_extracted_document_visually,
+};

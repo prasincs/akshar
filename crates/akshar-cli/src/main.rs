@@ -4,7 +4,8 @@ use akshar_cli::db::Database;
 use akshar_cli::export_feedback::{FeedbackTarget, export_feedback};
 use akshar_cli::server::{AppState, build_router};
 use akshar_pdf::{
-    ExportPdfBlock, ExportPdfMode, export_unicode_pdf, extract_document_from_bytes,
+    DocumentVisualReport, ExportPdfBlock, ExportPdfMode, VisualVerdict, VisualVerifyConfig,
+    export_unicode_pdf, extract_document_from_bytes, verify_document_visually,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -64,6 +65,29 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, default_value = "./akshar-data")]
         data_dir: PathBuf,
+    },
+    /// Visually compare a parsed PDF against the original rendered PDF (human-readability & semantic check)
+    VerifyVisual {
+        /// Input PDF file path
+        input: PathBuf,
+        /// Optional 1-based page list or ranges (e.g. "1,2,5-8"; omit for all pages)
+        #[arg(long)]
+        pages: Option<String>,
+        /// Maximum blocks to evaluate per page (omit for all blocks)
+        #[arg(long)]
+        max_blocks_per_page: Option<usize>,
+        /// Rasterization DPI for visual comparison
+        #[arg(long, default_value_t = 180.0)]
+        dpi: f32,
+        /// Minimum mean visual score required to exit 0
+        #[arg(long, default_value_t = 0.62)]
+        min_score: f32,
+        /// Optional path to write JSON metrics report
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write self-contained side-by-side HTML visual diff report
+        #[arg(long)]
+        report_html: Option<PathBuf>,
     },
 }
 
@@ -239,9 +263,236 @@ async fn main() -> Result<()> {
                 out_dir.display()
             );
         }
+        Commands::VerifyVisual {
+            input,
+            pages,
+            max_blocks_per_page,
+            dpi,
+            min_score,
+            json_out,
+            report_html,
+        } => {
+            let pdf_bytes = fs::read(&input)
+                .with_context(|| format!("failed to read {}", input.display()))?;
+            let page_filter = pages.as_deref().map(parse_page_spec).transpose()?;
+            let cfg = VisualVerifyConfig {
+                dpi,
+                pages: page_filter,
+                max_blocks_per_page,
+                pass_threshold: min_score,
+                warn_threshold: (min_score - 0.14).max(0.35),
+                include_diff_pngs: report_html.is_some(),
+            };
+            let fonts = embedded_font_bytes()?;
+            let report = verify_document_visually(&pdf_bytes, &fonts, &cfg)?;
+
+            println!(
+                "Visual-Semantic Verification: {} | pages={}/{} | blocks={} (pass={}, warn={}, fail={}) | mean={:.3} min={:.3}",
+                input.display(),
+                report.evaluated_pages,
+                report.page_count,
+                report.evaluated_blocks,
+                report.passed_blocks,
+                report.warned_blocks,
+                report.failed_blocks,
+                report.mean_visual_score,
+                report.min_visual_score,
+            );
+            for p in &report.pages {
+                println!(
+                    "  p.{:<3} [{}] blocks={} pass={} warn={} fail={} mean={:.3} min={:.3}",
+                    p.page_number,
+                    p.extraction_mode,
+                    p.evaluated_blocks,
+                    p.passed_blocks,
+                    p.warned_blocks,
+                    p.failed_blocks,
+                    p.mean_visual_score,
+                    p.min_visual_score
+                );
+                for b in &p.blocks {
+                    if b.verdict == VisualVerdict::Fail {
+                        let preview: String = b.parsed_text.chars().take(60).collect();
+                        println!(
+                            "    FAIL p.{}#{} score={:.3} (shape={:.2} zone={:.2} gap={:.2} asp={:.2}) flags={:?} text={:?}",
+                            b.page_number,
+                            b.block_order,
+                            b.visual_score,
+                            b.glyph_shape_score,
+                            b.zone_profile_score,
+                            b.word_gap_score,
+                            b.aspect_score,
+                            b.flags,
+                            preview
+                        );
+                    }
+                }
+            }
+
+            if let Some(json_path) = json_out {
+                fs::write(&json_path, serde_json::to_string_pretty(&report)?)
+                    .with_context(|| format!("failed to write {}", json_path.display()))?;
+                println!("Wrote JSON visual report to {}", json_path.display());
+            }
+            if let Some(html_path) = report_html {
+                let html = render_visual_report_html(&input.display().to_string(), &report);
+                fs::write(&html_path, html)
+                    .with_context(|| format!("failed to write {}", html_path.display()))?;
+                println!("Wrote HTML visual diff report to {}", html_path.display());
+            }
+
+            if report.evaluated_blocks > 0 && report.mean_visual_score < min_score {
+                bail!(
+                    "mean visual-semantic score {:.3} fell below --min-score {:.3}",
+                    report.mean_visual_score,
+                    min_score
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn parse_page_spec(spec: &str) -> Result<Vec<usize>> {
+    let mut pages = Vec::new();
+    for part in spec.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = trimmed.split_once('-') {
+            let start: usize = a.trim().parse().context("invalid start page in range")?;
+            let end: usize = b.trim().parse().context("invalid end page in range")?;
+            if start == 0 || end < start {
+                bail!("invalid page range: {trimmed}");
+            }
+            for p in start..=end {
+                pages.push(p);
+            }
+        } else {
+            let p: usize = trimmed.parse().context("invalid page number")?;
+            if p == 0 {
+                bail!("page numbers are 1-based");
+            }
+            pages.push(p);
+        }
+    }
+    Ok(pages)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn render_visual_report_html(title: &str, report: &DocumentVisualReport) -> String {
+    let esc_title = html_escape(title);
+    let mut out = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>akshar Visual-Semantic Report — {esc_title}</title>\
+         <style>\
+         body{{font-family:system-ui,-apple-system,sans-serif;margin:24px;background:#f8fafc;color:#0f172a}}\
+         h1{{margin:0 0 8px}} .summary{{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0 20px}}\
+         .pill{{background:#fff;border:1px solid #cbd5e1;border-radius:999px;padding:4px 12px;font-weight:600;font-size:13px}}\
+         .card{{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:12px}}\
+         .pass{{border-left:4px solid #047857}} .warn{{border-left:4px solid #b45309}} .fail{{border-left:4px solid #b91c1c}}\
+         .meta{{font-size:12px;color:#475569;margin-bottom:6px;font-family:ui-monospace,monospace}}\
+         .txt{{font-size:16px;margin-bottom:8px;line-height:1.6}}\
+         img{{max-width:100%;height:auto;border:1px solid #e2e8f0;border-radius:6px;background:#fff}}\
+         .legend{{font-size:12px;color:#475569;margin-bottom:16px}}\
+         </style></head><body>\
+         <h1>akshar Visual-Semantic Verification</h1>\
+         <div class=\"legend\">Each strip shows: <strong>Top</strong> = Original PDF crop · <strong>Middle</strong> = Re-rendered parsed Unicode · <strong>Bottom</strong> = Diff overlay (charcoal = match, <span style=\"color:#b91c1c\">red = only in PDF</span>, <span style=\"color:#1d4ed8\">blue = only in parsed</span>)</div>\
+         <div class=\"summary\">\
+         <span class=\"pill\">File: {esc_title}</span>\
+         <span class=\"pill\">Pages: {}/{}</span>\
+         <span class=\"pill\">Blocks: {} (Pass {}, Warn {}, Fail {})</span>\
+         <span class=\"pill\">Mean Score: {:.3}</span>\
+         <span class=\"pill\">Min Score: {:.3}</span>\
+         </div>",
+        report.evaluated_pages,
+        report.page_count,
+        report.evaluated_blocks,
+        report.passed_blocks,
+        report.warned_blocks,
+        report.failed_blocks,
+        report.mean_visual_score,
+        report.min_visual_score,
+    );
+
+    for p in &report.pages {
+        out.push_str(&format!(
+            "<h2>Page {} ({}) — mean {:.3}, fail {}</h2>",
+            p.page_number,
+            html_escape(&p.extraction_mode),
+            p.mean_visual_score,
+            p.failed_blocks
+        ));
+        for b in &p.blocks {
+            if b.verdict == VisualVerdict::Skipped {
+                continue;
+            }
+            let cls = match b.verdict {
+                VisualVerdict::Pass => "pass",
+                VisualVerdict::Warn => "warn",
+                VisualVerdict::Fail => "fail",
+                VisualVerdict::Skipped => "",
+            };
+            out.push_str(&format!(
+                "<div class=\"card {cls}\">\
+                 <div class=\"meta\">#{order} [{verdict:?}] score={score:.3} · shape={shape:.2} · zone={zone:.2} · word_gaps={gap:.2} (orig={ow}, parsed={pw}) · aspect={asp:.2} · font={font} · flags={flags}</div>\
+                 <div class=\"txt\">{txt}</div>",
+                order = b.block_order,
+                verdict = b.verdict,
+                score = b.visual_score,
+                shape = b.glyph_shape_score,
+                zone = b.zone_profile_score,
+                gap = b.word_gap_score,
+                ow = b.orig_word_segments,
+                pw = b.parsed_word_segments,
+                asp = b.aspect_score,
+                font = html_escape(&b.font_name),
+                flags = html_escape(&b.flags.join(", ")),
+                txt = html_escape(&b.parsed_text),
+            ));
+            if let Some(ref png) = b.diff_strip_png {
+                let b64 = base64_encode(png);
+                out.push_str(&format!(
+                    "<img alt=\"Visual diff strip\" src=\"data:image/png;base64,{b64}\" />"
+                ));
+            }
+            out.push_str("</div>");
+        }
+    }
+    out.push_str("</body></html>");
+    out
 }
 
 fn write_text_output(path: Option<&std::path::Path>, content: &str) -> Result<()> {
