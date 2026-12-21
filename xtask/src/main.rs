@@ -89,21 +89,38 @@ fn normalize_public_url(raw: &str) -> String {
     }
 }
 
+fn rustflags_with_wasm_simd() -> String {
+    match env::var("RUSTFLAGS") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            if existing.contains("target-feature=+simd128") || existing.contains("+simd128") {
+                existing
+            } else {
+                format!("{existing} -C target-feature=+simd128")
+            }
+        }
+        _ => "-C target-feature=+simd128".to_string(),
+    }
+}
+
 fn build_static(public_url: Option<&str>) -> Result<()> {
     let root = workspace_root();
     let effective_public_url = normalize_public_url(public_url.unwrap_or("/"));
 
     let mut cmd = Command::new("trunk");
-    cmd.current_dir(&root).args([
-        "build",
-        "--release",
-        "--config",
-        "Trunk.static.toml",
-        "--features",
-        "static-wasm",
-        "--public-url",
-        &effective_public_url,
-    ]);
+    cmd.current_dir(&root)
+        .env("RUSTFLAGS", rustflags_with_wasm_simd())
+        .args([
+            "build",
+            "--release",
+            "--cargo-profile",
+            "wasm-release",
+            "--config",
+            "Trunk.static.toml",
+            "--features",
+            "static-wasm",
+            "--public-url",
+            &effective_public_url,
+        ]);
     let status = cmd
         .status()
         .context("failed to execute `trunk build` for static-wasm — is `trunk` installed in PATH?")?;
@@ -153,7 +170,8 @@ fn build_web(release: bool) -> Result<()> {
     let mut cmd = Command::new("trunk");
     cmd.current_dir(&root).arg("build");
     if release {
-        cmd.arg("--release");
+        cmd.env("RUSTFLAGS", rustflags_with_wasm_simd())
+            .args(["--release", "--cargo-profile", "wasm-release"]);
     }
     let status = cmd
         .status()
