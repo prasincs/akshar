@@ -192,6 +192,13 @@ pub fn DashboardPage(
                         </a>
                     </div>
                 </div>
+                <div class="hero-perf-strip" data-testid="hero-perf-strip">
+                    <span class="perf-chip"><strong>"⚡ 57 MB/s"</strong>" Preeti → Unicode (11.7× SIMD)"</span>
+                    <span class="perf-chip"><strong>"🚀 Wasm SIMD128"</strong>" 276 v128 funcs · −70% bundle"</span>
+                    <span class="perf-chip"><strong>"🔍 ~5 ms"</strong>" Fuzzy search (8k blocks)"</span>
+                    <span class="perf-chip"><strong>"📄 0.57 ms/p"</strong>" Hayro render · 7.5× PDF export"</span>
+                    <span class="perf-chip"><strong>"🔒 100% Local"</strong>" Zero uploads · IndexedDB"</span>
+                </div>
             </div>
 
             // Instant FTS5 Devanagari / English Search Bar

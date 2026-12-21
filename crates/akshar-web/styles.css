@@ -1140,6 +1140,32 @@ table.doc-table th {
   border-color: #fecaca;
 }
 
+.hero-perf-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.8rem;
+  padding-top: 0.7rem;
+  border-top: 1px dashed #fecaca;
+}
+
+.perf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.22rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid #e2e8f0;
+  color: var(--ink-muted);
+}
+
+.perf-chip strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
 .app-footer {
   margin-top: 2rem;
   border-top: 1px solid var(--border);

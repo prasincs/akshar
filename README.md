@@ -25,6 +25,8 @@
   ·
   <a href="#the-problem-why-legacy-nepali-pdfs-break">The Problem</a>
   ·
+  <a href="#performance--simd-benchmarks">Performance</a>
+  ·
   <a href="#architecture">Architecture</a>
   ·
   <a href="#differential-testing--formal--property-based-verification">Verification</a>
@@ -45,7 +47,8 @@
 - **3-Tier Legacy Font Resolution:** Handles subset-prefixed (`ABCDEF+Preeti`), obfuscated (`F1`/`TT0`), and PUA-shifted (`U+F0xx`) PDFs while preserving inline English spans (`Writ No. 079-WO-1024`, `Core Capital / Tier-1 CAR: 8.50%`) byte-for-byte.
 - **Highlight-and-Edit + Romanized IME + Vim Rapid Review:** Highlight any phrase to fix it inline with live phonetic preview (`kaaryaalaya` → `कार्यालय`), track edited blocks live on the PDF with emerald margin pins, and navigate at keyboard speed (`j`/`k`, `h`/`l`, `/`, `i`, `v`, `?`).
 - **Layout-Preserving PDF Re-Export:** Re-exports edited documents via `krilla` + `rustybuzz` HarfBuzz shaping as **Original-TTF Exact Layout PDF** (re-embedding recovered Preeti TTF glyphs word-by-word with seamless Noto fallback) or **Unicode TTF Layout PDF**.
-- **Differential & Property-Based Verification:** Validated against **5,000+ Python `npttf2utf` oracle cases**, **`PyMuPDF` span/crop oracles**, **`proptest` structural invariant fuzzing**, and **headless Chrome CDP + WebMCP E2E tests**.
+- **Pure-Rust SIMD Performance & Compact Wasm:** **57+ MB/s** Preeti→Unicode transcoding (**11.7×** faster via `memchr` SIMD), **~5 ms** fuzzy search over 8,000 blocks (**10–12×** faster), **0.57 ms/page** parallel 150-DPI PDF rendering, **7.5×** faster Original-TTF PDF export, and a **−70.5% smaller** Wasm bundle (`24.2 → 7.13 MiB` raw / `2.95 MiB` gzip) compiled with **276 WebAssembly `v128` SIMD functions** (`+simd128` + `wasm-opt -Oz`).
+- **Differential & Property-Based Verification:** Validated against **5,000+ Python `npttf2utf` oracle cases**, **`PyMuPDF` span/crop oracles**, **`proptest` structural invariant fuzzing**, **CI benchmark regression checks**, and **headless Chrome CDP + WebMCP E2E tests**.
 
 ---
 
@@ -187,6 +190,32 @@ flowchart LR
 | **`akshar-web`** | [`crates/akshar-web`](crates/akshar-web) | Leptos 0.8 CSR WebAssembly SPA (Library Dashboard, Split-Pane Workbench, Wasm Scratchpad, Vim keymaps, WebMCP bridge) supporting both server API and zero-backend `static-wasm` IndexedDB mode. |
 | **`akshar-cli`** | [`crates/akshar-cli`](crates/akshar-cli) | Standalone binary embedding the compiled Wasm frontend (`rust-embed`) and Noto fonts, `axum` API server, bundled `rusqlite` FTS5 store, local `llama-server` manager, batch `convert`, `fetch-corpus`, and `export-feedback`. |
 | **`xtask`** | [`xtask`](xtask) | Build automation (`build-static`, `build-web`, `build-web-release`, `build-release`) including SPA `404.html` and `.nojekyll` generation for GitHub Pages. |
+
+---
+
+## Performance & SIMD Benchmarks
+
+`akshar` is engineered for instant interactive editing both natively (Apple Silicon NEON / x86_64 AVX2 + `rayon`) and inside the browser (**WebAssembly `+simd128`** activating `fearless_simd::WasmSimd128` in `hayro`/`vello_cpu`, `memchr` SIMD fast-paths, `wasm-opt -Oz`, and cached IndexedDB/`hayro::Pdf` handles). Every Pull Request runs **`.github/workflows/bench-regression.yml`** (`cargo xtask bench --include-wasm` + `scripts/compare_bench.py`) against `main` to catch speed or bundle-size regressions automatically.
+
+### Measured Before → After Optimization Impact (`--release`)
+
+| Benchmark | Baseline | Optimized | Speedup / Delta | Key Optimization |
+| :--- | ---: | ---: | ---: | :--- |
+| **Preeti → Unicode (`1-line` / `3 KB` page, M5 Max)** | 21.1 µs (`4.83 MB/s`) | **1.80 µs (`57.1 MB/s`)** | **11.7× faster** *(+744% on Linux CI)* | `memchr` SIMD PUA/script checks, shared compiled rules, `[Option; 128]` ASCII table, zero-alloc `Cow` pass |
+| **Romanized IME (`romanized_to_devanagari`)** | 4.46 µs (`24.7 MB/s`) | **0.42 µs (`225 MB/s`)** | **10.6× faster** *(−82.9% on Linux CI)* | 4-byte stack buffer for uppercase matching + O(1) first-byte table dispatch |
+| **Fuzzy Search (`8,000` legal blocks, `CompiledFuzzyQuery`)** | 53.8–61.6 ms | **4.58–5.82 ms** | **10.1–12.2× faster** *(−85.2% on Linux CI)* | Hoisted query compilation, `memchr`/`memchr2` exact fast-path, stack `&[u8]` Levenshtein + bitmask pruning |
+| **PDF Span Extraction (`7-page` Preeti+EN, Linux CI)** | 10.17 ms | **1.93 ms** | **5.3× faster** *(−81.0% on Linux CI)* | Downstream gain from 11.7× faster transcoding + zero-alloc BS date scanner (`1 GB/s`) |
+| **PDF Render (`25-page` 150 DPI par / 300 DPI single, M5 Max)** | 35.6 / 37.8 ms | **14.1 (`0.57 ms/p`) / 11.5 ms** | **2.5× – 3.3× faster** | Shared `Arc<Pdf>` + per-thread `RenderCache`, opaque RGB8 fast PNG (`CompressionType::Fast` + `FilterType::Sub`), crop-before-copy (**34.8 → 1.4 MB**) |
+| **Original-TTF Layout PDF Export (`25-page`, M5 Max)** | 196.0 ms (`74 KB`) | **26.0 ms (`50 KB`)** | **7.54× faster** *(−63.0% CI, −32% PDF size)* | Single-pass pre-shaped `DrawCommand` segments, reusable `rustybuzz::UnicodeBuffer`, Preeti run coalescing |
+| **Unicode Bilingual PDF Export (`25-page`, M5 Max)** | 513.8 ms | **121.8 ms** | **4.22× faster** *(−48.9% 7p Unicode CI)* | Eliminated 2–3× redundant text shaping + `OnceLock` embedded Noto font cache |
+| **Static Browser Wasm (`target/static-dist/*_bg.wasm`)** | 24.21 MiB (`5.06` gz) | **7.13 MiB (`2.95` gz)** | **−70.5% raw / −41.7% gz** | `[profile.wasm-release]` (`opt-level="z"`, thin LTO), **`+simd128` (276 `v128` funcs)**, `wasm-opt -Oz`, trimmed `hayro`/`krilla` defaults |
+| **Server Wasm / Standalone `akshar` Binary** | 14.19 / 43.68 MiB | **2.03 / 22.89 MiB** | **−85.7% / −47.6% raw** | Stripped native release + `wasm-opt -Oz` embedded UI |
+
+Run the full reproducible benchmark suite locally anytime:
+
+```bash
+cargo xtask bench --include-wasm --json target/bench.json
+```
 
 ---
 
