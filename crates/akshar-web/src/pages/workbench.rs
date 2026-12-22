@@ -273,6 +273,7 @@ pub fn WorkbenchPage(
     let attaching_pdf = RwSignal::new(false);
     let attach_cors_url = RwSignal::new(Option::<(String, String)>::None);
     let show_search = RwSignal::new(false);
+    let mobile_pane = RwSignal::new("both");
     let show_issue_report = RwSignal::new(false);
     let issue_report_block_id = RwSignal::new(Option::<String>::None);
     let doc_search_query = RwSignal::new(String::new());
@@ -2332,8 +2333,41 @@ pub fn WorkbenchPage(
                                 </Show>
                             </div>
 
+                            // Mobile Pane Switcher (visible on <= 980px viewports)
+                            <div class="mobile-pane-bar" role="tablist" aria-label="Workspace view">
+                                <div class="segmented mobile-pane-segmented">
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        aria-selected=move || if mobile_pane.get() == "both" { "true" } else { "false" }
+                                        class=move || if mobile_pane.get() == "both" { "active" } else { "" }
+                                        on:click=move |_| mobile_pane.set("both")
+                                    >
+                                        "Split"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        aria-selected=move || if mobile_pane.get() == "pdf" { "true" } else { "false" }
+                                        class=move || if mobile_pane.get() == "pdf" { "active" } else { "" }
+                                        on:click=move |_| mobile_pane.set("pdf")
+                                    >
+                                        "Original PDF"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        aria-selected=move || if mobile_pane.get() == "text" { "true" } else { "false" }
+                                        class=move || if mobile_pane.get() == "text" { "active" } else { "" }
+                                        on:click=move |_| mobile_pane.set("text")
+                                    >
+                                        "Unicode Text"
+                                    </button>
+                                </div>
+                            </div>
+
                             // Split-Pane Workspace
-                            <div class="workbench-grid">
+                            <div class=move || format!("workbench-grid mobile-pane-{}", mobile_pane.get())>
                                 // LEFT PANE: PDF Preview with Prominent Modified-Block Highlights & Navigator
                                 <div class="viewer-pane">
                                     <div class="row" style="justify-content: space-between; margin-bottom: 0.45rem; color: #e2e8f0; gap: 0.4rem;">
