@@ -520,6 +520,13 @@ table.doc-table th {
 
 @media (max-width: 980px) {
   .workbench-grid {
+    grid-template-columns: minmax(0, 48%) minmax(0, 52%);
+    gap: 0.75rem;
+  }
+}
+
+@media (max-width: 720px) {
+  .workbench-grid {
     grid-template-columns: 1fr;
   }
   .viewer-pane {
@@ -1885,11 +1892,9 @@ table.doc-table th {
     font-size: 0.84rem;
   }
 
-  .workbench-grid.mobile-pane-both .viewer-pane {
-    position: static;
-    max-height: 44dvh;
-    overflow: auto;
-    -webkit-overflow-scrolling: touch;
+  .workbench-grid.mobile-pane-pdf,
+  .workbench-grid.mobile-pane-text {
+    grid-template-columns: 1fr;
   }
 
   .workbench-grid.mobile-pane-pdf .viewer-pane {
@@ -1905,6 +1910,110 @@ table.doc-table th {
 
   .workbench-grid.mobile-pane-text .viewer-pane {
     display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .workbench-grid.mobile-pane-both .viewer-pane {
+    position: static;
+    max-height: 44dvh;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+/* Foldable Devices (Pixel Fold / Android Foldables): CSS Viewport Segments & Device Posture */
+/* Book posture: two side-by-side physical screen segments separated by a vertical fold/hinge */
+@media (horizontal-viewport-segments: 2) {
+  .container {
+    max-width: none;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  .workbench-grid.mobile-pane-both {
+    display: grid;
+    grid-template-columns:
+      calc(env(viewport-segment-width 0 0, 50%) - 0.5rem)
+      calc(env(viewport-segment-width 1 0, 50%) - 0.5rem);
+    column-gap: calc(
+      env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%) + 0.5rem
+    );
+    align-items: start;
+  }
+
+  .workbench-grid.mobile-pane-both .viewer-pane,
+  .workbench-grid.mobile-pane-both .doc-sheet {
+    position: sticky;
+    top: 3.75rem;
+    max-height: calc(100dvh - 4.5rem);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .issue-modal-grid {
+    grid-template-columns:
+      calc(env(viewport-segment-width 0 0, 50%) - 1rem)
+      calc(env(viewport-segment-width 1 0, 50%) - 1rem);
+    column-gap: calc(
+      env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%) + 1rem
+    );
+  }
+
+  .candidates-grid,
+  .grid-2 {
+    grid-template-columns: 1fr 1fr;
+    column-gap: calc(
+      env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%) + 1rem
+    );
+  }
+}
+
+/* Tabletop / Laptop posture: top & bottom physical segments separated by a horizontal fold */
+@media (vertical-viewport-segments: 2) {
+  .mobile-pane-bar {
+    margin-bottom: 0.35rem;
+  }
+
+  .workbench-grid.mobile-pane-both {
+    display: grid;
+    grid-template-columns: 1fr;
+    grid-template-rows:
+      calc(env(viewport-segment-height 0 0, 50dvh) - 4.5rem)
+      minmax(0, 1fr);
+    row-gap: calc(
+      env(viewport-segment-top 0 1, 50dvh) - env(viewport-segment-bottom 0 0, 50dvh) + 0.5rem
+    );
+    align-items: stretch;
+  }
+
+  /* Top screen angled up: Original PDF viewer */
+  .workbench-grid.mobile-pane-both .viewer-pane {
+    position: static;
+    height: 100%;
+    max-height: calc(env(viewport-segment-height 0 0, 50dvh) - 4.5rem);
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Bottom screen flat on desk: Unicode text editor & inline controls */
+  .workbench-grid.mobile-pane-both .doc-sheet {
+    max-height: calc(env(viewport-segment-height 0 1, 50dvh) - 1rem);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .issue-modal-grid {
+    grid-template-columns: 1fr;
+    row-gap: calc(
+      env(viewport-segment-top 0 1, 50dvh) - env(viewport-segment-bottom 0 0, 50dvh) + 0.75rem
+    );
+  }
+}
+
+@media (device-posture: folded) {
+  .prose-hover-actions {
+    opacity: 0.92;
   }
 }
 
