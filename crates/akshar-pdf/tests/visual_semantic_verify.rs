@@ -1,0 +1,382 @@
+use akshar_pdf::{
+    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
+    VisualVerifyConfig, compare_block_visual_against_text, export_unicode_pdf,
+    extract_document_from_bytes, semantic_text_similarity, verify_document_visually,
+};
+use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn load_repo_fonts() -> EmbeddedFontBytes {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    EmbeddedFontBytes {
+        devanagari_regular: Arc::new(
+            std::fs::read(root.join("NotoSansDevanagari-Regular.ttf"))
+                .expect("read NotoSansDevanagari-Regular.ttf"),
+        ),
+        devanagari_bold: Arc::new(
+            std::fs::read(root.join("NotoSansDevanagari-Bold.ttf"))
+                .expect("read NotoSansDevanagari-Bold.ttf"),
+        ),
+        latin_regular: Arc::new(
+            std::fs::read(root.join("NotoSans-Regular.ttf")).expect("read NotoSans-Regular.ttf"),
+        ),
+        latin_bold: Arc::new(
+            std::fs::read(root.join("NotoSans-Bold.ttf")).expect("read NotoSans-Bold.ttf"),
+        ),
+    }
+}
+
+fn build_unicode_nepali_sample_pdf(lines: &[&str], fonts: &EmbeddedFontBytes) -> Vec<u8> {
+    let blocks: Vec<ExportPdfBlock> = lines
+        .iter()
+        .map(|&line| ExportPdfBlock::simple(1, line.to_string(), None))
+        .collect();
+    export_unicode_pdf("visual-sample", &blocks, ExportPdfMode::Nepali, fonts)
+        .expect("export sample unicode PDF")
+}
+
+#[test]
+fn visual_verify_clean_nepali_and_mixed_english_pdf_passes_with_high_fidelity() {
+    let fonts = load_repo_fonts();
+    let lines = [
+        "नेपाल सरकार — सार्वजनिक प्रशासन तथा कानून मन्त्रालय",
+        "उत्प्रेषणयुक्त परमादेश एवं रजिष्ट्रेशन शर्तहरू कार्यान्वयन",
+        "आर्थिक ऐन, २०८२ · Writ No. 079-WO-1024 · Core Capital: 8.50%",
+        "थियो । उपाध्यक्ष विष्णु पौडेलसहित पार्टी सचिवालयका बहुमत सदस्य नेतृत्व परिवर्तनको पक्षमा थिए ।",
+    ];
+    let pdf = build_unicode_nepali_sample_pdf(&lines, &fonts);
+
+    let cfg = VisualVerifyConfig {
+        dpi: 180.0,
+        include_diff_pngs: true,
+        ..VisualVerifyConfig::default()
+    };
+    let report = verify_document_visually(&pdf, &fonts, &cfg).expect("visual verify");
+
+    assert_eq!(report.evaluated_pages, 1);
+    assert_eq!(report.status, VisualReportStatus::Pass);
+    assert!(report.evaluated_blocks >= 4, "got {}", report.evaluated_blocks);
+    assert_eq!(
+        report.failed_blocks, 0,
+        "Expected 0 failed blocks on clean PDF, got report: {report:#?}"
+    );
+    let mean = report.mean_visual_score.expect("mean score present");
+    assert!(
+        mean >= 0.85,
+        "Expected high mean visual score >= 0.85 on clean PDF, got {mean:.3}"
+    );
+    // Verify diff strip PNGs are valid PNG headers
+    for blk in &report.pages[0].blocks {
+        let png = blk.diff_strip_png.as_ref().expect("diff strip PNG generated");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
+
+#[test]
+fn visual_verify_catches_missing_word_spaces_issue5_style_corruption() {
+    let fonts = load_repo_fonts();
+    let orig_line =
+        "थियो । उपाध्यक्ष विष्णु पौडेलसहित पार्टी सचिवालयका बहुमत सदस्य नेतृत्व परिवर्तनको पक्षमा थिए ।";
+    let pdf = build_unicode_nepali_sample_pdf(&[orig_line], &fonts);
+    let extracted = extract_document_from_bytes(&pdf, None).expect("extract");
+    let blk = extracted.pages[0]
+        .blocks
+        .iter()
+        .find(|b| b.transcoded_text.contains("उपाध्यक्ष"))
+        .expect("find target Nepali block");
+    let cfg = VisualVerifyConfig::default();
+
+    let clean = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        orig_line,
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("clean compare");
+
+    // Simulate Issue #5: all word spaces stripped
+    let spaceless = orig_line.replace(' ', "");
+    let broken = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        &spaceless,
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("spaceless compare");
+
+    assert_eq!(clean.verdict, VisualVerdict::Pass, "clean={clean:#?}");
+    assert_eq!(
+        broken.verdict,
+        VisualVerdict::Fail,
+        "Spaceless text MUST fail visual comparison: broken={broken:#?}"
+    );
+    assert!(
+        broken.word_gap_score < 0.35,
+        "Expected word_gap_score < 0.35 when all spaces are missing, got {:.3}",
+        broken.word_gap_score
+    );
+    assert!(
+        broken
+            .flags
+            .iter()
+            .any(|f| f.starts_with("word_spacing_mismatch")),
+        "Expected word_spacing_mismatch flag, got {:?}",
+        broken.flags
+    );
+    assert!(
+        clean.visual_score - broken.visual_score >= 0.40,
+        "Expected large score separation: clean={:.3} vs broken={:.3}",
+        clean.visual_score,
+        broken.visual_score
+    );
+}
+
+#[test]
+fn visual_verify_catches_poisoned_cmap_scrambled_matras_untranscoded_preeti_and_truncation() {
+    let fonts = load_repo_fonts();
+    let orig_line = "नेपाल सरकारको आर्थिक ऐन २०८२ कार्यान्वयन निर्देशिका";
+    let pdf = build_unicode_nepali_sample_pdf(&[orig_line], &fonts);
+    let extracted = extract_document_from_bytes(&pdf, None).expect("extract");
+    let blk = extracted.pages[0]
+        .blocks
+        .iter()
+        .find(|b| b.transcoded_text.contains("कार्यान्वयन"))
+        .expect("find target Nepali block");
+    let cfg = VisualVerifyConfig::default();
+
+    let clean = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        orig_line,
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("clean");
+    assert!(clean.visual_score >= 0.85, "clean={clean:#?}");
+
+    // 1. Poisoned MS-Word Kalimati CMap (missing letters + wrong conjuncts like क्ष)
+    let poisoned = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        "नपाले सरक रको आर्थि क्षन २०८२ कायान्वयन निदशिका",
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("poisoned");
+    assert!(
+        poisoned.visual_score < clean.visual_score - 0.12,
+        "Poisoned CMap output must score significantly below clean: clean={:.3}, poisoned={:.3}",
+        clean.visual_score,
+        poisoned.visual_score
+    );
+
+    // 2. Untranscoded Preeti ASCII leaked straight into Unicode output
+    let raw_preeti = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        "g]kfn ;/sf/sf] cfly{s P]g @)*@ sfof{Gjog lgb]{lzsf",
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("raw_preeti");
+    assert_eq!(
+        raw_preeti.verdict,
+        VisualVerdict::Fail,
+        "Untranscoded Preeti ASCII must fail visual verification: {raw_preeti:#?}"
+    );
+
+    // 3. Severe truncation / dropped clause
+    let truncated = compare_block_visual_against_text(
+        &pdf,
+        1,
+        blk.bbox,
+        "नेपाल सरकारको",
+        blk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("truncated");
+    assert_eq!(
+        truncated.verdict,
+        VisualVerdict::Fail,
+        "Truncated line must fail visual verification: {truncated:#?}"
+    );
+    assert!(
+        truncated.flags.iter().any(|f| f == "length_mismatch"),
+        "Expected length_mismatch flag, got {:?}",
+        truncated.flags
+    );
+
+    // 4. Devanagari digits swapped to ASCII digits (२०८२ -> 2082)
+    let digit_pdf = build_unicode_nepali_sample_pdf(&["मिति २०८२/०४/१५ गते"], &fonts);
+    let digit_ext = extract_document_from_bytes(&digit_pdf, None).expect("extract digits");
+    let dblk = digit_ext.pages[0]
+        .blocks
+        .iter()
+        .find(|b| b.transcoded_text.contains("२०८२"))
+        .expect("find digit Nepali block");
+    let exact_digits = compare_block_visual_against_text(
+        &digit_pdf,
+        1,
+        dblk.bbox,
+        "मिति २०८२/०४/१५ गते",
+        dblk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("exact digits");
+    let ascii_digits = compare_block_visual_against_text(
+        &digit_pdf,
+        1,
+        dblk.bbox,
+        "मिति 2082/04/15 गते",
+        dblk.style.bold,
+        &fonts,
+        &cfg,
+    )
+    .expect("ascii digits");
+    assert!(
+        exact_digits.visual_score > ascii_digits.visual_score + 0.08,
+        "Exact Devanagari digits ({:.3}) should visually beat swapped ASCII digits ({:.3})",
+        exact_digits.visual_score,
+        ascii_digits.visual_score
+    );
+}
+
+#[test]
+fn semantic_text_similarity_handles_human_reading_tolerances_and_flags_defects() {
+    // 1. Harmless punctuation spacing / dash style differences -> 1.0 semantic parity
+    let same = semantic_text_similarity(
+        "नेपाल सरकार — आर्थिक ऐन, २०८२ ।",
+        "नेपाल सरकार - आर्थिक ऐन, २०८२।",
+    );
+    assert!(
+        (same.semantic_score - 1.0).abs() < 1e-5,
+        "Harmless punctuation style should score 1.0, got {same:#?}"
+    );
+    assert!(!same.missing_space_suspected);
+    assert!(!same.digit_script_mismatch);
+
+    // 2. Missing spaces detected even when characters match 100% spaceless
+    let fused = semantic_text_similarity(
+        "उपाध्यक्ष विष्णु पौडेलसहित पार्टी सचिवालयका बहुमत सदस्य थिए ।",
+        "उपाध्यक्षविष्णुपौडेलसहितपार्टीसचिवालयकाबहुमतसदस्यथिए।",
+    );
+    assert!(fused.missing_space_suspected, "got {fused:#?}");
+    assert!(fused.spaceless_char_similarity > 0.98);
+    assert!(fused.word_similarity < 0.20);
+
+    // 3. Devanagari vs ASCII digit script swap flagged
+    let digit_swap = semantic_text_similarity("आर्थिक ऐन, २०८२", "आर्थिक ऐन, 2082");
+    assert!(digit_swap.digit_script_mismatch, "got {digit_swap:#?}");
+
+    // 4. Scrambled matras / poisoned letters reduce semantic score below human-acceptable threshold
+    let scrambled = semantic_text_similarity("नेपाल सरकार आर्थिक ऐन", "नपाले सरक र आर्थि क्षन");
+    assert!(
+        scrambled.semantic_score < 0.65,
+        "Scrambled text should fail semantic threshold, got {scrambled:#?}"
+    );
+}
+
+fn build_blank_one_page_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save blank 1-page PDF");
+    out
+}
+
+#[test]
+fn visual_verify_rejects_out_of_range_pages_and_marks_blank_pdf_not_evaluated() {
+    let fonts = load_repo_fonts();
+
+    // Positive control: 1-page Nepali fixture passes with --pages 1
+    let positive_pdf = build_unicode_nepali_sample_pdf(
+        &["नेपाल सरकार — सार्वजनिक प्रशासन तथा कानून मन्त्रालय"],
+        &fonts,
+    );
+    let ok_cfg = VisualVerifyConfig {
+        pages: Some(vec![1]),
+        ..VisualVerifyConfig::default()
+    };
+    let ok_report = verify_document_visually(&positive_pdf, &fonts, &ok_cfg)
+        .expect("page 1 on 1-page PDF should succeed");
+    assert_eq!(ok_report.status, VisualReportStatus::Pass);
+    assert!(ok_report.evaluated_blocks > 0);
+    assert!(ok_report.mean_visual_score.is_some_and(|s| s >= 0.85));
+
+    // Out-of-range single page (--pages 2 on 1-page PDF) must return Err
+    let oob_single = verify_document_visually(
+        &positive_pdf,
+        &fonts,
+        &VisualVerifyConfig {
+            pages: Some(vec![2]),
+            ..VisualVerifyConfig::default()
+        },
+    );
+    let err_single = oob_single.expect_err("page 2 on 1-page PDF must fail");
+    assert!(
+        err_single.to_string().contains("out of range"),
+        "unexpected error: {err_single}"
+    );
+
+    // Out-of-range in a mixed list (--pages 1,2 on 1-page PDF) must ALSO return Err
+    let oob_mixed = verify_document_visually(
+        &positive_pdf,
+        &fonts,
+        &VisualVerifyConfig {
+            pages: Some(vec![1, 2]),
+            ..VisualVerifyConfig::default()
+        },
+    );
+    let err_mixed = oob_mixed.expect_err("mixed page list [1, 2] on 1-page PDF must fail");
+    assert!(
+        err_mixed.to_string().contains("out of range"),
+        "unexpected error: {err_mixed}"
+    );
+
+    // Blank / image-only 1-page PDF must report NotEvaluated with None scores (never 1.0 / Pass)
+    let blank_pdf = build_blank_one_page_pdf();
+    let blank_report = verify_document_visually(&blank_pdf, &fonts, &VisualVerifyConfig::default())
+        .expect("blank PDF produces NotEvaluated report");
+    assert_eq!(blank_report.evaluated_blocks, 0);
+    assert_eq!(blank_report.status, VisualReportStatus::NotEvaluated);
+    assert_eq!(blank_report.mean_visual_score, None);
+    assert_eq!(blank_report.min_visual_score, None);
+    assert_eq!(blank_report.pages.len(), 1);
+    assert_eq!(blank_report.pages[0].status, VisualReportStatus::NotEvaluated);
+    assert_eq!(blank_report.pages[0].mean_visual_score, None);
+}
