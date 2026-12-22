@@ -274,6 +274,41 @@ pub fn WorkbenchPage(
     let attach_cors_url = RwSignal::new(Option::<(String, String)>::None);
     let show_search = RwSignal::new(false);
     let mobile_pane = RwSignal::new("both");
+    let focus_mode = RwSignal::new(false);
+
+    // Focus / full-screen mode: hide global chrome via `<html data-focus-mode>` and request
+    // native browser fullscreen when available (Android Chrome, desktop). iOS Safari ignores
+    // the Fullscreen API on non-video elements, so the CSS focus layout still applies there.
+    Effect::new(move |_| {
+        let on = focus_mode.get();
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Some(root) = doc.document_element() else {
+            return;
+        };
+        if on {
+            let _ = root.set_attribute("data-focus-mode", "true");
+            if doc.fullscreen_element().is_none() {
+                let _ = root.request_fullscreen();
+            }
+        } else {
+            let _ = root.remove_attribute("data-focus-mode");
+            if doc.fullscreen_element().is_some() {
+                doc.exit_fullscreen();
+            }
+        }
+    });
+    on_cleanup(move || {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(root) = doc.document_element() {
+                let _ = root.remove_attribute("data-focus-mode");
+            }
+            if doc.fullscreen_element().is_some() {
+                doc.exit_fullscreen();
+            }
+        }
+    });
     let show_issue_report = RwSignal::new(false);
     let issue_report_block_id = RwSignal::new(Option::<String>::None);
     let doc_search_query = RwSignal::new(String::new());
@@ -1411,6 +1446,16 @@ pub fn WorkbenchPage(
                                 <div class="row" style="justify-content: space-between;">
                                     <div class="row">
                                         <A href=api::app_route("/") attr:class="btn btn-sm">"← Library"</A>
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm"
+                                            data-testid="focus-mode-btn"
+                                            title="Focus / full-screen mode: hide navigation and toolbars"
+                                            aria-pressed=move || if focus_mode.get() { "true" } else { "false" }
+                                            on:click=move |_| focus_mode.update(|v| *v = !*v)
+                                        >
+                                            "⛶ Focus"
+                                        </button>
 
                                         // Click-to-rename Document Title
                                         <h1 style="margin: 0; font-size: 1.05rem; font-weight: 700; display: inline-flex; align-items: center;">
@@ -3062,6 +3107,19 @@ pub fn WorkbenchPage(
                                     </Show>
                                 </div>
                             </div>
+
+                            // Floating exit control while in focus / full-screen mode
+                            <Show when=move || focus_mode.get()>
+                                <button
+                                    type="button"
+                                    class="focus-exit-btn"
+                                    data-testid="focus-exit-btn"
+                                    aria-label="Exit focus mode"
+                                    on:click=move |_| focus_mode.set(false)
+                                >
+                                    "✕ Exit Focus"
+                                </button>
+                            </Show>
 
                             // Persistent Mobile/Foldable Bottom Page Navigation Bar (visible on <= 980px)
                             <nav class="mobile-bottom-nav" aria-label="Page navigation" data-testid="mobile-bottom-nav">
