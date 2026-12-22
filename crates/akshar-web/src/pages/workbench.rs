@@ -2333,12 +2333,13 @@ pub fn WorkbenchPage(
                                 </Show>
                             </div>
 
-                            // Mobile Pane Switcher (visible on <= 980px viewports)
+                            // Mobile & Foldable Pane Switcher (Split | PDF | Text | Scroll Read)
                             <div class="mobile-pane-bar" role="tablist" aria-label="Workspace view">
                                 <div class="segmented mobile-pane-segmented">
                                     <button
                                         type="button"
                                         role="tab"
+                                        data-testid="mobile-tab-both"
                                         aria-selected=move || if mobile_pane.get() == "both" { "true" } else { "false" }
                                         class=move || if mobile_pane.get() == "both" { "active" } else { "" }
                                         on:click=move |_| mobile_pane.set("both")
@@ -2348,25 +2349,141 @@ pub fn WorkbenchPage(
                                     <button
                                         type="button"
                                         role="tab"
+                                        data-testid="mobile-tab-pdf"
                                         aria-selected=move || if mobile_pane.get() == "pdf" { "true" } else { "false" }
                                         class=move || if mobile_pane.get() == "pdf" { "active" } else { "" }
                                         on:click=move |_| mobile_pane.set("pdf")
                                     >
-                                        "Original PDF"
+                                        "PDF"
                                     </button>
                                     <button
                                         type="button"
                                         role="tab"
+                                        data-testid="mobile-tab-text"
                                         aria-selected=move || if mobile_pane.get() == "text" { "true" } else { "false" }
                                         class=move || if mobile_pane.get() == "text" { "active" } else { "" }
                                         on:click=move |_| mobile_pane.set("text")
                                     >
-                                        "Unicode Text"
+                                        "Edit"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        data-testid="mobile-tab-read"
+                                        aria-selected=move || if mobile_pane.get() == "read" { "true" } else { "false" }
+                                        class=move || if mobile_pane.get() == "read" { "active" } else { "" }
+                                        on:click=move |_| mobile_pane.set("read")
+                                    >
+                                        "Scroll Read"
                                     </button>
                                 </div>
                             </div>
 
-                            // Split-Pane Workspace
+                            // Continuous All-Pages Scrolling Reader View (ideal for mobile & foldable reading)
+                            <Show when=move || mobile_pane.get() == "read">
+                                <div class="scroll-reader" data-testid="scroll-reader">
+                                    <div class="scroll-reader-banner">
+                                        <span>{format!("Continuous reading · {} pages", page_count)}</span>
+                                        <span style="font-size: 0.78rem; color: var(--ink-muted);">
+                                            "Tap any page header or line to jump to editor"
+                                        </span>
+                                    </div>
+                                    {move || {
+                                        let show_en = show_english.get();
+                                        let pages_snapshot = detail.with(|d| {
+                                            d.as_ref().map(|doc| doc.pages.clone()).unwrap_or_default()
+                                        });
+                                        pages_snapshot
+                                            .into_iter()
+                                            .map(|pd| {
+                                                let pnum = pd.page.page_number;
+                                                let blocks = pd.blocks;
+                                                view! {
+                                                    <section class="scroll-reader-page" data-page=pnum>
+                                                        <div class="scroll-reader-page-head">
+                                                            <span class="scroll-reader-page-label">
+                                                                {format!("Page {} of {}", pnum, page_count)}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                class="btn btn-sm"
+                                                                on:click=move |_| {
+                                                                    go_to_page(pnum);
+                                                                    mobile_pane.set("both");
+                                                                }
+                                                            >
+                                                                "Inspect PDF & Edit"
+                                                            </button>
+                                                        </div>
+                                                        <div class="scroll-reader-body">
+                                                            {if blocks.is_empty() {
+                                                                view! {
+                                                                    <p style="color: var(--ink-muted); font-size: 0.9rem; font-style: italic;">
+                                                                        "No extracted text on this page (scanned or blank)."
+                                                                    </p>
+                                                                }.into_any()
+                                                            } else {
+                                                                blocks
+                                                                    .into_iter()
+                                                                    .map(|blk| {
+                                                                        let bid = blk.id.clone();
+                                                                        let modified = is_block_modified(&blk);
+                                                                        let text = blk.current_unicode_text.clone();
+                                                                        let en = blk.english_text.clone();
+                                                                        let st = blk.style;
+                                                                        let align_css = match st.align {
+                                                                            TextAlign::Center => "center",
+                                                                            TextAlign::Right => "right",
+                                                                            TextAlign::Justify => "justify",
+                                                                            TextAlign::Left => "left",
+                                                                        };
+                                                                        let fw = if st.bold { "700" } else { "400" };
+                                                                        let fs = if st.italic { "italic" } else { "normal" };
+                                                                        let td = if st.underline { "underline" } else { "none" };
+                                                                        let inline_style = format!(
+                                                                            "text-align: {align_css}; font-weight: {fw}; font-style: {fs}; text-decoration: {td};"
+                                                                        );
+                                                                        let row_cls = if modified {
+                                                                            "scroll-reader-block is-modified"
+                                                                        } else {
+                                                                            "scroll-reader-block"
+                                                                        };
+                                                                        view! {
+                                                                            <div
+                                                                                class=row_cls
+                                                                                on:click=move |_| {
+                                                                                    go_to_page(pnum);
+                                                                                    active_block_id.set(Some(bid.clone()));
+                                                                                    editing_block_id.set(Some(bid.clone()));
+                                                                                    mobile_pane.set("text");
+                                                                                }
+                                                                            >
+                                                                                <div class="prose-text scroll-reader-text" style=inline_style>
+                                                                                    {text}
+                                                                                </div>
+                                                                                {if show_en {
+                                                                                    en.filter(|s| !s.trim().is_empty()).map(|en_s| {
+                                                                                        view! { <div class="prose-en">{en_s}</div> }
+                                                                                    })
+                                                                                } else {
+                                                                                    None
+                                                                                }}
+                                                                            </div>
+                                                                        }
+                                                                    })
+                                                                    .collect_view()
+                                                                    .into_any()
+                                                            }}
+                                                        </div>
+                                                    </section>
+                                                }
+                                            })
+                                            .collect_view()
+                                    }}
+                                </div>
+                            </Show>
+
+                            // Split-Pane Workspace (hidden in Scroll Read mode)
                             <div class=move || format!("workbench-grid mobile-pane-{}", mobile_pane.get())>
                                 // LEFT PANE: PDF Preview with Prominent Modified-Block Highlights & Navigator
                                 <div class="viewer-pane">
@@ -2945,6 +3062,86 @@ pub fn WorkbenchPage(
                                     </Show>
                                 </div>
                             </div>
+
+                            // Persistent Mobile/Foldable Bottom Page Navigation Bar (visible on <= 980px)
+                            <nav class="mobile-bottom-nav" aria-label="Page navigation" data-testid="mobile-bottom-nav">
+                                <Show
+                                    when=move || mobile_pane.get() == "read"
+                                    fallback=move || view! {
+                                        <button
+                                            type="button"
+                                            class="btn mobile-nav-btn"
+                                            data-testid="mobile-page-prev-btn"
+                                            disabled={move || current_page.get() <= 1}
+                                            on:click=move |_| {
+                                                let cur = current_page.get_untracked();
+                                                if cur > 1 {
+                                                    go_to_page(cur - 1);
+                                                    if let Some(w) = web_sys::window() {
+                                                        w.scroll_to_with_x_and_y(0.0, 0.0);
+                                                    }
+                                                }
+                                            }
+                                        >
+                                            "◀ Prev"
+                                        </button>
+                                        <div class="mobile-nav-center">
+                                            <span class="mobile-nav-page-pill" data-testid="mobile-page-indicator">
+                                                {move || format!("Page {} / {}", current_page.get(), page_count)}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm mobile-nav-scroll-toggle"
+                                                title="Switch to continuous scrolling reader"
+                                                on:click=move |_| mobile_pane.set("read")
+                                            >
+                                                "Scroll"
+                                            </button>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            class="btn mobile-nav-btn"
+                                            data-testid="mobile-page-next-btn"
+                                            disabled={move || current_page.get() >= page_count}
+                                            on:click=move |_| {
+                                                let cur = current_page.get_untracked();
+                                                if cur < page_count {
+                                                    go_to_page(cur + 1);
+                                                    if let Some(w) = web_sys::window() {
+                                                        w.scroll_to_with_x_and_y(0.0, 0.0);
+                                                    }
+                                                }
+                                            }
+                                        >
+                                            "Next ▶"
+                                        </button>
+                                    }
+                                >
+                                    <button
+                                        type="button"
+                                        class="btn mobile-nav-btn"
+                                        on:click=move |_| {
+                                            if let Some(w) = web_sys::window() {
+                                                w.scroll_to_with_x_and_y(0.0, 0.0);
+                                            }
+                                        }
+                                    >
+                                        "↑ Top"
+                                    </button>
+                                    <div class="mobile-nav-center">
+                                        <span class="mobile-nav-page-pill">
+                                            {format!("Reading {} pages", page_count)}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary mobile-nav-btn"
+                                        on:click=move |_| mobile_pane.set("both")
+                                    >
+                                        "Split View"
+                                    </button>
+                                </Show>
+                            </nav>
 
                             <Show when=move || show_issue_report.get()>
                                 {move || {
