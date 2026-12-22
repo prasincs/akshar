@@ -75,6 +75,10 @@ struct PdfFontMeta {
     raw_base_font: String,
     fingerprint: String,
     is_type0_cid: bool,
+    is_type3: bool,
+    /// Horizontal glyph-space to text-space width scale (`0.001` for standard 1/1000-em fonts;
+    /// `FontMatrix[0]` magnitude for Type3 fonts, e.g. `1/2048` or `1/1000`).
+    width_scale: f32,
     base_encoding: SimpleBaseEncoding,
     encoding_differences: HashMap<u8, String>,
     has_to_unicode: bool,
@@ -155,12 +159,14 @@ impl PdfFontMeta {
             let mut total = 0.0f32;
             for &b in bytes {
                 let w = self.simple_width(b)?;
-                // Guard against malformed/zeroed `/Widths` arrays on legacy Nepali PDFs.
-                if b != b' ' && w <= 0.0 {
+                // Guard against negative widths and malformed all-zero `/Widths` arrays on legacy
+                // non-ToUnicode Nepali PDFs, while allowing legitimate 0-width combining marks in
+                // Type3 and `/ToUnicode` fonts (e.g. Chromium/Skia Kohinoor Type3 Devanagari).
+                if w < 0.0 || (b != b' ' && w == 0.0 && !self.is_type3 && !self.has_to_unicode) {
                     return None;
                 }
                 let tw = if b == b' ' { word_spacing } else { 0.0 };
-                total += (w / 1000.0 * font_size + char_spacing + tw) * horiz_scale;
+                total += (w * self.width_scale * font_size + char_spacing + tw) * horiz_scale;
             }
             Some(total)
         }
@@ -201,6 +207,16 @@ struct ActualTextEntry {
     text: String,
     emitted: bool,
     span_idx: Option<usize>,
+}
+
+/// Visual position of a standalone whitespace `Tj`/`TJ`/`ActualText` operator so explicit word
+/// spaces survive `BT`/`ET` font-switch boundaries on the same visual line without bleeding onto
+/// new lines or across column gutters.
+#[derive(Debug, Clone, Copy)]
+struct PendingSpace {
+    bbox: BBox,
+    eff_fs: f32,
+    same_bt: bool,
 }
 
 /// Custom `pdf_extract::OutputDev` capturing positioned character/word spans with full
@@ -955,16 +971,23 @@ fn group_spans_into_blocks(
                 } else {
                     gap > 0.015
                 };
-                // Gate font-switch spacing on a positive visual gap so mid-word subset or
-                // fallback font switches never split a single Devanagari word in two.
+                // Gate font-switch spacing on a positive visual gap and never insert a fake space
+                // before attaching closing punctuation or across Type3 buckets of the same family.
                 let eff_fs = prev_sp.font_size.max(sp.font_size).max(6.0);
-                let font_switch_space = if prev_sp.raw_font_name != sp.raw_font_name {
-                    let same_family = strip_subset_prefix(&prev_sp.raw_font_name)
-                        == strip_subset_prefix(&sp.raw_font_name);
-                    !same_family && gap_pt > (eff_fs * 0.12).max(1.0)
-                } else {
-                    false
-                };
+                let starts_with_attaching_punct = uni.trim_start().chars().next().is_some_and(|c| {
+                    matches!(
+                        c,
+                        ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '।' | '॥'
+                    )
+                });
+                let font_switch_space =
+                    if prev_sp.raw_font_name != sp.raw_font_name && !starts_with_attaching_punct {
+                        let same_family = strip_subset_prefix(&prev_sp.raw_font_name)
+                            == strip_subset_prefix(&sp.raw_font_name);
+                        !same_family && gap_pt > (eff_fs * 0.12).max(1.0)
+                    } else {
+                        false
+                    };
                 let needs_space = geometric_space || font_switch_space;
                 if needs_space && !raw_text.ends_with(' ') && !sp.raw_text.starts_with(' ') {
                     raw_text.push(' ');
@@ -1386,11 +1409,27 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         .map(|n| String::from_utf8_lossy(n).to_string())
         .unwrap_or_else(|| "Unknown".to_string());
 
+    let font_descriptor = fdict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| deref_obj(doc, o))
+        .and_then(|o| o.as_dict().ok());
+
     let base_font = fdict
         .get(b"BaseFont")
         .ok()
+        .and_then(|o| deref_obj(doc, o))
         .and_then(|o| o.as_name().ok())
         .map(|n| String::from_utf8_lossy(n).to_string())
+        .or_else(|| {
+            // PDF Type3 fonts omit `/BaseFont`; Chrome/Skia stores the real family name in
+            // `/FontDescriptor /FontName` (shared across 255-glyph Type3 buckets).
+            font_descriptor
+                .and_then(|d| d.get(b"FontName").ok())
+                .and_then(|o| deref_obj(doc, o))
+                .and_then(|o| o.as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).to_string())
+        })
         .unwrap_or_else(|| resource_name.to_string());
 
     let first_char = fdict.get(b"FirstChar").ok().and_then(|o| o.as_i64().ok());
@@ -1490,11 +1529,30 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         false
     };
 
+    let is_type3 = subtype.eq_ignore_ascii_case("Type3");
+    let width_scale = if is_type3 {
+        fdict
+            .get(b"FontMatrix")
+            .ok()
+            .and_then(|o| deref_obj(doc, o))
+            .and_then(|o| o.as_array().ok())
+            .filter(|arr| arr.len() >= 2)
+            .and_then(|arr| {
+                let a = deref_obj(doc, &arr[0]).and_then(obj_as_f32)?;
+                let b = deref_obj(doc, &arr[1]).and_then(obj_as_f32)?;
+                let scale = a.hypot(b);
+                (scale > 0.0 && scale.is_finite()).then_some(scale)
+            })
+            .unwrap_or(0.001)
+    } else {
+        0.001
+    };
+
     let first_char_u8 = first_char.and_then(|fc| u8::try_from(fc).ok());
     let has_simple_metrics = !is_type0_cid
-        && !subtype.eq_ignore_ascii_case("Type3")
         && first_char_u8.is_some()
-        && !simple_widths.is_empty();
+        && !simple_widths.is_empty()
+        && simple_widths.iter().any(|&w| w > 0.0);
     let has_width_metrics = if is_type0_cid {
         cid_metrics.has_metrics
     } else {
@@ -1505,6 +1563,8 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         raw_base_font: base_font,
         fingerprint,
         is_type0_cid,
+        is_type3,
+        width_scale,
         base_encoding,
         encoding_differences,
         has_to_unicode,
@@ -1543,11 +1603,18 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
             }
         } else {
             let space_code = meta
-                .encoding_differences
+                .to_unicode_map
                 .iter()
-                .find_map(|(&code, s)| (s == " ").then_some(code))
+                .find_map(|(&code, s)| (s == " ").then(|| u8::try_from(code).ok()).flatten())
+                .or_else(|| {
+                    meta.encoding_differences
+                        .iter()
+                        .find_map(|(&code, s)| (s == " ").then_some(code))
+                })
                 .unwrap_or(b' ');
-            meta.simple_width(space_code).filter(|&w| w > 0.0)
+            meta.simple_width(space_code)
+                .filter(|&w| w > 0.0)
+                .map(|w| w * meta.width_scale * 1000.0)
         };
     }
 
@@ -1802,9 +1869,10 @@ fn extract_content_stream_spans<'a>(
     let mut gs_stack: Vec<StreamGraphicsState> = Vec::new();
     // Marked-content /ActualText stack (used by Chromium/Skia, krilla, & modern PDF writers)
     let mut actual_text_stack: Vec<Option<ActualTextEntry>> = Vec::new();
-    // Tracks standalone whitespace `Tj`/`TJ` operators (e.g. Chromium/Skia `<0003> Tj`) so the
-    // explicit word space is preserved onto the next non-empty span on the same line.
-    let mut pending_space = false;
+    // Tracks standalone whitespace `Tj`/`TJ` operators (e.g. Chromium/Skia `<0003> Tj`, including
+    // separate `BT..ET` Type3 space runs in mixed Latin+Devanagari font stacks) so explicit word
+    // spaces are preserved onto the next non-empty span on the same visual line.
+    let mut pending_space: Option<PendingSpace> = None;
     let mut line_has_span = false;
 
     for op in &content.operations {
@@ -1959,11 +2027,15 @@ fn extract_content_stream_spans<'a>(
             "BT" => {
                 tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 line_tm = tm;
-                pending_space = false;
+                if let Some(ps) = pending_space.as_mut() {
+                    ps.same_bt = false;
+                }
                 line_has_span = false;
             }
             "ET" => {
-                pending_space = false;
+                if let Some(ps) = pending_space.as_mut() {
+                    ps.same_bt = false;
+                }
                 line_has_span = false;
             }
             "Tf" => {
@@ -1997,8 +2069,10 @@ fn extract_content_stream_spans<'a>(
                             || (m[1] / new_lx - tm[1] / old_lx).abs() > 0.05;
                     let vertical_move = orientation_changed || perp.abs() > 0.5;
                     let backward_jump = along < -gs.cur_font_size * 0.5;
-                    if vertical_move || backward_jump {
-                        pending_space = false;
+                    if (vertical_move || backward_jump)
+                        && pending_space.is_some_and(|ps| ps.same_bt)
+                    {
+                        pending_space = None;
                     }
                     if vertical_move {
                         line_has_span = false;
@@ -2017,8 +2091,10 @@ fn extract_content_stream_spans<'a>(
                     }
                     let vertical_move = ty.abs() > 0.5;
                     let backward_jump = tx < -gs.cur_font_size * 0.5;
-                    if vertical_move || backward_jump {
-                        pending_space = false;
+                    if (vertical_move || backward_jump)
+                        && pending_space.is_some_and(|ps| ps.same_bt)
+                    {
+                        pending_space = None;
                     }
                     if vertical_move {
                         line_has_span = false;
@@ -2029,7 +2105,7 @@ fn extract_content_stream_spans<'a>(
                 }
             }
             "T*" => {
-                pending_space = false;
+                pending_space = None;
                 line_has_span = false;
                 let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                 line_tm = mul_matrix(t, line_tm);
@@ -2045,7 +2121,7 @@ fn extract_content_stream_spans<'a>(
                     }
                 }
                 if op.operator == "'" || op.operator == "\"" {
-                    pending_space = false;
+                    pending_space = None;
                     line_has_span = false;
                     let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                     line_tm = mul_matrix(t, line_tm);
@@ -2078,6 +2154,10 @@ fn extract_content_stream_spans<'a>(
                                 entry.text.clone(),
                                 &mut pending_space,
                                 spans,
+                                page_geom,
+                                tm,
+                                gs.ctm,
+                                gs.cur_font_size,
                             );
                             let (idx, advance) = push_span(
                                 spans,
@@ -2096,13 +2176,18 @@ fn extract_content_stream_spans<'a>(
                             line_has_span = true;
                             advance_tm(&mut tm, advance);
                         } else if !entry.text.is_empty() {
-                            if line_has_span
-                                && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
-                            {
-                                pending_space = true;
-                            }
                             let adv = exact_advance
                                 .unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
+                            record_pending_space(
+                                &mut pending_space,
+                                line_has_span,
+                                spans,
+                                page_geom,
+                                tm,
+                                gs.ctm,
+                                gs.cur_font_size,
+                                adv,
+                            );
                             advance_tm(&mut tm, adv);
                         }
                     } else {
@@ -2148,7 +2233,15 @@ fn extract_content_stream_spans<'a>(
                         entry.1 += unresolved;
                     }
                     if !raw.trim().is_empty() {
-                        let text = apply_pending_space(raw, &mut pending_space, spans);
+                        let text = apply_pending_space(
+                            raw,
+                            &mut pending_space,
+                            spans,
+                            page_geom,
+                            tm,
+                            gs.ctm,
+                            gs.cur_font_size,
+                        );
                         let (_idx, advance) = push_span(
                             spans,
                             page_number,
@@ -2165,13 +2258,18 @@ fn extract_content_stream_spans<'a>(
                         line_has_span = true;
                         advance_tm(&mut tm, advance);
                     } else if !raw.is_empty() && raw.chars().any(char::is_whitespace) {
-                        if line_has_span
-                            && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
-                        {
-                            pending_space = true;
-                        }
                         let adv =
                             exact_advance.unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
+                        record_pending_space(
+                            &mut pending_space,
+                            line_has_span,
+                            spans,
+                            page_geom,
+                            tm,
+                            gs.ctm,
+                            gs.cur_font_size,
+                            adv,
+                        );
                         advance_tm(&mut tm, adv);
                     }
                 }
@@ -2271,6 +2369,10 @@ fn extract_content_stream_spans<'a>(
                                     entry.text.clone(),
                                     &mut pending_space,
                                     spans,
+                                    page_geom,
+                                    tm,
+                                    gs.ctm,
+                                    gs.cur_font_size,
                                 );
                                 let (idx, advance) = push_span(
                                     spans,
@@ -2289,15 +2391,18 @@ fn extract_content_stream_spans<'a>(
                                 line_has_span = true;
                                 advance_tm(&mut tm, advance);
                             } else if !entry.text.is_empty() {
-                                if line_has_span
-                                    && !spans
-                                        .last()
-                                        .is_some_and(|(s, _)| s.raw_text.ends_with(' '))
-                                {
-                                    pending_space = true;
-                                }
                                 let adv = exact_advance
                                     .unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
+                                record_pending_space(
+                                    &mut pending_space,
+                                    line_has_span,
+                                    spans,
+                                    page_geom,
+                                    tm,
+                                    gs.ctm,
+                                    gs.cur_font_size,
+                                    adv,
+                                );
                                 advance_tm(&mut tm, adv);
                             }
                         } else if let Some(dx) = exact_advance {
@@ -2335,7 +2440,15 @@ fn extract_content_stream_spans<'a>(
                         entry.1 += unresolved;
                     }
                     if !combined.trim().is_empty() {
-                        let text = apply_pending_space(combined, &mut pending_space, spans);
+                        let text = apply_pending_space(
+                            combined,
+                            &mut pending_space,
+                            spans,
+                            page_geom,
+                            tm,
+                            gs.ctm,
+                            gs.cur_font_size,
+                        );
                         let (_idx, advance) = push_span(
                             spans,
                             page_number,
@@ -2352,13 +2465,18 @@ fn extract_content_stream_spans<'a>(
                         line_has_span = true;
                         advance_tm(&mut tm, advance);
                     } else if !combined.is_empty() && combined.chars().any(char::is_whitespace) {
-                        if line_has_span
-                            && !spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '))
-                        {
-                            pending_space = true;
-                        }
                         let adv =
                             exact_advance.unwrap_or(gs.cur_font_size * 0.26 * gs.horiz_scale);
+                        record_pending_space(
+                            &mut pending_space,
+                            line_has_span,
+                            spans,
+                            page_geom,
+                            tm,
+                            gs.ctm,
+                            gs.cur_font_size,
+                            adv,
+                        );
                         advance_tm(&mut tm, adv);
                     } else if let Some(dx) = exact_advance
                         && dx.abs() > f32::EPSILON
@@ -2372,16 +2490,82 @@ fn extract_content_stream_spans<'a>(
     }
 }
 
+fn visual_bbox_and_fs(
+    page_geom: &PageGeometry,
+    tm: [f32; 6],
+    ctm: [f32; 6],
+    font_size: f32,
+    adv_text: f32,
+) -> (BBox, f32) {
+    let combined = mul_matrix(tm, ctm);
+    let scale_y = combined[2].hypot(combined[3]).max(0.01);
+    let eff_fs = (font_size * scale_y).max(4.0);
+    let asc_text = (eff_fs * 0.85) / scale_y;
+    let desc_text = -(eff_fs * 0.25) / scale_y;
+    let bbox = page_geom.text_rect_to_bbox(combined, 0.0, desc_text, adv_text.max(0.0), asc_text);
+    (bbox, eff_fs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_pending_space(
+    pending_space: &mut Option<PendingSpace>,
+    line_has_span: bool,
+    spans: &[(RawSpan, SpanGapHint)],
+    page_geom: &PageGeometry,
+    tm: [f32; 6],
+    ctm: [f32; 6],
+    font_size: f32,
+    adv_text: f32,
+) {
+    let Some((last_span, _)) = spans.last() else {
+        return;
+    };
+    if last_span.raw_text.ends_with(' ') {
+        return;
+    }
+    let (space_bbox, eff_fs) = visual_bbox_and_fs(page_geom, tm, ctm, font_size, adv_text);
+    let same_visual_line = if line_has_span {
+        true
+    } else {
+        let max_fs = eff_fs.max(last_span.font_size).max(6.0);
+        let y_tol = ((max_fs * 0.55) / page_geom.vis_height.max(1.0)).clamp(0.006, 0.014);
+        let x_tol = (max_fs * 0.5) / page_geom.vis_width.max(1.0);
+        (space_bbox.y0 - last_span.bbox.y0).abs() < y_tol
+            && space_bbox.x0 >= last_span.bbox.x0 - x_tol
+    };
+    if same_visual_line {
+        *pending_space = Some(PendingSpace {
+            bbox: space_bbox,
+            eff_fs,
+            same_bt: true,
+        });
+    }
+}
+
 fn apply_pending_space(
     mut text: String,
-    pending_space: &mut bool,
+    pending_space: &mut Option<PendingSpace>,
     spans: &[(RawSpan, SpanGapHint)],
+    page_geom: &PageGeometry,
+    tm: [f32; 6],
+    ctm: [f32; 6],
+    font_size: f32,
 ) -> String {
-    if *pending_space {
-        *pending_space = false;
+    if let Some(ps) = pending_space.take() {
         let prev_ends_ws = spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '));
         if !prev_ends_ws && !text.starts_with(' ') {
-            text.insert(0, ' ');
+            let (new_bbox, eff_fs) = visual_bbox_and_fs(page_geom, tm, ctm, font_size, 0.0);
+            let max_fs = eff_fs.max(ps.eff_fs).max(6.0);
+            let y_tol = ((max_fs * 0.55) / page_geom.vis_height.max(1.0)).clamp(0.006, 0.014);
+            let x_tol = (max_fs * 0.5) / page_geom.vis_width.max(1.0);
+            let gap_pt = (new_bbox.x0 - ps.bbox.x1) * page_geom.vis_width;
+            let col_break_pt = (3.0 * max_fs).clamp(22.0, 48.0);
+            let same_line_forward = (new_bbox.y0 - ps.bbox.y0).abs() < y_tol
+                && new_bbox.x0 >= ps.bbox.x0 - x_tol
+                && gap_pt < col_break_pt;
+            if same_line_forward {
+                text.insert(0, ' ');
+            }
         }
     }
     text

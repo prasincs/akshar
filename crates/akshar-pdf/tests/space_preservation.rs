@@ -493,3 +493,306 @@ fn preeti_simple_font_standalone_space_and_tight_spans_no_regression() {
     assert_eq!(page.blocks.len(), 1);
     assert_eq!(page.blocks[0].transcoded_text, "नेपाल सरकार");
 }
+
+/// Regression test for Chromium/Skia mixed Latin+Devanagari Type3 Print-to-PDF (e.g. macOS
+/// `-apple-system` + `Kohinoor Devanagari` / variable Devanagari web fonts):
+/// - Devanagari glyphs are split across multiple Type3 buckets (`/F4`, `/F7`) sharing a
+///   `/FontDescriptor /FontName` with zero-width combining marks in `/Widths`.
+/// - Latin punctuation (`,`, `-`) and spaces (`<03> -> " "`) live in Type3 fonts (`/F5`, `/F6`)
+///   with `/FontMatrix [1/2048 0 0 -1/2048 0 0]`.
+/// - Every word space is emitted either in its own `BT ... ET` block or right before `ET`.
+///
+/// Must preserve every word space across `BT..ET`, never insert fake spaces before `,` or `-`,
+/// never split a word across Type3 buckets, resolve real font names from `/FontDescriptor`, and
+/// never bleed trailing EOL spaces onto the next line.
+#[test]
+fn type3_mixed_font_cross_bt_spaces_font_matrix_and_bucket_merges() {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let deva_fd_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "AAAAAA+KohinoorDevanagari-Regular",
+    });
+    let latin_fd_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "BAAAAA+.SFNS-Regular",
+    });
+
+    // F4: Devanagari bucket 1 (/FontMatrix 1/1000)
+    // 0x02: न (615), 0x03: े (0 - zero-width combining mark!), 0x04: प (615), 0x05: ा (294),
+    // 0x06: ल (738), 0x07: स (738), 0x08: र (441), 0x09: क (830), 0x0A: । (379)
+    let f4_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+9 beginbfchar
+<02> <0928>
+<03> <0947>
+<04> <092A>
+<05> <093E>
+<06> <0932>
+<07> <0938>
+<08> <0930>
+<09> <0915>
+<0A> <0964>
+endbfchar
+endcmap
+end
+end
+";
+    let f4_cmap_id = doc.add_object(Stream::new(Dictionary::new(), f4_cmap.to_vec()));
+    let f4_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), (-0.001).into(), 0.into(), 0.into()],
+        "FirstChar" => 0,
+        "LastChar" => 10,
+        "Widths" => vec![
+            500.into(), 0.into(), 615.into(), 0.into(), 615.into(), 294.into(),
+            738.into(), 738.into(), 441.into(), 830.into(), 379.into(),
+        ],
+        "FontDescriptor" => deva_fd_id,
+        "ToUnicode" => f4_cmap_id,
+    });
+
+    // F7: Devanagari bucket 2 sharing the exact same FontDescriptor (0x05: प्र = 615)
+    let f7_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<05> <092A094D0930>
+endbfchar
+endcmap
+end
+end
+";
+    let f7_cmap_id = doc.add_object(Stream::new(Dictionary::new(), f7_cmap.to_vec()));
+    let f7_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), (-0.001).into(), 0.into(), 0.into()],
+        "FirstChar" => 0,
+        "LastChar" => 5,
+        "Widths" => vec![500.into(), 0.into(), 0.into(), 0.into(), 0.into(), 615.into()],
+        "FontDescriptor" => deva_fd_id,
+        "ToUnicode" => f7_cmap_id,
+    });
+
+    // F5: Latin punctuation Type3 with /FontMatrix 1/2048 (0x01: '-' width 966, 0x02: ',' width 608)
+    let f5_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<01> <002D>
+<02> <002C>
+endbfchar
+endcmap
+end
+end
+";
+    let f5_cmap_id = doc.add_object(Stream::new(Dictionary::new(), f5_cmap.to_vec()));
+    let inv_2048: f32 = 1.0 / 2048.0;
+    let f5_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontMatrix" => vec![inv_2048.into(), 0.into(), 0.into(), (-inv_2048).into(), 0.into(), 0.into()],
+        "FirstChar" => 0,
+        "LastChar" => 2,
+        "Widths" => vec![2048.into(), 966.into(), 608.into()],
+        "FontDescriptor" => latin_fd_id,
+        "ToUnicode" => f5_cmap_id,
+    });
+
+    // F6: Latin space-only Type3 with /FontMatrix 1/2048 (0x03: ' ' width 576 -> 3.375 at 12 Tf)
+    let f6_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<03> <0020>
+endbfchar
+endcmap
+end
+end
+";
+    let f6_cmap_id = doc.add_object(Stream::new(Dictionary::new(), f6_cmap.to_vec()));
+    let f6_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontMatrix" => vec![inv_2048.into(), 0.into(), 0.into(), (-inv_2048).into(), 0.into(), 0.into()],
+        "FirstChar" => 0,
+        "LastChar" => 3,
+        "Widths" => vec![2048.into(), 0.into(), 0.into(), 576.into()],
+        "FontDescriptor" => latin_fd_id,
+        "ToUnicode" => f6_cmap_id,
+    });
+
+    // Line 1: "नेपाल, सरकार- प्रनेपाल ।"
+    //  - "नेपाल" (F4, with zero-width े): 615+0+615+294+738 = 2262 -> 27.144 at 12 Tf
+    //  - "," (F5, touching at 27.144, width 608/2048*12 = 3.5625) + " " (F6, right before ET, width 3.375)
+    //  - "सरकार" (F4, starts at 34.0815, width 30.444)
+    //  - "-" (F5, touching at 64.5255, width 966/2048*12 = 5.660156) + " " (F6 in its own BT..ET at 70.1857)
+    //  - "प्रनेपाल" (F7 "प्र" width 7.38 + F4 "नेपाल" touching at 73.5607 + 7.38 = 80.9407 — cross-bucket!)
+    //  - " " (F6 in its own BT..ET at 108.0847)
+    //  - "।" (F4 at 111.4597, width 4.548) + trailing " " (F6 at 116.0077 before EOL)
+    // Line 2 (y=60): "नेपाल सरकार" using pure geometric Td gap (NO space glyph at all!)
+    let ops = vec![
+        Operation::new(
+            "cm",
+            vec![0.75.into(), 0.into(), 0.into(), (-0.75).into(), 27.75.into(), 764.25.into()],
+        ),
+        // "नेपाल"
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        actual_text_bdc("ने"),
+        Operation::new("Tj", vec![hex_str(vec![0x02])]),
+        Operation::new("Td", vec![7.38.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03])]), // zero-width combining mark!
+        Operation::new("EMC", vec![]),
+        Operation::new("Tj", vec![hex_str(vec![0x04])]),
+        Operation::new("Td", vec![7.38.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x05])]),
+        Operation::new("Td", vec![3.528.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x06])]),
+        Operation::new("ET", vec![]),
+        // ", " (comma + trailing space right before ET!)
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F5".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![27.144.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x02])]),
+        Operation::new("Tf", vec!["F6".into(), 12.into()]),
+        Operation::new("Td", vec![3.5625.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03])]),
+        Operation::new("ET", vec![]),
+        // "सरकार"
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![34.0815.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x07, 0x08, 0x09, 0x05, 0x08])]),
+        Operation::new("ET", vec![]),
+        // "-" (touching सरकार)
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F5".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![64.5255.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x01])]),
+        Operation::new("ET", vec![]),
+        // Standalone " " in its own BT..ET
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F6".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![70.1857.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03])]),
+        Operation::new("ET", vec![]),
+        // "प्रनेपाल" split across Type3 buckets F7 ("प्र") and F4 ("नेपाल") — must NOT split!
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F7".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![73.5607.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x05])]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Td", vec![7.38.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x02, 0x03, 0x04, 0x05, 0x06])]),
+        Operation::new("ET", vec![]),
+        // Standalone " " in its own BT..ET before danda
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F6".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![108.0847.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03])]),
+        Operation::new("ET", vec![]),
+        // "।"
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![111.4597.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x0A])]),
+        Operation::new("ET", vec![]),
+        // Trailing EOL space in its own BT..ET (must NOT bleed onto Line 2!)
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F6".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 26.into()]),
+        Operation::new("Td", vec![116.0077.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x03])]),
+        Operation::new("ET", vec![]),
+        // --- Line 2 (y=60): "नेपाल सरकार" via pure geometric Td gap (no space glyph!) ---
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 60.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x02, 0x03, 0x04, 0x05, 0x06])]),
+        Operation::new("ET", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), (-1).into(), 8.into(), 60.into()]),
+        // 27.144 (width of नेपाल) + 3.375 (word gap) = 30.519
+        Operation::new("Td", vec![30.519.into(), 0.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x07, 0x08, 0x09, 0x05, 0x08])]),
+        Operation::new("ET", vec![]),
+    ];
+
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        Content { operations: ops }.encode().unwrap(),
+    ));
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F4" => f4_id,
+            "F5" => f5_id,
+            "F6" => f6_id,
+            "F7" => f7_id,
+        },
+    });
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).expect("save Type3 PDF");
+
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract Type3 PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 2);
+    assert_eq!(
+        page.blocks[0].transcoded_text,
+        "नेपाल, सरकार- प्रनेपाल ।"
+    );
+    assert_eq!(page.blocks[1].transcoded_text, "नेपाल सरकार");
+    assert!(
+        page.font_audit
+            .iter()
+            .any(|f| f.raw_font_name == "AAAAAA+KohinoorDevanagari-Regular"),
+        "Type3 FontDescriptor /FontName should be resolved in font_audit: {:?}",
+        page.font_audit
+    );
+}
