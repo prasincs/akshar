@@ -9,3 +9,7 @@
 - `NotoSansDevanagari-Regular.ttf`, `NotoSansDevanagari-Bold.ttf`
 - `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`
 - License: SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
+
+## 3. Distance-Based Release Tooling & Release Notes Generator (`scripts/auto-version.sh`, `.github/workflows/release.yml`, `crates/akshar-release-notes/`)
+- Source: Adapted from `anchorageoss/visualsign-parser` (`scripts/auto-version.sh`, `.github/workflows/release.yml`, and `src/tools/release-notes/`).
+- License: Apache License 2.0 (see `LICENSE-APACHE`).

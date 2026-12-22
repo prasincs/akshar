@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (compute version and draft release notes without creating tag/release)"
+        type: boolean
+        required: false
+        default: false
+      audience:
+        description: "Release notes audience (public hides tooling/infra; internal includes everything)"
+        type: choice
+        options:
+          - public
+          - internal
+        required: false
+        default: public
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: Distance-Based Release
+    # Restrict releases to main: workflow_dispatch is allowed from any ref by
+    # GitHub, so we gate on the actual checked-out ref to prevent feature
+    # branches from minting tags/releases against non-main commits.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      full_version: ${{ steps.version.outputs.full_version }}
+      published: ${{ steps.check_tag.outputs.release_exists == 'false' && !inputs.dry_run }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute distance-based version
+        id: version
+        run: |
+          FULL_VERSION=$(scripts/auto-version.sh)
+          SEMVER="${FULL_VERSION%%+*}"
+          if [[ ! "$SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid semver: $SEMVER (from $FULL_VERSION)" >&2
+            exit 1
+          fi
+          TAG="v${SEMVER}"
+          echo "full_version=$FULL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Version: $FULL_VERSION  Tag: $TAG"
+
+      - name: Check if tag/release already exist
+        id: check_tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --tags origin
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            # Fail fast if the tag already exists at a different commit (e.g.
+            # left over from a force-push or a manually created conflicting tag).
+            TAG_COMMIT=$(git rev-parse "$TAG^{commit}")
+            HEAD_COMMIT=$(git rev-parse HEAD)
+            if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "ERROR: Tag $TAG already exists at $TAG_COMMIT, but HEAD is $HEAD_COMMIT" >&2
+              exit 1
+            fi
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          RELEASE_ERR=$(mktemp)
+          if gh release view "$TAG" >/dev/null 2>"$RELEASE_ERR"; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag $TAG and its release both exist, skipping."
+          elif grep -qiE 'release not found|not found|HTTP 404' "$RELEASE_ERR"; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: gh release view failed unexpectedly:" >&2
+            cat "$RELEASE_ERR" >&2
+            exit 1
+          fi
+          rm -f "$RELEASE_ERR"
+
+      - name: Install Rust toolchain
+        if: steps.check_tag.outputs.release_exists == 'false' || inputs.dry_run
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.check_tag.outputs.release_exists == 'false' || inputs.dry_run
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate exact release notes
+        if: steps.check_tag.outputs.release_exists == 'false' || inputs.dry_run
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          AUDIENCE: ${{ inputs.audience || 'public' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo run -q -p akshar-release-notes -- \
+            --repo "$GITHUB_REPOSITORY" \
+            --to HEAD \
+            --release-tag "$TAG" \
+            --format markdown \
+            --audience "$AUDIENCE" \
+            > /tmp/release-notes.md
+          {
+            echo "## Draft Release Notes (\`$TAG\`)"
+            echo ""
+            cat /tmp/release-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create tag
+        if: steps.check_tag.outputs.tag_exists == 'false' && !inputs.dry_run
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The checkout keeps no credentials; only this step gets the token.
+          gh auth setup-git
+          git tag "$TAG"
+          git push origin "$TAG" 2>&1 || {
+            # Query the remote directly to distinguish "concurrent run pushed
+            # the same tag at HEAD" (continue) from any other failure (abort).
+            REMOTE_SHA=$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}')
+            if [ -z "$REMOTE_SHA" ]; then
+              echo "ERROR: Failed to push tag $TAG and it's not on origin" >&2
+              exit 1
+            fi
+            HEAD_COMMIT=$(git rev-parse HEAD)
+            if [ "$REMOTE_SHA" != "$HEAD_COMMIT" ]; then
+              echo "ERROR: Remote tag $TAG points to $REMOTE_SHA, not HEAD ($HEAD_COMMIT)" >&2
+              exit 1
+            fi
+            echo "Tag already pushed by a concurrent run at the same commit, continuing."
+          }
+
+      - name: Create GitHub release
+        if: steps.check_tag.outputs.release_exists == 'false' && !inputs.dry_run
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" \
+            --title "akshar $TAG" \
+            --notes-file /tmp/release-notes.md
+
+      - name: Dry run summary
+        if: inputs.dry_run
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          FULL_VERSION: ${{ steps.version.outputs.full_version }}
+        run: |
+          echo "DRY RUN: would have created tag ${TAG} (version: ${FULL_VERSION})"
+          echo "---"
+          cat /tmp/release-notes.md
