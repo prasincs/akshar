@@ -3,8 +3,9 @@ use akshar_cli::server::{AppState, build_router};
 use akshar_pdf::extract_document_from_bytes;
 use akshar_types::{
     ArenaCandidateChoice, ArenaVoteRequest, ArenaVoteResponse, DocumentDetail, DocumentSummary,
-    DomainTag, FailureTag, HfPreferenceRecord, PageSummary, RegressionRecord, SearchHitDto,
-    UpdateBlockRequest, UpdateDocumentMetaRequest, UpdatePageRequest, VerificationState,
+    DomainTag, FailureTag, FontEncodingKind, HfPreferenceRecord, LegacyFont, PageSummary,
+    RegressionRecord, SearchHitDto, UpdateBlockRequest, UpdateDocumentMetaRequest,
+    UpdatePageRequest, VerificationState,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -693,4 +694,270 @@ fn cli_verify_visual_rejects_out_of_range_pages_and_blank_pdf_while_passing_posi
         !blank_stdout.contains("mean=1.000"),
         "blank PDF must never print mean=1.000: {blank_stdout}"
     );
+}
+
+fn build_synthetic_pdf_with_kalimati_unicode_and_latin() -> Vec<u8> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let to_unicode_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+9 beginbfchar
+<0003> <0020>
+<001F> <093E>
+<0028> <0947>
+<004B> <0928>
+<004C> <092A>
+<0052> <0930>
+<0053> <0932>
+<0057> <0938>
+<0038> <0915>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+    let to_unicode_id = doc.add_object(Stream::new(Dictionary::new(), to_unicode_cmap.to_vec()));
+
+    let cid_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "ZYXWVU+Kalimati",
+        "CIDToGIDMap" => "Identity",
+        "DW" => 600,
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+    });
+    let kalimati_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "ZYXWVU+Kalimati",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid_font_id.into()],
+        "ToUnicode" => to_unicode_id,
+    });
+    let times_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "TimesNewRomanPSMT",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => kalimati_font_id,
+            "F2" => times_font_id,
+        },
+    });
+
+    // "नेपाल सरकार" in CIDs: न(004B) े(0028) प(004C) ा(001F) ल(0053) ' '(0003) स(0057) र(0052) क(0038) ा(001F) र(0052)
+    let nepal_sarkar_hex = vec![
+        0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53, 0x00, 0x03, 0x00, 0x57, 0x00,
+        0x52, 0x00, 0x38, 0x00, 0x1F, 0x00, 0x52,
+    ];
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()],
+            ),
+            Operation::new(
+                "Tj",
+                vec![Object::String(
+                    nepal_sarkar_hex,
+                    lopdf::StringFormat::Hexadecimal,
+                )],
+            ),
+            Operation::new("Tf", vec!["F2".into(), 11.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 690.into()],
+            ),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal("Budget Act 2082")],
+            ),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn e2e_font_provenance_api_distinguishes_kalimati_unicode_preeti_ascii_and_latin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::new(tmp.path().to_path_buf(), false, None).unwrap());
+    let app = build_router(state);
+
+    // Upload a Preeti (legacy ASCII) + Helvetica (Latin) PDF
+    let preeti_pdf = build_synthetic_pdf_with_preeti_and_english();
+    let b1 = "akshar-prov-preeti";
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={b1}"),
+                )
+                .body(Body::from(multipart_pdf_body(
+                    b1,
+                    "preeti_sample.pdf",
+                    "rajpatra",
+                    &preeti_pdf,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+    let preeti_doc: DocumentSummary =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    // Upload a Kalimati (native Unicode Type0) + TimesNewRomanPSMT (Latin) PDF
+    let kalimati_pdf = build_synthetic_pdf_with_kalimati_unicode_and_latin();
+    let b2 = "akshar-prov-kalimati";
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={b2}"),
+                )
+                .body(Body::from(multipart_pdf_body(
+                    b2,
+                    "kalimati_sample.pdf",
+                    "civil_code",
+                    &kalimati_pdf,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::CREATED);
+    let kalimati_doc: DocumentSummary =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    // Assert Preeti PDF provenance: exact font Preeti = ASCII, Helvetica = Latin
+    assert!(preeti_doc.fonts.contains(&"Preeti".to_string()));
+    assert!(preeti_doc.fonts.contains(&"Helvetica".to_string()));
+    let preeti_info = preeti_doc
+        .font_provenance
+        .iter()
+        .find(|f| f.display_name == "Preeti")
+        .expect("Preeti provenance missing");
+    assert_eq!(preeti_info.resolved_font, LegacyFont::Preeti);
+    assert_eq!(preeti_info.encoding, FontEncodingKind::LegacyAscii);
+    assert_eq!(preeti_info.provenance_tag(), "ASCII");
+
+    let helv_info = preeti_doc
+        .font_provenance
+        .iter()
+        .find(|f| f.display_name == "Helvetica")
+        .expect("Helvetica provenance missing");
+    assert_eq!(helv_info.encoding, FontEncodingKind::Latin);
+    assert_eq!(helv_info.provenance_tag(), "Latin");
+
+    // Assert Kalimati PDF provenance: exact font Kalimati = Unicode (never Preeti/ASCII!)
+    assert!(kalimati_doc.fonts.contains(&"Kalimati".to_string()));
+    assert!(!kalimati_doc.fonts.contains(&"Preeti".to_string()));
+    let kalimati_info = kalimati_doc
+        .font_provenance
+        .iter()
+        .find(|f| f.display_name == "Kalimati")
+        .expect("Kalimati provenance missing");
+    assert_eq!(kalimati_info.raw_font_name, "ZYXWVU+Kalimati");
+    assert_eq!(kalimati_info.resolved_font, LegacyFont::Unicode);
+    assert_eq!(kalimati_info.encoding, FontEncodingKind::Unicode);
+    assert_eq!(kalimati_info.provenance_tag(), "Unicode");
+
+    let times_info = kalimati_doc
+        .font_provenance
+        .iter()
+        .find(|f| f.display_name == "TimesNewRomanPSMT")
+        .expect("TimesNewRomanPSMT provenance missing");
+    assert_eq!(times_info.encoding, FontEncodingKind::Latin);
+    assert_eq!(times_info.provenance_tag(), "Latin");
+
+    // Verify GET /api/documents and GET /api/documents/:id expose the same provenance
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/documents")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed: Vec<DocumentSummary> =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(listed.len(), 2);
+    let listed_kal = listed.iter().find(|d| d.id == kalimati_doc.id).unwrap();
+    assert_eq!(listed_kal.font_provenance, kalimati_doc.font_provenance);
+
+    let detail_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/documents/{}", kalimati_doc.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail: DocumentDetail =
+        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(detail.document.font_provenance, kalimati_doc.font_provenance);
+    assert!(detail.pages[0]
+        .blocks
+        .iter()
+        .any(|b| b.current_unicode_text.contains("नेपाल सरकार")));
 }

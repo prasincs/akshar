@@ -1,11 +1,14 @@
 use crate::api;
 use crate::issue_report::IssueReportModal;
 use crate::webmcp;
-use akshar_transcode::{FuzzyMatchKind, fuzzy_match_block, romanized_to_devanagari, transcode};
+use akshar_transcode::{
+    FuzzyMatchKind, fuzzy_match_block, resolve_font, romanized_to_devanagari, transcode,
+};
 use akshar_types::{
-    AppConfigDto, ArenaCandidateChoice, ArenaVoteRequest, BlockDto, BlockStyle, DocumentDetail,
-    DomainTag, FailureTag, LegacyFont, RevisionDto, TextAlign, UpdateBlockRequest,
-    UpdateDocumentMetaRequest, VerificationState,
+    AppConfigDto, ArenaCandidateChoice, ArenaVoteRequest, BlockDto, BlockStyle, CmapHealth,
+    DocumentDetail, DocumentFontInfo, DomainTag, FailureTag, FontEncodingKind, LegacyFont,
+    RevisionDto, TextAlign, UpdateBlockRequest, UpdateDocumentMetaRequest, VerificationState,
+    aggregate_document_fonts, clean_pdf_font_name,
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -46,6 +49,70 @@ fn save_input_mode(mode: InputMode) {
         && let Ok(Some(storage)) = win.local_storage()
     {
         let _ = storage.set_item("akshar_input_mode", mode.as_str());
+    }
+}
+
+fn font_provenance_badge_class(fi: &DocumentFontInfo) -> &'static str {
+    if fi.cmap_health == CmapHealth::UnresolvedCids {
+        "font-prov-badge font-prov-warn"
+    } else {
+        match fi.encoding {
+            FontEncodingKind::Unicode => "font-prov-badge font-prov-unicode",
+            FontEncodingKind::LegacyAscii => "font-prov-badge font-prov-ascii",
+            FontEncodingKind::Latin => "font-prov-badge font-prov-latin",
+            FontEncodingKind::Unknown => "font-prov-badge font-prov-unknown",
+        }
+    }
+}
+
+fn font_encoding_attr(enc: FontEncodingKind) -> &'static str {
+    match enc {
+        FontEncodingKind::Unicode => "unicode",
+        FontEncodingKind::LegacyAscii => "legacy_ascii",
+        FontEncodingKind::Latin => "latin",
+        FontEncodingKind::Unknown => "unknown",
+    }
+}
+
+fn resolve_block_font_info(
+    detail: &Option<DocumentDetail>,
+    page_id: &str,
+    font_name: &str,
+    font_fp: &str,
+    raw_text: &str,
+) -> DocumentFontInfo {
+    if let Some(doc) = detail
+        && let Some(pd) = doc.pages.iter().find(|p| p.page.id == page_id)
+        && let Some(entry) = pd
+            .page
+            .font_audit
+            .iter()
+            .find(|e| {
+                e.raw_font_name == font_name
+                    && (font_fp.is_empty() || e.font_fingerprint == font_fp)
+            })
+            .or_else(|| pd.page.font_audit.iter().find(|e| e.raw_font_name == font_name))
+    {
+        return DocumentFontInfo::from_audit_entry(entry);
+    }
+
+    let fp_opt = (!font_fp.is_empty()).then_some(font_fp);
+    let res = resolve_font(font_name, fp_opt, raw_text, None);
+    let cleaned = clean_pdf_font_name(font_name);
+    DocumentFontInfo {
+        display_name: if cleaned.is_empty() {
+            res.font.as_str().to_string()
+        } else {
+            cleaned.to_string()
+        },
+        raw_font_name: font_name.to_string(),
+        resolved_font: res.font,
+        encoding: res.font.encoding_kind(),
+        tier: res.tier,
+        cmap_health: CmapHealth::Ok,
+        span_count: 0,
+        recovered_cid_count: 0,
+        unresolved_cid_count: 0,
     }
 }
 
@@ -1056,6 +1123,16 @@ pub fn WorkbenchPage(
                 .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
                 .map(|p| p.page.approved)
                 .unwrap_or(false)
+        })
+    });
+
+    let active_page_fonts = Memo::new(move |_| {
+        let pnum = current_page.get();
+        detail.with(|d| {
+            d.as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                .map(|p| aggregate_document_fonts(&p.page.font_audit))
+                .unwrap_or_default()
         })
     });
 
@@ -2096,6 +2173,39 @@ pub fn WorkbenchPage(
                                         </button>
                                     </div>
 
+                                    // Exact PDF Fonts & Encoding Provenance for the active page
+                                    <Show when=move || !active_page_fonts.get().is_empty()>
+                                        <div class="page-fonts-bar" data-testid="workbench-page-fonts">
+                                            <span class="page-fonts-label">
+                                                {move || format!("Fonts (p.{}):", current_page.get())}
+                                            </span>
+                                            <For
+                                                each=move || active_page_fonts.get()
+                                                key=|fi| format!("{}::{}", fi.display_name, fi.resolved_font.as_str())
+                                                children=move |fi| {
+                                                    let cls = font_provenance_badge_class(&fi);
+                                                    let enc_attr = font_encoding_attr(fi.encoding);
+                                                    let name = fi.badge_name();
+                                                    let name_attr = name.clone();
+                                                    let tag = fi.provenance_tag();
+                                                    let tip = fi.tooltip();
+                                                    view! {
+                                                        <span
+                                                            class=cls
+                                                            title=tip
+                                                            data-testid="page-font-badge"
+                                                            data-font-name=name_attr
+                                                            data-font-encoding=enc_attr
+                                                        >
+                                                            <span class="font-prov-name">{name}</span>
+                                                            <span class="font-prov-tag">{tag}</span>
+                                                        </span>
+                                                    }
+                                                }
+                                            />
+                                        </div>
+                                    </Show>
+
                                     <Show
                                         when=move || !page_block_ids.get().is_empty()
                                         fallback=|| view! { <p style="color: var(--ink-muted);">"No text blocks on this page."</p> }
@@ -2191,10 +2301,32 @@ fn ProseBlockItem(
     on_report_issue: Callback<String>,
 ) -> impl IntoView {
     let block_id_sv = StoredValue::new(block.id.clone());
+    let page_id_sv = StoredValue::new(block.page_id.clone());
     let raw_text_sv = StoredValue::new(block.raw_text.clone());
     let orig_transcoded_sv = StoredValue::new(block.transcoded_text.clone());
     let font_name_sig = RwSignal::new(block.font_name.clone());
     let font_fp_sv = StoredValue::new(block.font_fingerprint.clone());
+
+    let initial_font_info = detail.with_untracked(|d| {
+        resolve_block_font_info(
+            d,
+            &block.page_id,
+            &block.font_name,
+            &block.font_fingerprint,
+            &block.raw_text,
+        )
+    });
+    let initial_preview_font = match initial_font_info.resolved_font {
+        LegacyFont::Unknown => LegacyFont::Preeti.as_str().to_string(),
+        other => other.as_str().to_string(),
+    };
+    let block_font_info = Memo::new(move |_| {
+        let fname = font_name_sig.get();
+        let pid = page_id_sv.get_value();
+        let fp = font_fp_sv.get_value();
+        let raw = raw_text_sv.get_value();
+        detail.with(|d| resolve_block_font_info(d, &pid, &fname, &fp, &raw))
+    });
 
     let unicode_val = RwSignal::new(block.current_unicode_text.clone());
     let is_modified = move || unicode_val.get().trim() != orig_transcoded_sv.get_value().trim();
@@ -2216,7 +2348,7 @@ fn ProseBlockItem(
     let show_inspect = RwSignal::new(false);
     let show_revisions = RwSignal::new(false);
     let revisions = RwSignal::new(Vec::<RevisionDto>::new());
-    let preview_font = RwSignal::new("Preeti".to_string());
+    let preview_font = RwSignal::new(initial_preview_font);
 
     let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
 
@@ -2729,7 +2861,7 @@ fn ProseBlockItem(
                                 show_inspect.set(true);
                             }
                         >
-                            "⇄ Fix Font (Preeti/Kantipur)"
+                            "⇄ Inspect / Override Font"
                         </button>
                         <Show when=can_edit>
                             <button
@@ -2885,6 +3017,28 @@ fn ProseBlockItem(
                             >
                                 "↺"
                             </button>
+                            {move || {
+                                let fi = block_font_info.get();
+                                let cls = font_provenance_badge_class(&fi);
+                                let enc_attr = font_encoding_attr(fi.encoding);
+                                let name = fi.badge_name();
+                                let name_attr = name.clone();
+                                let tag = fi.provenance_tag();
+                                let tip = fi.tooltip();
+                                view! {
+                                    <span
+                                        class=cls
+                                        style="margin-left: auto;"
+                                        title=tip
+                                        data-testid="block-font-provenance"
+                                        data-font-name=name_attr
+                                        data-font-encoding=enc_attr
+                                    >
+                                        <span class="font-prov-name">{name}</span>
+                                        <span class="font-prov-tag">{tag}</span>
+                                    </span>
+                                }
+                            }}
                         </div>
                     </Show>
 
@@ -3062,16 +3216,35 @@ fn ProseBlockItem(
                         </div>
 
                         <Show when=move || show_inspect.get()>
-                            <div class="popover-panel">
-                                <div class="mono" style="margin-bottom: 0.35rem;">
+                            <div class="popover-panel" data-testid="block-font-inspector">
+                                <div class="row" style="gap: 0.45rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
                                     {move || {
+                                        let fi = block_font_info.get();
+                                        let cls = font_provenance_badge_class(&fi);
+                                        let name = fi.badge_name();
+                                        let tag = fi.provenance_tag();
+                                        let tip = fi.tooltip();
                                         let fp = font_fp_sv.get_value();
                                         let short_fp = if fp.is_empty() {
                                             "(none)".to_string()
                                         } else {
                                             fp.chars().take(16).collect()
                                         };
-                                        format!("Font: {} · Fingerprint: {}", font_name_sig.get(), short_fp)
+                                        view! {
+                                            <span class=cls title=tip>
+                                                <span class="font-prov-name">{name}</span>
+                                                <span class="font-prov-tag">{tag}</span>
+                                            </span>
+                                            <span class="mono" style="color: var(--ink-muted);">
+                                                {format!(
+                                                    "PDF: {} · Classifier: {} ({}) · Fingerprint: {}",
+                                                    fi.raw_font_name,
+                                                    fi.resolved_font.as_str(),
+                                                    fi.tier.short_label(),
+                                                    short_fp
+                                                )}
+                                            </span>
+                                        }
                                     }}
                                 </div>
                                 <div class="mono" style="background: #fff; padding: 0.4rem; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.45rem; word-break: break-all;">

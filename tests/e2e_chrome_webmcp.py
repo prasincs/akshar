@@ -285,7 +285,18 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         cdp.wait_for("!!window.__aksharWebMcp && typeof window.__aksharWebMcp.listTools === 'function'", label="WebMCP bridge")
         global_tools = [t["name"] for t in cdp.eval_js("window.__aksharWebMcp.listTools()")]
         assert "akshar_get_app_state" in global_tools, f"Missing global WebMCP tool: {global_tools}"
-        print(f"[PASS] 1. Dashboard mounted & WebMCP bridge ready ({len(global_tools)} global tools)")
+        dash_font_badges = cdp.eval_js(
+            """Array.from(document.querySelectorAll('[data-testid="doc-font-badge"]')).map(el => ({
+                name: el.getAttribute('data-font-name') || '',
+                encoding: el.getAttribute('data-font-encoding') || '',
+                text: (el.innerText || '').trim(),
+            }))"""
+        )
+        assert len(dash_font_badges) > 0, "Expected exact font provenance badges on Dashboard library rows"
+        for fb in dash_font_badges:
+            assert fb["name"], f"Font provenance badge missing exact font name: {fb}"
+            assert fb["encoding"] in ("unicode", "legacy_ascii", "latin", "unknown"), f"Invalid encoding attr: {fb}"
+        print(f"[PASS] 1. Dashboard mounted, WebMCP ready ({len(global_tools)} tools), & {len(dash_font_badges)} font provenance badge(s) verified")
 
         # 2. Test Fuzzy Romanized + Devanagari search on Dashboard (`samjhauta` -> matches `सम्झौता`!)
         cdp.eval_js(
@@ -351,7 +362,15 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
             "(() => { const img = document.querySelector('[data-testid=\"pdf-page-img\"]'); return !!(img && img.complete && img.naturalWidth > 0); })()",
             label="Page 1 PDF image load",
         )
-        print(f"[PASS] 4. Workbench loaded on {p1_ind} with crisp hayro PDF image")
+        wb_font_badges = cdp.eval_js(
+            """Array.from(document.querySelectorAll('[data-testid="page-font-badge"]')).map(el => ({
+                name: el.getAttribute('data-font-name') || '',
+                encoding: el.getAttribute('data-font-encoding') || '',
+                text: (el.innerText || '').trim(),
+            }))"""
+        )
+        assert len(wb_font_badges) > 0, "Expected Workbench page font provenance badges to render"
+        print(f"[PASS] 4. Workbench loaded on {p1_ind} with crisp hayro PDF image & {len(wb_font_badges)} page font badge(s)")
 
         # 5. Click Next (▶) through EVERY page 1 -> N and verify page text + image update
         for p in range(2, expected_pages + 1):

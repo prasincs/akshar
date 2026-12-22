@@ -2,6 +2,55 @@ use nepdate::NepaliDate;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Encoding provenance of a PDF font — whether its glyphs were stored as native Unicode,
+/// remapped via a legacy ASCII/non-Unicode Nepali TTF encoding, or plain Latin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontEncodingKind {
+    /// Legacy ASCII-mapped Nepali TTF (`Preeti`, `Kantipur`, `FONTASY_HIMALI_TT`, `Sagarmatha`, `Kanchan`, `PCS NEPALI`, `Siddhi`).
+    LegacyAscii,
+    /// Native Unicode Devanagari OpenType font (`Kalimati`, `NotoSansDevanagari`, `Mukta`, `Mangal`, etc.).
+    Unicode,
+    /// Standard Latin / English font (`Helvetica`, `Times`, `Calibri`, etc.).
+    Latin,
+    /// Unclassified font.
+    Unknown,
+}
+
+impl FontEncodingKind {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::LegacyAscii => "ASCII",
+            Self::Unicode => "Unicode",
+            Self::Latin => "Latin",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::LegacyAscii => "Legacy ASCII-mapped Nepali TTF",
+            Self::Unicode => "Native Unicode Devanagari",
+            Self::Latin => "Latin / English",
+            Self::Unknown => "Unclassified encoding",
+        }
+    }
+}
+
+/// Strip a PDF 6-letter subset prefix (e.g. `ABCDEE+Kalimati` -> `Kalimati`) and leading `/`.
+pub fn clean_pdf_font_name(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 7
+        && bytes[6] == b'+'
+        && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    }
+}
+
 /// Supported legacy Nepali TTF encodings and script classifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +117,22 @@ impl LegacyFont {
         )
     }
 
+    pub fn encoding_kind(&self) -> FontEncodingKind {
+        if self.is_legacy_nepali() {
+            FontEncodingKind::LegacyAscii
+        } else {
+            match self {
+                Self::Unicode => FontEncodingKind::Unicode,
+                Self::Latin => FontEncodingKind::Latin,
+                _ => FontEncodingKind::Unknown,
+            }
+        }
+    }
+
+    pub fn encoding_short_label(&self) -> &'static str {
+        self.encoding_kind().short_label()
+    }
+
     pub fn selectable_legacy_fonts() -> &'static [LegacyFont] {
         &[
             LegacyFont::Preeti,
@@ -99,6 +164,19 @@ pub enum FontResolutionTier {
     AlreadyUnicode,
     PreservedLatin,
     ManualOverride,
+}
+
+impl FontResolutionTier {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::FontNameMatch => "Font name",
+            Self::FingerprintMatch => "Fingerprint",
+            Self::HeuristicFallback => "Heuristic",
+            Self::AlreadyUnicode => "Native Unicode",
+            Self::PreservedLatin => "Latin passthrough",
+            Self::ManualOverride => "Manual override",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +544,26 @@ pub enum CmapHealth {
     UnresolvedCids,
 }
 
+impl CmapHealth {
+    pub fn short_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Ok => None,
+            Self::MissingToUnicodeRepaired => Some("CMap rebuilt"),
+            Self::PartialToUnicodeRepaired => Some("CMap repaired"),
+            Self::UnresolvedCids => Some("Unresolved CIDs"),
+        }
+    }
+
+    pub fn severity(&self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::PartialToUnicodeRepaired => 1,
+            Self::MissingToUnicodeRepaired => 2,
+            Self::UnresolvedCids => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FontAuditEntry {
     pub raw_font_name: String,
@@ -481,6 +579,156 @@ pub struct FontAuditEntry {
     pub unresolved_cid_count: usize,
 }
 
+/// Aggregated exact PDF font & encoding provenance summary for display in Library and Workbench views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentFontInfo {
+    /// Exact font name with any 6-letter PDF subset prefix stripped (e.g. `Kalimati`, `Preeti`).
+    pub display_name: String,
+    /// Original PDF `/BaseFont` name (e.g. `ABCDEE+Kalimati`).
+    pub raw_font_name: String,
+    /// Resolved font family / transcoding rule (`Preeti`, `Unicode`, `Latin`, etc.).
+    pub resolved_font: LegacyFont,
+    /// Source encoding provenance (`legacy_ascii`, `unicode`, `latin`, `unknown`).
+    pub encoding: FontEncodingKind,
+    /// Resolution tier that classified this font.
+    pub tier: FontResolutionTier,
+    /// Worst CMap repair/health status observed across pages.
+    #[serde(default)]
+    pub cmap_health: CmapHealth,
+    /// Total spans using this font across pages.
+    #[serde(default)]
+    pub span_count: usize,
+    #[serde(default)]
+    pub recovered_cid_count: usize,
+    #[serde(default)]
+    pub unresolved_cid_count: usize,
+}
+
+impl DocumentFontInfo {
+    pub fn from_audit_entry(entry: &FontAuditEntry) -> Self {
+        let cleaned = clean_pdf_font_name(&entry.raw_font_name);
+        let display_name = if cleaned.is_empty() {
+            entry.resolved_font.as_str().to_string()
+        } else {
+            cleaned.to_string()
+        };
+        Self {
+            display_name,
+            raw_font_name: entry.raw_font_name.clone(),
+            resolved_font: entry.resolved_font,
+            encoding: entry.resolved_font.encoding_kind(),
+            tier: entry.tier,
+            cmap_health: entry.cmap_health,
+            span_count: entry.span_count,
+            recovered_cid_count: entry.recovered_cid_count,
+            unresolved_cid_count: entry.unresolved_cid_count,
+        }
+    }
+
+    /// Primary font label for badges: shows the exact font name (e.g. `Kalimati`, `Preeti`),
+    /// or `F1 → Preeti` when an obfuscated PDF font key was resolved to a legacy Nepali mapping.
+    pub fn badge_name(&self) -> String {
+        if self.resolved_font.is_legacy_nepali() {
+            let norm_display: String = self
+                .display_name
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let norm_resolved: String = self
+                .resolved_font
+                .as_str()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let already_named = !norm_resolved.is_empty()
+                && (norm_display.contains(&norm_resolved)
+                    || (self.resolved_font == LegacyFont::FontasyHimaliTt
+                        && (norm_display.contains("himali") || norm_display.contains("fontasy")))
+                    || (self.resolved_font == LegacyFont::PcsNepali
+                        && norm_display.contains("pcs")
+                        && norm_display.contains("nepal")));
+            if !already_named {
+                return format!("{} → {}", self.display_name, self.resolved_font.as_str());
+            }
+        }
+        self.display_name.clone()
+    }
+
+    /// Short encoding provenance tag (`Unicode`, `ASCII`, `Latin`, plus CMap repair note when applicable).
+    pub fn provenance_tag(&self) -> String {
+        let base = self.encoding.short_label();
+        match self.cmap_health.short_label() {
+            Some(cmap) => format!("{base} · {cmap}"),
+            None => base.to_string(),
+        }
+    }
+
+    /// Detailed hover tooltip describing the PDF font, encoding provenance, resolution tier, and CMap status.
+    pub fn tooltip(&self) -> String {
+        let mut parts = vec![
+            format!("PDF font: {}", self.raw_font_name),
+            format!(
+                "Provenance: {} ({})",
+                self.encoding.short_label(),
+                self.encoding.description()
+            ),
+            format!(
+                "Classifier: {} ({})",
+                self.resolved_font.as_str(),
+                self.tier.short_label()
+            ),
+        ];
+        if self.span_count > 0 {
+            parts.push(format!("{} spans", self.span_count));
+        }
+        if let Some(cmap) = self.cmap_health.short_label() {
+            let detail = if self.unresolved_cid_count > 0 {
+                format!("{cmap} ({} unresolved)", self.unresolved_cid_count)
+            } else if self.recovered_cid_count > 0 {
+                format!("{cmap} ({} CIDs recovered)", self.recovered_cid_count)
+            } else {
+                cmap.to_string()
+            };
+            parts.push(detail);
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Merge per-page `FontAuditEntry` slices into deduplicated, span-ranked `DocumentFontInfo` items.
+pub fn aggregate_document_fonts<'a>(
+    audits: impl IntoIterator<Item = &'a FontAuditEntry>,
+) -> Vec<DocumentFontInfo> {
+    let mut merged: Vec<(String, DocumentFontInfo)> = Vec::new();
+    for entry in audits {
+        let info = DocumentFontInfo::from_audit_entry(entry);
+        let key = format!(
+            "{}::{}",
+            info.display_name.to_ascii_lowercase(),
+            info.resolved_font.as_str()
+        );
+        if let Some((_, existing)) = merged.iter_mut().find(|(k, _)| *k == key) {
+            existing.span_count += info.span_count;
+            existing.recovered_cid_count += info.recovered_cid_count;
+            existing.unresolved_cid_count += info.unresolved_cid_count;
+            if info.cmap_health.severity() > existing.cmap_health.severity() {
+                existing.cmap_health = info.cmap_health;
+            }
+        } else {
+            merged.push((key, info));
+        }
+    }
+    let mut out: Vec<DocumentFontInfo> = merged.into_iter().map(|(_, v)| v).collect();
+    out.sort_by(|a, b| {
+        b.span_count
+            .cmp(&a.span_count)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentSummary {
     pub id: String,
@@ -493,6 +741,8 @@ pub struct DocumentSummary {
     pub bs_dates: Vec<BsDateMention>,
     pub tags: Vec<String>,
     pub fonts: Vec<String>,
+    #[serde(default)]
+    pub font_provenance: Vec<DocumentFontInfo>,
     pub notes: String,
     pub total_blocks: usize,
     pub verified_blocks: usize,
@@ -1081,5 +1331,138 @@ mod tests {
         assert_eq!(dates[1].raw_bs, "2081–4–15");
         assert_eq!(dates[2].raw_bs, "2081/04/15");
         assert_eq!(dates[3].raw_bs, "2082/05/16");
+    }
+
+    #[test]
+    fn aggregates_exact_fonts_and_provenance_across_pages() {
+        let audits = vec![
+            FontAuditEntry {
+                raw_font_name: "ABCDEE+Kalimati".to_string(),
+                font_fingerprint: "fp1".to_string(),
+                resolved_font: LegacyFont::Unicode,
+                tier: FontResolutionTier::FontNameMatch,
+                span_count: 120,
+                cmap_health: CmapHealth::Ok,
+                recovered_cid_count: 0,
+                unresolved_cid_count: 0,
+            },
+            FontAuditEntry {
+                raw_font_name: "XYZABC+Kalimati".to_string(),
+                font_fingerprint: "fp1".to_string(),
+                resolved_font: LegacyFont::Unicode,
+                tier: FontResolutionTier::FontNameMatch,
+                span_count: 80,
+                cmap_health: CmapHealth::PartialToUnicodeRepaired,
+                recovered_cid_count: 14,
+                unresolved_cid_count: 0,
+            },
+            FontAuditEntry {
+                raw_font_name: "Preeti".to_string(),
+                font_fingerprint: "fp2".to_string(),
+                resolved_font: LegacyFont::Preeti,
+                tier: FontResolutionTier::FontNameMatch,
+                span_count: 45,
+                cmap_health: CmapHealth::Ok,
+                recovered_cid_count: 0,
+                unresolved_cid_count: 0,
+            },
+            FontAuditEntry {
+                raw_font_name: "F1".to_string(),
+                font_fingerprint: "fp3".to_string(),
+                resolved_font: LegacyFont::Kantipur,
+                tier: FontResolutionTier::HeuristicFallback,
+                span_count: 12,
+                cmap_health: CmapHealth::Ok,
+                recovered_cid_count: 0,
+                unresolved_cid_count: 0,
+            },
+        ];
+
+        let summary = aggregate_document_fonts(&audits);
+        assert_eq!(summary.len(), 3);
+
+        // Kalimati merged across subset prefixes, ranked first by total span count, keeps worst CMap health
+        assert_eq!(summary[0].display_name, "Kalimati");
+        assert_eq!(summary[0].badge_name(), "Kalimati");
+        assert_eq!(summary[0].encoding, FontEncodingKind::Unicode);
+        assert_eq!(summary[0].provenance_tag(), "Unicode · CMap repaired");
+        assert_eq!(summary[0].span_count, 200);
+        assert_eq!(summary[0].recovered_cid_count, 14);
+
+        // Preeti marked as ASCII legacy
+        assert_eq!(summary[1].display_name, "Preeti");
+        assert_eq!(summary[1].badge_name(), "Preeti");
+        assert_eq!(summary[1].encoding, FontEncodingKind::LegacyAscii);
+        assert_eq!(summary[1].provenance_tag(), "ASCII");
+
+        // Obfuscated F1 shows mapping provenance `F1 → Kantipur` + `ASCII`
+        assert_eq!(summary[2].badge_name(), "F1 → Kantipur");
+        assert_eq!(summary[2].provenance_tag(), "ASCII");
+        assert!(summary[2].tooltip().contains("PDF font: F1"));
+        assert!(summary[2].tooltip().contains("ASCII"));
+        assert!(summary[2].tooltip().contains("Heuristic"));
+    }
+
+    #[test]
+    fn clean_pdf_font_name_strips_only_valid_subset_prefixes() {
+        assert_eq!(clean_pdf_font_name("ABCDEE+Kalimati"), "Kalimati");
+        assert_eq!(clean_pdf_font_name("/XYZABC+Preeti-Bold"), "Preeti-Bold");
+        assert_eq!(clean_pdf_font_name("Preeti"), "Preeti");
+        assert_eq!(clean_pdf_font_name("SHORT+Kalimati"), "SHORT+Kalimati");
+        assert_eq!(clean_pdf_font_name("abcdef+Kalimati"), "abcdef+Kalimati");
+    }
+
+    #[test]
+    fn encoding_provenance_covers_all_legacy_unicode_latin_fonts() {
+        for legacy in [
+            LegacyFont::Preeti,
+            LegacyFont::Kantipur,
+            LegacyFont::FontasyHimaliTt,
+            LegacyFont::Sagarmatha,
+            LegacyFont::Kanchan,
+            LegacyFont::PcsNepali,
+            LegacyFont::Siddhi,
+        ] {
+            assert_eq!(legacy.encoding_kind(), FontEncodingKind::LegacyAscii);
+            assert_eq!(legacy.encoding_short_label(), "ASCII");
+        }
+        assert_eq!(LegacyFont::Unicode.encoding_kind(), FontEncodingKind::Unicode);
+        assert_eq!(LegacyFont::Unicode.encoding_short_label(), "Unicode");
+        assert_eq!(LegacyFont::Latin.encoding_kind(), FontEncodingKind::Latin);
+        assert_eq!(LegacyFont::Latin.encoding_short_label(), "Latin");
+        assert_eq!(LegacyFont::Unknown.encoding_kind(), FontEncodingKind::Unknown);
+        assert_eq!(LegacyFont::Unknown.encoding_short_label(), "Unknown");
+    }
+
+    #[test]
+    fn cmap_health_severity_orders_worst_first_in_aggregation() {
+        let base = |health: CmapHealth, rec: usize, unres: usize| FontAuditEntry {
+            raw_font_name: "ABCDEE+Kalimati".to_string(),
+            font_fingerprint: "fp".to_string(),
+            resolved_font: LegacyFont::Unicode,
+            tier: FontResolutionTier::FontNameMatch,
+            span_count: 10,
+            cmap_health: health,
+            recovered_cid_count: rec,
+            unresolved_cid_count: unres,
+        };
+        let rebuilt = aggregate_document_fonts(&[
+            base(CmapHealth::Ok, 0, 0),
+            base(CmapHealth::PartialToUnicodeRepaired, 3, 0),
+            base(CmapHealth::MissingToUnicodeRepaired, 5, 0),
+        ]);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].cmap_health, CmapHealth::MissingToUnicodeRepaired);
+        assert_eq!(rebuilt[0].provenance_tag(), "Unicode · CMap rebuilt");
+        assert_eq!(rebuilt[0].recovered_cid_count, 8);
+
+        let unresolved = aggregate_document_fonts(&[
+            base(CmapHealth::MissingToUnicodeRepaired, 5, 0),
+            base(CmapHealth::UnresolvedCids, 1, 2),
+        ]);
+        assert_eq!(unresolved[0].cmap_health, CmapHealth::UnresolvedCids);
+        assert_eq!(unresolved[0].provenance_tag(), "Unicode · Unresolved CIDs");
+        assert_eq!(unresolved[0].unresolved_cid_count, 2);
+        assert!(unresolved[0].tooltip().contains("2 unresolved"));
     }
 }

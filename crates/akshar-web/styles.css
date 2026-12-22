@@ -248,6 +248,104 @@ a {
   border-color: #fecaca;
 }
 
+/* Exact PDF Font + Encoding Provenance Badges */
+.font-prov-badge {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 999px;
+  overflow: hidden;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  max-width: 100%;
+}
+
+.font-prov-name {
+  padding: 0.14rem 0.45rem;
+  background: var(--surface);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 165px;
+}
+
+.font-prov-tag {
+  padding: 0.14rem 0.46rem;
+  border-left: 1px solid var(--border);
+  white-space: nowrap;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.font-prov-unicode {
+  border-color: #a7f3d0;
+}
+
+.font-prov-unicode .font-prov-tag {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-left-color: #a7f3d0;
+}
+
+.font-prov-ascii {
+  border-color: #fed7aa;
+}
+
+.font-prov-ascii .font-prov-tag {
+  background: #fff7ed;
+  color: #9a3412;
+  border-left-color: #fed7aa;
+}
+
+.font-prov-latin {
+  border-color: #bfdbfe;
+}
+
+.font-prov-latin .font-prov-tag {
+  background: var(--blue-soft);
+  color: var(--blue);
+  border-left-color: #bfdbfe;
+}
+
+.font-prov-unknown .font-prov-tag {
+  background: var(--surface-muted);
+  color: var(--ink-muted);
+}
+
+.font-prov-warn {
+  border-color: #fecaca;
+}
+
+.font-prov-warn .font-prov-tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-left-color: #fecaca;
+}
+
+.page-fonts-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.4rem 0.65rem;
+  margin-bottom: 0.65rem;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.76rem;
+}
+
+.page-fonts-label {
+  color: var(--ink-muted);
+  font-weight: 700;
+  margin-right: 0.1rem;
+  white-space: nowrap;
+}
+
 .input, .select, .textarea {
   width: 100%;
   border: 1px solid var(--border-strong);

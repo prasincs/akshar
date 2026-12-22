@@ -9,7 +9,8 @@ use akshar_types::{
     DocumentDetail, DocumentSummary, DomainTag, DownloadLocalModelRequest, FetchModelsRequest,
     FetchModelsResponse, LlmActionResponse, LocalLlamaStatus, LocalModelInfo, PageDetail,
     PageSummary, RevisionDto, SearchHitDto, SettingsDto, StartLocalLlamaRequest, TestLlmResponse,
-    UpdateBlockRequest, UpdateDocumentMetaRequest, VerificationState, extract_bs_dates,
+    UpdateBlockRequest, UpdateDocumentMetaRequest, VerificationState, aggregate_document_fonts,
+    extract_bs_dates,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -470,13 +471,36 @@ async fn idb_get_all_values(store_name: &str) -> Result<Vec<JsValue>, String> {
     Ok(out)
 }
 
+fn ensure_font_provenance(detail: &mut DocumentDetail) {
+    if !detail.document.font_provenance.is_empty() {
+        return;
+    }
+    let provenance = aggregate_document_fonts(
+        detail
+            .pages
+            .iter()
+            .flat_map(|p| p.page.font_audit.iter()),
+    );
+    if !provenance.is_empty() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        detail.document.fonts = provenance
+            .iter()
+            .filter(|fp| seen.insert(fp.display_name.as_str()))
+            .map(|fp| fp.display_name.clone())
+            .take(6)
+            .collect();
+        detail.document.font_provenance = provenance;
+    }
+}
+
 async fn load_all_document_details() -> Result<Vec<DocumentDetail>, String> {
     let vals = idb_get_all_values(STORE_DOCUMENTS).await?;
     let mut docs = Vec::with_capacity(vals.len());
     for v in vals {
         if let Some(json_str) = v.as_string()
-            && let Ok(detail) = serde_json::from_str::<DocumentDetail>(&json_str)
+            && let Ok(mut detail) = serde_json::from_str::<DocumentDetail>(&json_str)
         {
+            ensure_font_provenance(&mut detail);
             docs.push(detail);
         }
     }
@@ -490,7 +514,9 @@ async fn load_document_detail(id: &str) -> Result<Option<DocumentDetail>, String
     let json_str = val
         .as_string()
         .ok_or_else(|| "Corrupt document entry in IndexedDB".to_string())?;
-    let detail = serde_json::from_str::<DocumentDetail>(&json_str).map_err(|e| e.to_string())?;
+    let mut detail =
+        serde_json::from_str::<DocumentDetail>(&json_str).map_err(|e| e.to_string())?;
+    ensure_font_provenance(&mut detail);
     Ok(Some(detail))
 }
 
@@ -648,19 +674,11 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
 
     let doc_id = new_uuid();
     let now = now_iso();
-    let mut font_names: Vec<String> = Vec::new();
-    let mut seen_fonts: HashSet<String> = HashSet::new();
     let mut pages = Vec::with_capacity(extracted.pages.len());
     let mut block_ids = Vec::new();
 
     for ep in extracted.pages {
         let page_id = new_uuid();
-        for fa in &ep.font_audit {
-            let label = fa.resolved_font.as_str().to_string();
-            if seen_fonts.insert(label.clone()) {
-                font_names.push(label);
-            }
-        }
         let mut blocks = Vec::with_capacity(ep.blocks.len());
         for blk in ep.blocks {
             let block_id = new_uuid();
@@ -703,6 +721,17 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
         });
     }
 
+    let font_provenance = aggregate_document_fonts(
+        pages.iter().flat_map(|p| p.page.font_audit.iter()),
+    );
+    let mut seen_fonts: HashSet<&str> = HashSet::new();
+    let font_names: Vec<String> = font_provenance
+        .iter()
+        .filter(|fp| seen_fonts.insert(fp.display_name.as_str()))
+        .map(|fp| fp.display_name.clone())
+        .take(6)
+        .collect();
+
     let total_blocks = block_ids.len();
     let summary = DocumentSummary {
         id: doc_id.clone(),
@@ -715,6 +744,7 @@ pub async fn upload_pdf(file: web_sys::File, domain_tag: &str) -> Result<Documen
         bs_dates: extracted.bs_dates,
         tags: Vec::new(),
         fonts: font_names,
+        font_provenance,
         notes: String::new(),
         total_blocks,
         verified_blocks: 0,
