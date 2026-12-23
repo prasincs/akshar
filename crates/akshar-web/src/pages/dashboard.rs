@@ -791,6 +791,7 @@ pub fn DashboardPage(
                                             class="input mono"
                                             style="flex: 1; min-width: 0; font-size: 0.82rem; padding: 0.45rem 0.65rem;"
                                             data-testid="import-url-input"
+                                            aria-label="Public PDF URL"
                                             placeholder="https://www.moljpa.gov.np/public/uploads/...pdf"
                                             prop:value=move || url_input.get()
                                             on:input=move |ev| url_input.set(api::event_target_value(&ev))

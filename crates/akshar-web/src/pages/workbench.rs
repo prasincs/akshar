@@ -1662,6 +1662,7 @@ pub fn WorkbenchPage(
                                                             class="input mono"
                                                             style="flex: 1; padding: 0.3rem 0.5rem; font-size: 0.76rem;"
                                                             data-testid="share-source-url-input"
+                                                            aria-label="Public source PDF URL"
                                                             placeholder="https://www.moljpa.gov.np/public/uploads/...pdf"
                                                             prop:value=move || share_url_input.get()
                                                             on:input=move |ev| share_url_input.set(api::event_target_value(&ev))
