@@ -788,6 +788,49 @@ mod tests {
     }
 
     #[test]
+    fn red_heading_and_red_seal_in_same_ink_both_mute_in_ocr_derivative() {
+        // Regression test documenting why `suppress_stamps_rgba` must NEVER overwrite the
+        // archival "Original PDF" copy: a red heading and a red seal sharing the same ink
+        // are indistinguishable by color formula alone, so both lift toward paper luminance.
+        let (w, h) = (100usize, 80usize);
+        let red_ink = (188u8, 52, 48);
+        let paper = (232u8, 214, 178);
+        let black_body = (30u8, 30, 30);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = if (6..16).contains(&y) && (10..90).contains(&x) {
+                    red_ink // red heading
+                } else if (24..34).contains(&y) && (10..90).contains(&x) {
+                    black_body // black body text
+                } else if (48..68).contains(&y) && (60..80).contains(&x) {
+                    red_ink // red seal in the exact same ink
+                } else {
+                    paper
+                };
+                let i = (y * w + x) * 4;
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        let ocr_copy = suppress_stamps_rgba(&rgba, w, h);
+        let lum = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            rgb_lum(buf[i], buf[i + 1], buf[i + 2])
+        };
+        // Both red heading and red seal lift toward paper in the OCR-only derivative
+        assert!(lum(&ocr_copy, 50, 10) > 190.0);
+        assert!(lum(&ocr_copy, 70, 58) > 190.0);
+        // Black body text stays dark in the OCR-only derivative
+        assert!(lum(&ocr_copy, 50, 29) < 50.0);
+        // Unfiltered original buffer preserves both red heading and red seal verbatim
+        assert_eq!(rgba[(10 * w + 50) * 4..][..3], [red_ink.0, red_ink.1, red_ink.2]);
+        assert_eq!(rgba[(58 * w + 70) * 4..][..3], [red_ink.0, red_ink.1, red_ink.2]);
+    }
+
+    #[test]
     fn perspective_homography_warps_quad_into_rectangle() {
         let (w, h) = (100usize, 100usize);
         let mut rgba = vec![255u8; w * h * 4];
