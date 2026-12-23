@@ -66,6 +66,17 @@ pub fn ImageCropModal(
     let img_dims = RwSignal::new((0u32, 0u32)); // rotated pixel dimensions
     let drag_state: StoredValue<Option<DragState>, LocalStorage> = StoredValue::new_local(None);
 
+    #[cfg(feature = "image-preprocess")]
+    let opt_deskew = RwSignal::new(false);
+    #[cfg(feature = "image-preprocess")]
+    let opt_suppress_stamps = RwSignal::new(false);
+    #[cfg(feature = "image-preprocess")]
+    let opt_sauvola = RwSignal::new(false);
+    #[cfg(feature = "image-preprocess")]
+    let opt_line_boxes = RwSignal::new(false);
+    #[cfg(feature = "image-preprocess")]
+    let deskew_deg_label = RwSignal::new(0.0f32);
+
     // Helper: draw the rotated image into an offscreen canvas sized to `(out_w, out_h)`.
     let render_rotated_to_canvas =
         move |img: &HtmlImageElement, rot: u8, max_side: u32| -> Option<(HtmlCanvasElement, u32, u32)> {
@@ -221,6 +232,13 @@ pub fn ImageCropModal(
         let is_ready = ready.get();
         let rot = rot_quarters.get();
         let rect = crop.get();
+        #[cfg(feature = "image-preprocess")]
+        let (do_deskew, do_stamps, do_sauvola, do_lines) = (
+            opt_deskew.get(),
+            opt_suppress_stamps.get(),
+            opt_sauvola.get(),
+            opt_line_boxes.get(),
+        );
         if !is_ready {
             return;
         }
@@ -245,6 +263,51 @@ pub fn ImageCropModal(
         };
         ctx.clear_rect(0.0, 0.0, w as f64, h as f64);
         let _ = ctx.draw_image_with_html_canvas_element(&src_canvas, 0.0, 0.0);
+
+        #[cfg(feature = "image-preprocess")]
+        if (do_deskew || do_stamps || do_sauvola || do_lines)
+            && let Ok(img_data) = ctx.get_image_data(0.0, 0.0, w as f64, h as f64)
+        {
+            let mut buf = img_data.data().0;
+            if do_stamps {
+                buf = akshar_types::suppress_stamps_rgba(&buf, w as usize, h as usize);
+            }
+            if do_deskew {
+                let deg = akshar_types::estimate_deskew_angle_rgba(&buf, w as usize, h as usize, 12.0);
+                deskew_deg_label.set(deg);
+                if deg.abs() >= 0.15 {
+                    buf = akshar_types::rotate_rgba_bilinear(&buf, w as usize, h as usize, deg);
+                }
+            } else {
+                deskew_deg_label.set(0.0);
+            }
+            if do_sauvola {
+                let rad = (w.min(h) as usize / 36).clamp(8, 22);
+                buf = akshar_types::sauvola_binarize_rgba(&buf, w as usize, h as usize, rad, 0.22);
+            }
+            if (do_deskew || do_stamps || do_sauvola)
+                && let Ok(out_img) = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                    wasm_bindgen::Clamped(&buf),
+                    w,
+                    h,
+                )
+            {
+                let _ = ctx.put_image_data(&out_img, 0.0, 0.0);
+            }
+            if do_lines {
+                let lines = akshar_types::detect_text_line_bboxes_rgba(&buf, w as usize, h as usize);
+                ctx.set_stroke_style_str("rgba(16, 185, 129, 0.85)");
+                ctx.set_line_width((w.max(h) as f64 / 520.0).max(1.25));
+                for l in lines {
+                    ctx.stroke_rect(
+                        (l.x0 * w as f32) as f64,
+                        (l.y0 * h as f32) as f64,
+                        (l.width() * w as f32) as f64,
+                        (l.height() * h as f32) as f64,
+                    );
+                }
+            }
+        }
 
         let rx = (rect.x0 * w as f32) as f64;
         let ry = (rect.y0 * h as f32) as f64;
@@ -416,6 +479,50 @@ pub fn ImageCropModal(
             return;
         }
 
+        #[cfg(feature = "image-preprocess")]
+        {
+            // Keep the saved archival copy FULL-COLOR so colored headings, red dates, and seals
+            // are NEVER erased from the stored document! When `Mute Stamps` or `OCR B&W` is
+            // enabled, those color-destructive filters apply only to the preview and the separate
+            // downloadable OCR derivative — never to the imported original copy.
+            let do_stamps = opt_suppress_stamps.get_untracked();
+            let do_deskew = opt_deskew.get_untracked();
+            if do_deskew
+                && let Ok(img_data) = ctx.get_image_data(0.0, 0.0, pw as f64, ph as f64)
+            {
+                let original_buf = img_data.data().0;
+                // Estimate tilt on a stamp-muted analysis copy if toggled, then rotate the
+                // UNFILTERED full-color buffer so every colored heading and seal is preserved.
+                let deg = if do_stamps {
+                    let ana =
+                        akshar_types::suppress_stamps_rgba(&original_buf, pw as usize, ph as usize);
+                    akshar_types::estimate_deskew_angle_rgba(&ana, pw as usize, ph as usize, 12.0)
+                } else {
+                    akshar_types::estimate_deskew_angle_rgba(
+                        &original_buf,
+                        pw as usize,
+                        ph as usize,
+                        12.0,
+                    )
+                };
+                if deg.abs() >= 0.15 {
+                    let rotated = akshar_types::rotate_rgba_bilinear(
+                        &original_buf,
+                        pw as usize,
+                        ph as usize,
+                        deg,
+                    );
+                    if let Ok(out_img) = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                        wasm_bindgen::Clamped(&rotated),
+                        pw,
+                        ph,
+                    ) {
+                        let _ = ctx.put_image_data(&out_img, 0.0, 0.0);
+                    }
+                }
+            }
+        }
+
         exporting.set(true);
         let fname = filename_sv.get_value();
         let domain = domain_sv.get_value();
@@ -580,6 +687,64 @@ pub fn ImageCropModal(
                     >
                         "↻ 90°"
                     </button>
+                    {
+                        #[cfg(feature = "image-preprocess")]
+                        {
+                            view! {
+                                <button
+                                    type="button"
+                                    class=move || if opt_deskew.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                    data-testid="crop-opt-deskew"
+                                    aria-label="Auto-deskew tilted scan lines"
+                                    aria-pressed=move || if opt_deskew.get() { "true" } else { "false" }
+                                    on:click=move |_| opt_deskew.update(|v| *v = !*v)
+                                >
+                                    {move || {
+                                        let d = deskew_deg_label.get();
+                                        if opt_deskew.get() && d.abs() >= 0.15 {
+                                            format!("Deskew ({d:+.1}°)")
+                                        } else {
+                                            "Deskew".to_string()
+                                        }
+                                    }}
+                                </button>
+                                <button
+                                    type="button"
+                                    class=move || if opt_suppress_stamps.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                    data-testid="crop-opt-stamps"
+                                    aria-label="Preview suppressing colored ink stamps and seals (OCR copy only)"
+                                    aria-pressed=move || if opt_suppress_stamps.get() { "true" } else { "false" }
+                                    on:click=move |_| opt_suppress_stamps.update(|v| *v = !*v)
+                                >
+                                    "Mute Stamps"
+                                </button>
+                                <button
+                                    type="button"
+                                    class=move || if opt_sauvola.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                    data-testid="crop-opt-sauvola"
+                                    aria-label="Preview Sauvola adaptive contrast binarization (OCR copy only)"
+                                    aria-pressed=move || if opt_sauvola.get() { "true" } else { "false" }
+                                    on:click=move |_| opt_sauvola.update(|v| *v = !*v)
+                                >
+                                    "OCR B&W"
+                                </button>
+                                <button
+                                    type="button"
+                                    class=move || if opt_line_boxes.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                    data-testid="crop-opt-lines"
+                                    aria-label="Preview detected text line bounding boxes"
+                                    aria-pressed=move || if opt_line_boxes.get() { "true" } else { "false" }
+                                    on:click=move |_| opt_line_boxes.update(|v| *v = !*v)
+                                >
+                                    "Line Boxes"
+                                </button>
+                            }
+                        }
+                        #[cfg(not(feature = "image-preprocess"))]
+                        {
+                            None::<()>
+                        }
+                    }
                     <span class="mono" style="margin-left: auto; font-size: 0.74rem; color: var(--ink-muted);" data-testid="crop-dims-label">
                         {move || {
                             let (iw, ih) = img_dims.get();
@@ -589,6 +754,173 @@ pub fn ImageCropModal(
                         }}
                     </span>
                 </div>
+
+                {
+                    #[cfg(feature = "image-preprocess")]
+                    {
+                        let on_download_ocr_copy = move |_| {
+                            if !ready.get_untracked() {
+                                return;
+                            }
+                            let Some(img) = img_holder.get_value() else {
+                                return;
+                            };
+                            let rot = rot_quarters.get_untracked();
+                            let rect = crop.get_untracked();
+                            let Some((full_rot, _, _)) = render_rotated_to_canvas(&img, rot, 3200)
+                            else {
+                                return;
+                            };
+                            let (px, py, pw, ph) =
+                                rect.to_pixels(full_rot.width(), full_rot.height());
+                            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                                return;
+                            };
+                            let Ok(out_el) = doc.create_element("canvas") else {
+                                return;
+                            };
+                            let Ok(out_canvas) = out_el.dyn_into::<HtmlCanvasElement>() else {
+                                return;
+                            };
+                            out_canvas.set_width(pw);
+                            out_canvas.set_height(ph);
+                            let Ok(Some(ctx_val)) = out_canvas.get_context("2d") else {
+                                return;
+                            };
+                            let Ok(ctx) = ctx_val.dyn_into::<CanvasRenderingContext2d>() else {
+                                return;
+                            };
+                            ctx.set_fill_style_str("#ffffff");
+                            ctx.fill_rect(0.0, 0.0, pw as f64, ph as f64);
+                            if ctx
+                                .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                                    &full_rot,
+                                    px as f64,
+                                    py as f64,
+                                    pw as f64,
+                                    ph as f64,
+                                    0.0,
+                                    0.0,
+                                    pw as f64,
+                                    ph as f64,
+                                )
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let do_stamps = opt_suppress_stamps.get_untracked();
+                            let do_deskew = opt_deskew.get_untracked();
+                            let do_sauvola = opt_sauvola.get_untracked();
+                            if let Ok(img_data) = ctx.get_image_data(0.0, 0.0, pw as f64, ph as f64)
+                            {
+                                let mut buf = img_data.data().0;
+                                if do_stamps {
+                                    buf = akshar_types::suppress_stamps_rgba(
+                                        &buf,
+                                        pw as usize,
+                                        ph as usize,
+                                    );
+                                }
+                                if do_deskew {
+                                    let deg = akshar_types::estimate_deskew_angle_rgba(
+                                        &buf,
+                                        pw as usize,
+                                        ph as usize,
+                                        12.0,
+                                    );
+                                    if deg.abs() >= 0.15 {
+                                        buf = akshar_types::rotate_rgba_bilinear(
+                                            &buf,
+                                            pw as usize,
+                                            ph as usize,
+                                            deg,
+                                        );
+                                    }
+                                }
+                                if do_sauvola {
+                                    let rad = (pw.min(ph) as usize / 40).clamp(10, 28);
+                                    buf = akshar_types::sauvola_binarize_rgba(
+                                        &buf,
+                                        pw as usize,
+                                        ph as usize,
+                                        rad,
+                                        0.22,
+                                    );
+                                }
+                                if let Ok(out_img) =
+                                    web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                                        wasm_bindgen::Clamped(&buf),
+                                        pw,
+                                        ph,
+                                    )
+                                {
+                                    let _ = ctx.put_image_data(&out_img, 0.0, 0.0);
+                                }
+                            }
+                            let base_name = filename_sv.get_value();
+                            let stem = base_name
+                                .rsplit_once('.')
+                                .map(|(s, _)| s)
+                                .unwrap_or(base_name.as_str());
+                            let out_name = format!("{stem}.ocr-cleaned.jpg");
+                            type OcrBlobCb =
+                                Rc<RefCell<Option<Closure<dyn FnMut(wasm_bindgen::JsValue)>>>>;
+                            let slot: OcrBlobCb = Rc::new(RefCell::new(None));
+                            let slot_inner = slot.clone();
+                            let cb = Closure::wrap(Box::new(move |val: wasm_bindgen::JsValue| {
+                                let _ = slot_inner.borrow_mut().take();
+                                if let Ok(blob) = val.dyn_into::<web_sys::Blob>()
+                                    && let Ok(url) = Url::create_object_url_with_blob(&blob)
+                                    && let Some(doc) = web_sys::window().and_then(|w| w.document())
+                                    && let Ok(el) = doc.create_element("a")
+                                    && let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>()
+                                {
+                                    a.set_href(&url);
+                                    a.set_download(&out_name);
+                                    a.click();
+                                    let _ = Url::revoke_object_url(&url);
+                                    toast.set(Some(format!(
+                                        "Downloaded separate OCR derivative ({out_name}); original colors preserved."
+                                    )));
+                                }
+                            })
+                                as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+                            let res = out_canvas
+                                .to_blob_with_type(cb.as_ref().unchecked_ref(), "image/jpeg");
+                            *slot.borrow_mut() = Some(cb);
+                            if res.is_err() {
+                                let _ = slot.borrow_mut().take();
+                            }
+                        };
+                        view! {
+                            <Show when=move || opt_suppress_stamps.get() || opt_sauvola.get()>
+                                <div
+                                    class="row"
+                                    role="status"
+                                    data-testid="crop-ocr-preview-notice"
+                                    style="justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; padding: 0.45rem 0.65rem; border-radius: 7px; background: var(--amber-soft); border: 1px solid #f59e0b; color: #78350f; font-size: 0.78rem;"
+                                >
+                                    <span>
+                                        "OCR preview only — colored headings, dates, and stamps are kept intact in the imported original. Color-based filters cannot distinguish a red heading from a red seal in the same ink."
+                                    </span>
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        data-testid="crop-download-ocr-copy-btn"
+                                        aria-label="Download separate OCR-cleaned image copy"
+                                        on:click=on_download_ocr_copy
+                                    >
+                                        "Download OCR Copy"
+                                    </button>
+                                </div>
+                            </Show>
+                        }
+                    }
+                    #[cfg(not(feature = "image-preprocess"))]
+                    {
+                        None::<()>
+                    }
+                }
 
                 <div class="issue-canvas-stage crop-canvas-stage">
                     <Show when=move || load_error.get().is_some()>

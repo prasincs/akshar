@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+image-preprocess = ["akshar-types/image-preprocess", "akshar-pdf/image-preprocess"]
+
 [[bin]]
 name = "akshar"
 path = "src/main.rs"

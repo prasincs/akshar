@@ -224,4 +224,50 @@ mod tests {
         let decoded = image::load_from_memory(&rendered_png).unwrap();
         assert!(decoded.width() > 50 && decoded.height() > 50);
     }
+
+    #[test]
+    fn archival_pdf_roundtrip_preserves_red_heading_and_red_seal() {
+        let (w, h) = (320u32, 240u32);
+        let red_ink = Rgb([188u8, 48, 44]);
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            if (20..300).contains(&x) && (20..44).contains(&y) {
+                red_ink // red heading
+            } else if (20..300).contains(&x) && (72..92).contains(&y) {
+                Rgb([30u8, 30, 30]) // black body text
+            } else if (210..270).contains(&x) && (140..200).contains(&y) {
+                red_ink // red seal in the exact same ink
+            } else {
+                Rgb([232u8, 214, 178]) // parchment background
+            }
+        });
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 92)
+            .encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let (pdf_bytes, _crop) = image_to_single_page_pdf(&jpg, None, None, 0).unwrap();
+        let rendered_png = render_page_png(&pdf_bytes, 1, 72.0).unwrap();
+        let reopened = image::load_from_memory(&rendered_png).unwrap().to_rgb8();
+
+        let sample_norm = |nx: f32, ny: f32| -> Rgb<u8> {
+            let x = (nx * reopened.width() as f32) as u32;
+            let y = (ny * reopened.height() as f32) as u32;
+            *reopened.get_pixel(x.min(reopened.width() - 1), y.min(reopened.height() - 1))
+        };
+        let heading_px = sample_norm(0.5, 32.0 / h as f32);
+        let seal_px = sample_norm(240.0 / w as f32, 170.0 / h as f32);
+        let body_px = sample_norm(0.5, 82.0 / h as f32);
+
+        // Red heading and red seal stay strongly red (R >> G, B) on reopen
+        assert!(
+            heading_px[0] > 150 && heading_px[0] as i16 - heading_px[1] as i16 > 90,
+            "red heading vanished on reopen: {heading_px:?}"
+        );
+        assert!(
+            seal_px[0] > 150 && seal_px[0] as i16 - seal_px[1] as i16 > 90,
+            "red seal vanished on reopen: {seal_px:?}"
+        );
+        // Black body text stays dark
+        assert!(body_px[0] < 80 && body_px[1] < 80 && body_px[2] < 80);
+    }
 }
