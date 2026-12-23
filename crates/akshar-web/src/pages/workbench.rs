@@ -1661,6 +1661,7 @@ pub fn WorkbenchPage(
                                                     type="button"
                                                     class=move || if search_case.get() { "find-flag-btn active" } else { "find-flag-btn" }
                                                     data-testid="workbench-search-case"
+                                                    aria-label="Match Case"
                                                     title="Match Case"
                                                     aria-pressed=move || if search_case.get() { "true" } else { "false" }
                                                     on:click=move |_| {
@@ -1674,6 +1675,7 @@ pub fn WorkbenchPage(
                                                     type="button"
                                                     class=move || if search_word.get() { "find-flag-btn active" } else { "find-flag-btn" }
                                                     data-testid="workbench-search-word"
+                                                    aria-label="Whole Word"
                                                     title="Whole Word"
                                                     aria-pressed=move || if search_word.get() { "true" } else { "false" }
                                                     on:click=move |_| {
@@ -1687,6 +1689,7 @@ pub fn WorkbenchPage(
                                                     type="button"
                                                     class=move || if search_regex.get() { "find-flag-btn active" } else { "find-flag-btn" }
                                                     data-testid="workbench-search-regex"
+                                                    aria-label="Use Regular Expression"
                                                     title="Use Regular Expression"
                                                     aria-pressed=move || if search_regex.get() { "true" } else { "false" }
                                                     on:click=move |_| {
@@ -1704,6 +1707,7 @@ pub fn WorkbenchPage(
                                                     type="button"
                                                     class=move || if search_fuzzy.get() { "find-flag-btn find-flag-fuzzy fuzzy-active" } else { "find-flag-btn find-flag-fuzzy" }
                                                     data-testid="workbench-search-fuzzy"
+                                                    aria-label="Fuzzy Nepali and Romanized Search"
                                                     title="Fuzzy Nepali & Romanized Search"
                                                     aria-pressed=move || if search_fuzzy.get() { "true" } else { "false" }
                                                     on:click=move |_| {
