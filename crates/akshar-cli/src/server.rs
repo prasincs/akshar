@@ -7,6 +7,7 @@ use akshar_pdf::{
     export_unicode_pdf, extract_document_from_bytes, render_block_crop, render_block_crop_bounded,
     render_page_png,
 };
+use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
     AppConfigDto, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest, ArenaVoteResponse, BlockDto,
     DocumentDetail, DocumentSummary, DomainTag, DownloadLocalModelRequest, FetchModelsRequest,
@@ -792,16 +793,40 @@ async fn block_translate(
 struct SearchQuery {
     q: String,
     limit: Option<usize>,
+    #[serde(default)]
+    fuzzy: Option<bool>,
+    #[serde(default)]
+    regex: Option<bool>,
+    #[serde(default)]
+    case_sensitive: Option<bool>,
+    #[serde(default)]
+    whole_word: Option<bool>,
 }
 
 async fn search_blocks(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<SearchHitDto>>, (StatusCode, String)> {
+) -> Result<Json<Vec<SearchHitDto>>, Response> {
+    let opts = SearchOptions {
+        fuzzy: query.fuzzy.unwrap_or(false),
+        regex: query.regex.unwrap_or(false),
+        case_sensitive: query.case_sensitive.unwrap_or(false),
+        whole_word: query.whole_word.unwrap_or(false),
+    };
+    let Some(compiled) = CompiledSearchQuery::compile(&query.q, opts).map_err(|msg| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    })?
+    else {
+        return Ok(Json(Vec::new()));
+    };
     let hits = state
         .db
-        .search_fts(&query.q, query.limit.unwrap_or(40))
-        .map_err(internal_err)?;
+        .search_blocks_compiled(&query.q, &compiled, opts, query.limit.unwrap_or(40))
+        .map_err(|e| internal_err(e).into_response())?;
     Ok(Json(hits))
 }
 

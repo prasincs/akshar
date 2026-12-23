@@ -3,7 +3,7 @@ use akshar_pdf::{
     export_original_ttf_pdf, export_unicode_pdf, extract_document_from_bytes,
     render_block_crop_bounded,
 };
-use akshar_transcode::{fuzzy_match_block, unicode_to_preeti};
+use akshar_transcode::{CompiledSearchQuery, SearchOptions, unicode_to_preeti};
 use akshar_types::{
     ApiFormat, AppConfigDto, ArenaVoteRequest, ArenaVoteResponse, AvailableModelDto, BlockDto,
     DocumentDetail, DocumentSummary, DomainTag, DownloadLocalModelRequest, FetchModelsRequest,
@@ -1024,23 +1024,21 @@ pub async fn rollback_revision(block_id: &str, rev_id: &str) -> Result<BlockDto,
     .await
 }
 
-pub async fn search_fts(query: &str) -> Result<Vec<SearchHitDto>, String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+pub async fn search_blocks(
+    query: &str,
+    opts: SearchOptions,
+) -> Result<Vec<SearchHitDto>, String> {
+    let Some(compiled) = CompiledSearchQuery::compile(query, opts)? else {
         return Ok(Vec::new());
-    }
+    };
     let docs = load_all_document_details().await?;
     let mut scored: Vec<(f32, SearchHitDto)> = Vec::new();
     for doc in docs {
         for p in &doc.pages {
             for b in &p.blocks {
-                let combined = match &b.english_text {
-                    Some(en) if !en.trim().is_empty() => {
-                        format!("{} {}", b.current_unicode_text, en)
-                    }
-                    _ => b.current_unicode_text.clone(),
-                };
-                if let Some(m) = fuzzy_match_block(trimmed, &combined) {
+                if let Some(m) =
+                    compiled.match_block(&b.current_unicode_text, b.english_text.as_deref())
+                {
                     scored.push((
                         m.score,
                         SearchHitDto {

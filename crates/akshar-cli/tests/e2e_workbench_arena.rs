@@ -961,3 +961,137 @@ async fn e2e_font_provenance_api_distinguishes_kalimati_unicode_preeti_ascii_and
         .iter()
         .any(|b| b.current_unicode_text.contains("नेपाल सरकार")));
 }
+
+#[tokio::test]
+async fn api_search_supports_standard_exact_regex_flags_and_opt_in_fuzzy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::new(tmp.path().to_path_buf(), false, None).unwrap());
+    let app = build_router(state.clone());
+
+    let pdf_bytes = build_synthetic_pdf_with_preeti_and_english();
+    let summary = state
+        .ingest_pdf_bytes("search_flags.pdf", &pdf_bytes, DomainTag::Rajpatra, false)
+        .unwrap();
+    let detail = state.db.get_document_detail(&summary.id).unwrap().unwrap();
+    let block0_id = detail.pages[0].blocks[0].id.clone();
+
+    // Update block text to cover Devanagari numerals, mixed case Latin, and Devanagari prose
+    state
+        .db
+        .update_block(
+            &block0_id,
+            &UpdateBlockRequest {
+                current_unicode_text: "दफा ५९१ बमोजिम सम्झौता Nepal Rajpatra ५९२".to_string(),
+                english_text: None,
+                font_override: None,
+                reason: Some("search_test".to_string()),
+                mark_verified: None,
+                style: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Default exact mode: `591` matches `५९१`, while `samjhauta` returns 0 hits
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/search?q=591").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.iter().any(|h| h.block_id == block0_id));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=samjhauta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.is_empty());
+
+    // 2. Opt-in fuzzy=true matches Romanized `samjhauta` -> `सम्झौता`, but `593` never fuzzy-matches `५९१`/`५९२`
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=samjhauta&fuzzy=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.iter().any(|h| h.block_id == block0_id));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=593&fuzzy=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.is_empty());
+
+    // 3. Case-sensitive & whole_word flags
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=nepal&case_sensitive=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.is_empty());
+
+    // 4. Regex mode: valid regex returns 200; invalid regex returns HTTP 400 JSON error
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=591%7C%E0%A5%AB%E0%A5%AF%E0%A5%A7&regex=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<SearchHitDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(hits.iter().any(|h| h.block_id == block0_id));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=%5Bunclosed&regex=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(err_json.get("error").and_then(|v| v.as_str()).is_some());
+}

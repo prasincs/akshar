@@ -1,3 +1,4 @@
+use akshar_transcode::SearchOptions;
 use akshar_types::{
     AppConfigDto, ArenaVoteRequest, ArenaVoteResponse, BlockDto, DocumentDetail, DocumentSummary,
     DownloadLocalModelRequest, FetchModelsRequest, FetchModelsResponse, LlmActionResponse,
@@ -361,20 +362,46 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
     }
 }
 
-pub async fn search_fts(query: &str) -> Result<Vec<SearchHitDto>, String> {
+pub async fn search_blocks(
+    query: &str,
+    opts: SearchOptions,
+) -> Result<Vec<SearchHitDto>, String> {
     #[cfg(feature = "static-wasm")]
     {
-        crate::local_backend::search_fts(query).await
+        crate::local_backend::search_blocks(query, opts).await
     }
     #[cfg(not(feature = "static-wasm"))]
     {
         let encoded = js_sys::encode_uri_component(query);
-        let resp = Request::get(&format!("/api/search?q={encoded}"))
+        let mut url = format!("/api/search?q={encoded}");
+        if opts.fuzzy {
+            url.push_str("&fuzzy=true");
+        }
+        if opts.regex {
+            url.push_str("&regex=true");
+        }
+        if opts.case_sensitive {
+            url.push_str("&case_sensitive=true");
+        }
+        if opts.whole_word {
+            url.push_str("&whole_word=true");
+        }
+        let resp = Request::get(&url)
             .send()
             .await
             .map_err(|e| e.to_string())?;
         if !resp.ok() {
-            return Err(format!("HTTP {}", resp.status()));
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(msg) = val.get("error").and_then(|v| v.as_str())
+            {
+                return Err(msg.to_string());
+            }
+            if !body.trim().is_empty() {
+                return Err(body);
+            }
+            return Err(format!("HTTP {status}"));
         }
         resp.json::<Vec<SearchHitDto>>()
             .await

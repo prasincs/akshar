@@ -1,5 +1,6 @@
 use akshar_llm::LlmConfig;
 use akshar_pdf::ExtractedDocument;
+use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
     ApiFormat, ArenaCandidateChoice, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest,
     ArenaVoteResponse, BBox, BlockDto, BlockStyle, BsDateMention, DocumentDetail, DocumentSummary,
@@ -11,7 +12,6 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -750,23 +750,49 @@ impl Database {
         )
     }
 
-    pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHitDto>> {
+    pub fn search_blocks(
+        &self,
+        query: &str,
+        limit: usize,
+        opts: SearchOptions,
+    ) -> Result<Vec<SearchHitDto>> {
+        let Some(compiled) = CompiledSearchQuery::compile(query, opts)
+            .map_err(|msg| anyhow!("invalid search query: {msg}"))?
+        else {
+            return Ok(Vec::new());
+        };
+        self.search_blocks_compiled(query, &compiled, opts, limit)
+    }
+
+    pub fn search_blocks_compiled(
+        &self,
+        query: &str,
+        compiled: &CompiledSearchQuery,
+        opts: SearchOptions,
+        limit: usize,
+    ) -> Result<Vec<SearchHitDto>> {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        // Build multi-word AND query over normalized tokens (Devanagari matras preserved as tokenchars,
-        // Devanagari digits folded to ASCII) rather than forcing an exact-adjacency phrase.
-        let norm_query = normalize_search_text(trimmed);
-        let tokens: Vec<String> = norm_query
-            .split_whitespace()
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
-            .collect();
-        let fts_query = if tokens.is_empty() {
-            format!("\"{}\"", trimmed.replace('"', "\"\""))
+
+        // Skip FTS5 shortcut whenever regex, case-sensitivity, or whole-word semantics are requested
+        // so flag behavior is 100% faithful across all blocks.
+        let use_fts_shortcut = !opts.regex && !opts.case_sensitive && !opts.whole_word;
+        let fts_query = if use_fts_shortcut {
+            let norm_query = normalize_search_text(trimmed);
+            let tokens: Vec<String> = norm_query
+                .split_whitespace()
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+                .collect();
+            if tokens.is_empty() {
+                None
+            } else {
+                Some(tokens.join(" AND "))
+            }
         } else {
-            tokens.join(" AND ")
+            None
         };
 
         struct RawSearchCandidate {
@@ -782,18 +808,19 @@ impl Database {
 
         let (mut rows, mut seen, candidates) = {
             let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare(
-                "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
-                 FROM blocks_fts_v2 f
-                 JOIN blocks b ON b.id = f.block_id
-                 JOIN pages p ON p.id = b.page_id
-                 JOIN documents d ON d.id = p.document_id
-                 WHERE blocks_fts_v2 MATCH ?1
-                 ORDER BY bm25(blocks_fts_v2, 8.0, 5.0, 4.0)
-                 LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(params![fts_query, limit as i64], |r| {
+            let mut rows = Vec::new();
+            if let Some(ref fts_q) = fts_query {
+                let mut stmt = conn.prepare(
+                    "SELECT d.id, d.filename, d.domain_tag, p.page_number, b.id, b.current_unicode_text, b.english_text, b.bbox_json
+                     FROM blocks_fts_v2 f
+                     JOIN blocks b ON b.id = f.block_id
+                     JOIN pages p ON p.id = b.page_id
+                     JOIN documents d ON d.id = p.document_id
+                     WHERE blocks_fts_v2 MATCH ?1
+                     ORDER BY bm25(blocks_fts_v2, 8.0, 5.0, 4.0)
+                     LIMIT ?2",
+                )?;
+                if let Ok(mapped) = stmt.query_map(params![fts_q, (limit * 2) as i64], |r| {
                     let bbox_json: String = r.get(7)?;
                     let bbox = serde_json::from_str::<BBox>(&bbox_json).ok();
                     Ok(SearchHitDto {
@@ -806,14 +833,26 @@ impl Database {
                         snippet_english: r.get(6)?,
                         bbox,
                     })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                }) {
+                    for hit in mapped.flatten() {
+                        if compiled
+                            .match_block(&hit.snippet_nepali, hit.snippet_english.as_deref())
+                            .is_some()
+                        {
+                            rows.push(hit);
+                            if rows.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             if rows.len() >= limit {
                 return Ok(rows);
             }
 
-            // Read raw candidate rows and release Mutex<Connection> BEFORE CPU-heavy fuzzy scoring
+            // Read raw candidate rows and release Mutex<Connection> BEFORE scoring
             // and deferred bbox_json parsing!
             let seen: HashSet<String> = rows.iter().map(|h| h.block_id.clone()).collect();
             let mut stmt2 = conn.prepare(
@@ -844,20 +883,14 @@ impl Database {
             (rows, seen, candidates)
         };
 
-        // Supplement with Romanized + Devanagari orthographic & phonetic fuzzy search
-        // (catches `samjhauta` -> `सम्झौता`, `bikri` <-> `विक्रि`, `karyalaya` -> `कार्यालय`, typos)
         let mut scored: Vec<(f32, RawSearchCandidate)> = Vec::new();
         for cand in candidates {
             if seen.contains(&cand.block_id) {
                 continue;
             }
-            let combined: Cow<'_, str> = match &cand.snippet_english {
-                Some(en) if !en.trim().is_empty() => {
-                    Cow::Owned(format!("{} {}", cand.snippet_nepali, en))
-                }
-                _ => Cow::Borrowed(&cand.snippet_nepali),
-            };
-            if let Some(m) = akshar_transcode::fuzzy_match_block(trimmed, &combined) {
+            if let Some(m) =
+                compiled.match_block(&cand.snippet_nepali, cand.snippet_english.as_deref())
+            {
                 seen.insert(cand.block_id.clone());
                 scored.push((m.score, cand));
             }
@@ -1633,11 +1666,122 @@ mod tests {
         let updated_list = db.list_documents(Some("rajpatra")).unwrap();
         assert_eq!(updated_list[0].verified_blocks, 1);
 
-        // Romanized fuzzy search (falls back past FTS5, runs outside mutex, parses bbox only for hits)
-        let hits = db.search_fts("samjhauta", 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].block_id, *blk0_id);
-        assert!(hits[0].bbox.is_some());
+        // Default Exact mode does NOT fuzzy-match Romanized `samjhauta` -> `सम्झौता`
+        let exact_hits = db
+            .search_blocks("samjhauta", 10, SearchOptions::default())
+            .unwrap();
+        assert!(exact_hits.is_empty());
+
+        // Opt-in Fuzzy search matches Romanized `samjhauta` -> `सम्झौता` (runs outside mutex, parses bbox only for hits)
+        let fuzzy_hits = db
+            .search_blocks(
+                "samjhauta",
+                10,
+                SearchOptions {
+                    fuzzy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fuzzy_hits.len(), 1);
+        assert_eq!(fuzzy_hits[0].block_id, *blk0_id);
+        assert!(fuzzy_hits[0].bbox.is_some());
+    }
+
+    #[test]
+    fn search_blocks_numeric_exact_regex_case_and_whole_word() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("search.sqlite")).unwrap();
+
+        let ext = ExtractedDocument {
+            page_count: 1,
+            pages: vec![ExtractedPage {
+                page_number: 1,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                extraction_mode: "native_spans".to_string(),
+                font_audit: Vec::new(),
+                raw_spans: Vec::new(),
+                blocks: vec![
+                    sample_block(0, "Preeti", "दफा ५९१ बमोजिम Nepal Rajpatra"),
+                    sample_block(1, "Preeti", "दफा ५९२ तथा १५९१ र ९१"),
+                    sample_block(2, "Preeti", "Section 591 and nepal rajpatra"),
+                    sample_block(3, "Preeti", "नेपालको संविधान २०८२"),
+                ],
+            }],
+            bs_dates: Vec::new(),
+        };
+        let doc = db
+            .insert_extracted_document("statute.pdf", "sha-s", DomainTag::Rajpatra, false, "/tmp/s.pdf", &ext)
+            .unwrap();
+        let blocks = db.get_document_detail(&doc.id).unwrap().unwrap().pages[0].blocks.clone();
+
+        // Exact numeric search finds ASCII 591, Devanagari ५९१, and substring १५९१ — NEVER ५९२ or ९१
+        let hits_591 = db
+            .search_blocks("591", 10, SearchOptions::default())
+            .unwrap();
+        let ids_591: HashSet<&str> = hits_591.iter().map(|h| h.block_id.as_str()).collect();
+        assert!(ids_591.contains(blocks[0].id.as_str()));
+        assert!(ids_591.contains(blocks[1].id.as_str())); // contains १५९१
+        assert!(ids_591.contains(blocks[2].id.as_str()));
+        assert!(!ids_591.contains(blocks[3].id.as_str()));
+
+        // Whole-word numeric search skips FTS5 and excludes १५९१!
+        let hits_591_ww = db
+            .search_blocks(
+                "591",
+                10,
+                SearchOptions {
+                    whole_word: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ids_591_ww: HashSet<&str> = hits_591_ww.iter().map(|h| h.block_id.as_str()).collect();
+        assert_eq!(ids_591_ww.len(), 2);
+        assert!(ids_591_ww.contains(blocks[0].id.as_str()));
+        assert!(ids_591_ww.contains(blocks[2].id.as_str()));
+        assert!(!ids_591_ww.contains(blocks[1].id.as_str()));
+
+        // Case-sensitive search skips FTS5 and distinguishes `Nepal` vs `nepal`
+        let hits_cs = db
+            .search_blocks(
+                "Nepal",
+                10,
+                SearchOptions {
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits_cs.len(), 1);
+        assert_eq!(hits_cs[0].block_id, blocks[0].id);
+
+        // Regex search skips FTS5 and supports Devanagari classes + alternation
+        let hits_re = db
+            .search_blocks(
+                r"दफा\s+[०-९0-9]+",
+                10,
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits_re.len(), 2);
+
+        // Invalid regex returns Err cleanly
+        assert!(
+            db.search_blocks(
+                "[unclosed",
+                10,
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

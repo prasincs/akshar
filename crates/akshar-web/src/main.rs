@@ -1432,7 +1432,7 @@ fn App() -> impl IntoView {
                                     <div class="shortcut-row"><span><span class="kbd">"[N]h"</span>" / "<span class="kbd">"[N]l"</span></span><span>"Prev / next N pages (e.g. 3h, 5l, also ◀/▶, [/])"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">"[N]H"</span>" / "<span class="kbd">"[N]L"</span></span><span>"First / last page, or jump to page N (e.g. 15L)"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">":"</span></span><span>"Jump to page number"</span></div>
-                                    <div class="shortcut-row"><span><span class="kbd">"/"</span>" · "<span class="kbd">"[N]n"</span>" / "<span class="kbd">"[N]N"</span></span><span>"Search · jump N matches forward / back"</span></div>
+                                    <div class="shortcut-row"><span><span class="kbd">"/"</span>" / "<span class="kbd">"⌘F"</span>" · "<span class="kbd">"[N]n"</span>" / "<span class="kbd">"[N]N"</span></span><span>"Find (Exact / Regex / ≈ Fuzzy) · jump N hits forward / back"</span></div>
                                     <div class="shortcut-row"><span><span class="kbd">"[N]+"</span>" / "<span class="kbd">"[N]-"</span>" / "<span class="kbd">"z"</span></span><span>"Zoom PDF in / out (N steps) / reset 100%"</span></div>
                                 </div>
                             </div>

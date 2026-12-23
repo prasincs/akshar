@@ -5,11 +5,27 @@
 //! - Bounded Levenshtein typo tolerance (`samjuta` -> `सम्झौता`, `aprtment` -> `अपार्टमेन्ट`)
 
 use crate::romanized_to_devanagari;
+use std::borrow::Cow;
 
-/// Match quality tier returned by `fuzzy_match_block` and `CompiledFuzzyQuery::match_block`.
+/// Configuration flags for standard Find, Regex, and opt-in Fuzzy Nepali/Romanized search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchOptions {
+    #[serde(default)]
+    pub fuzzy: bool,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+}
+
+/// Match quality tier returned by `fuzzy_match_block`, `CompiledFuzzyQuery::match_block`,
+/// and `CompiledSearchQuery::match_block`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuzzyMatchKind {
     Exact,
+    Regex,
     Orthographic,
     RomanizedPhonetic,
     FuzzyEdit,
@@ -19,6 +35,7 @@ impl FuzzyMatchKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Exact => "Exact",
+            Self::Regex => "Regex",
             Self::Orthographic => "Nepali",
             Self::RomanizedPhonetic => "Romanized",
             Self::FuzzyEdit => "Fuzzy",
@@ -36,9 +53,42 @@ pub struct FuzzyMatch {
 /// transliteration, and phonetic skeletonization once per search across all candidate blocks.
 #[derive(Debug, Clone)]
 pub struct CompiledFuzzyQuery {
+    full_raw: String,
     full_lower: String,
     full_lower_kind: LowerNeedleKind,
     tokens: Vec<CompiledQueryToken>,
+}
+
+/// Precompiled query supporting Standard Exact Find (with exact ASCII <-> Devanagari numeral
+/// equivalence), Rust Regular Expressions (`regex = true`), and opt-in Fuzzy Nepali/Romanized
+/// search (`fuzzy = true`).
+#[derive(Debug, Clone)]
+pub struct CompiledSearchQuery {
+    kind: CompiledSearchKind,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledSearchKind {
+    Regex {
+        regex: regex::Regex,
+    },
+    Exact {
+        raw: String,
+        lower: String,
+        lower_kind: LowerNeedleKind,
+        case_sensitive: bool,
+        whole_word: bool,
+        has_digit: bool,
+        needle_has_dev_digit: bool,
+        digit_norm_raw: String,
+        digit_norm_lower: String,
+        digit_norm_lower_kind: LowerNeedleKind,
+    },
+    Fuzzy {
+        compiled: CompiledFuzzyQuery,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +103,10 @@ enum LowerNeedleKind {
 
 #[derive(Debug, Clone)]
 struct CompiledQueryToken {
+    raw: String,
     lower: String,
     lower_kind: LowerNeedleKind,
+    is_numeric: bool,
     folded: String,
     folded_chars: Vec<char>,
     folded_is_ascii: bool,
@@ -64,6 +116,107 @@ struct CompiledQueryToken {
     rom_dev_fold: Option<String>,
     skel: String, // guaranteed pure ASCII
     skel_mask: u64,
+}
+
+#[inline]
+fn is_digit_char(c: char) -> bool {
+    c.is_ascii_digit() || ('०'..='९').contains(&c)
+}
+
+/// Returns `true` when `tok` contains at least one ASCII (`0-9`) or Devanagari (`०-९`) digit,
+/// and all remaining characters are digits or numeric separators (`. , - / % ।`).
+#[inline]
+fn is_numeric_like_token(tok: &str) -> bool {
+    let mut has_digit = false;
+    for c in tok.chars() {
+        if is_digit_char(c) {
+            has_digit = true;
+        } else if !matches!(c, '.' | ',' | '-' | '/' | '%' | '।') {
+            return false;
+        }
+    }
+    has_digit
+}
+
+/// Returns `true` for Unicode alphanumeric characters and Devanagari combining marks
+/// (matras, halant, chandrabindu, anusvara, visarga, nukta, ZWJ/ZWNJ) so whole-word checks
+/// never split inside a Devanagari akshar/word.
+#[inline]
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '\u{0900}'..='\u{0903}'
+                | '\u{093A}'..='\u{094F}'
+                | '\u{0951}'..='\u{0957}'
+                | '\u{0962}'..='\u{0963}'
+                | '\u{200C}'
+                | '\u{200D}'
+        )
+}
+
+#[inline]
+fn is_whole_word_boundary(
+    haystack: &str,
+    start: usize,
+    end: usize,
+    needle_starts_word: bool,
+    needle_ends_word: bool,
+) -> bool {
+    if needle_starts_word
+        && start > 0
+        && let Some(prev) = haystack[..start].chars().next_back()
+        && is_word_char(prev)
+    {
+        return false;
+    }
+    if needle_ends_word
+        && end < haystack.len()
+        && let Some(next) = haystack[end..].chars().next()
+        && is_word_char(next)
+    {
+        return false;
+    }
+    true
+}
+
+/// Normalize Devanagari numerals (`०-९`) to ASCII (`0-9`) while keeping all other characters
+/// untouched, returning `Cow::Borrowed` with zero allocations when no Devanagari digits exist.
+fn normalize_digits_ascii_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut first_dev_digit = None;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0xE0 && bytes[i + 1] == 0xA5 && (0xA6..=0xAF).contains(&bytes[i + 2]) {
+            first_dev_digit = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(first) = first_dev_digit else {
+        return Cow::Borrowed(input);
+    };
+
+    let mut out = String::with_capacity(input.len());
+    out.push_str(&input[..first]);
+    let mut pos = first;
+    let mut copy_start = first;
+    while pos + 2 < bytes.len() {
+        if bytes[pos] == 0xE0 && bytes[pos + 1] == 0xA5 && (0xA6..=0xAF).contains(&bytes[pos + 2]) {
+            if copy_start < pos {
+                out.push_str(&input[copy_start..pos]);
+            }
+            out.push((b'0' + (bytes[pos + 2] - 0xA6)) as char);
+            pos += 3;
+            copy_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if copy_start < bytes.len() {
+        out.push_str(&input[copy_start..]);
+    }
+    Cow::Owned(out)
 }
 
 #[inline]
@@ -148,11 +301,253 @@ fn contains_ascii_ci(haystack: &str, lower_needle: &str) -> bool {
 }
 
 #[inline]
+fn contains_ascii_ci_word(haystack: &str, lower_needle: &str) -> bool {
+    let n = lower_needle.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let starts_word = is_word_char(n[0] as char);
+    let ends_word = is_word_char(n[n.len() - 1] as char);
+    let first_lo = n[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = h.len() - n.len() + 1;
+    let mut start = 0usize;
+
+    if first_lo != first_hi {
+        while start < limit {
+            let Some(off) = memchr::memchr2(first_lo, first_hi, &h[start..limit]) else {
+                return false;
+            };
+            let pos = start + off;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n)
+                && is_whole_word_boundary(haystack, pos, pos + n.len(), starts_word, ends_word)
+            {
+                return true;
+            }
+            start = pos + 1;
+        }
+    } else {
+        while start < limit {
+            let Some(off) = memchr::memchr(first_lo, &h[start..limit]) else {
+                return false;
+            };
+            let pos = start + off;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n)
+                && is_whole_word_boundary(haystack, pos, pos + n.len(), starts_word, ends_word)
+            {
+                return true;
+            }
+            start = pos + 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn contains_exact_cs_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let starts_word = needle.chars().next().is_some_and(is_word_char);
+    let ends_word = needle.chars().next_back().is_some_and(is_word_char);
+    let mut offset = 0usize;
+    while offset <= haystack.len() - needle.len() {
+        let Some(rel) = haystack[offset..].find(needle) else {
+            return false;
+        };
+        let start = offset + rel;
+        let end = start + needle.len();
+        if is_whole_word_boundary(haystack, start, end, starts_word, ends_word) {
+            return true;
+        }
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+#[inline]
 fn contains_lower_needle(haystack: &str, lower_needle: &str, kind: LowerNeedleKind) -> bool {
     match kind {
         LowerNeedleKind::Ascii => contains_ascii_ci(haystack, lower_needle),
         LowerNeedleKind::UncasedUnicode => haystack.contains(lower_needle),
         LowerNeedleKind::CasedUnicode => haystack.to_lowercase().contains(lower_needle),
+    }
+}
+
+#[inline]
+fn contains_literal(
+    haystack: &str,
+    raw_needle: &str,
+    lower_needle: &str,
+    lower_kind: LowerNeedleKind,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> bool {
+    if !whole_word {
+        if case_sensitive {
+            haystack.contains(raw_needle)
+        } else {
+            contains_lower_needle(haystack, lower_needle, lower_kind)
+        }
+    } else if case_sensitive {
+        contains_exact_cs_word(haystack, raw_needle)
+    } else {
+        match lower_kind {
+            LowerNeedleKind::Ascii => contains_ascii_ci_word(haystack, lower_needle),
+            LowerNeedleKind::UncasedUnicode => contains_exact_cs_word(haystack, lower_needle),
+            LowerNeedleKind::CasedUnicode => {
+                let h_lower = haystack.to_lowercase();
+                contains_exact_cs_word(&h_lower, lower_needle)
+            }
+        }
+    }
+}
+
+impl CompiledSearchQuery {
+    /// Compile a user search query with explicit `SearchOptions` once before scanning blocks.
+    /// Returns `Ok(None)` if `query` is empty or whitespace-only, or `Err(msg)` on invalid regex.
+    pub fn compile(query: &str, opts: SearchOptions) -> Result<Option<Self>, String> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        if opts.regex {
+            let pattern = if opts.whole_word {
+                format!(r"\b(?:{query})\b")
+            } else {
+                query.to_string()
+            };
+            let regex = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(!opts.case_sensitive)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(Self {
+                kind: CompiledSearchKind::Regex { regex },
+            }));
+        }
+
+        if opts.fuzzy {
+            let Some(compiled) = CompiledFuzzyQuery::new(query) else {
+                return Ok(None);
+            };
+            return Ok(Some(Self {
+                kind: CompiledSearchKind::Fuzzy {
+                    compiled,
+                    case_sensitive: opts.case_sensitive,
+                    whole_word: opts.whole_word,
+                },
+            }));
+        }
+
+        let raw = query.trim().to_string();
+        let lower = raw.to_lowercase();
+        let lower_kind = classify_lower_needle(&lower);
+        let has_digit = raw.chars().any(is_digit_char);
+        let needle_has_dev_digit = raw.chars().any(|c| ('०'..='९').contains(&c));
+        let (digit_norm_raw, digit_norm_lower, digit_norm_lower_kind) = if has_digit {
+            let d_raw = normalize_digits_ascii_cow(&raw).into_owned();
+            let d_lower = d_raw.to_lowercase();
+            let d_kind = classify_lower_needle(&d_lower);
+            (d_raw, d_lower, d_kind)
+        } else {
+            (String::new(), String::new(), LowerNeedleKind::Ascii)
+        };
+
+        Ok(Some(Self {
+            kind: CompiledSearchKind::Exact {
+                raw,
+                lower,
+                lower_kind,
+                case_sensitive: opts.case_sensitive,
+                whole_word: opts.whole_word,
+                has_digit,
+                needle_has_dev_digit,
+                digit_norm_raw,
+                digit_norm_lower,
+                digit_norm_lower_kind,
+            },
+        }))
+    }
+
+    /// Evaluate this precompiled query against a block's Nepali text and optional English text.
+    pub fn match_block(&self, nepali: &str, english: Option<&str>) -> Option<FuzzyMatch> {
+        let en = english.filter(|e| !e.trim().is_empty());
+        if nepali.trim().is_empty() && en.is_none() {
+            return None;
+        }
+
+        match &self.kind {
+            CompiledSearchKind::Regex { regex } => {
+                if regex.is_match(nepali) || en.is_some_and(|e| regex.is_match(e)) {
+                    Some(FuzzyMatch {
+                        score: 1.0,
+                        kind: FuzzyMatchKind::Regex,
+                    })
+                } else {
+                    None
+                }
+            }
+            CompiledSearchKind::Exact {
+                raw,
+                lower,
+                lower_kind,
+                case_sensitive,
+                whole_word,
+                has_digit,
+                needle_has_dev_digit,
+                digit_norm_raw,
+                digit_norm_lower,
+                digit_norm_lower_kind,
+            } => {
+                if contains_literal(nepali, raw, lower, *lower_kind, *case_sensitive, *whole_word)
+                    || en.is_some_and(|e| {
+                        contains_literal(e, raw, lower, *lower_kind, *case_sensitive, *whole_word)
+                    })
+                {
+                    return Some(FuzzyMatch {
+                        score: 1.0,
+                        kind: FuzzyMatchKind::Exact,
+                    });
+                }
+
+                if *has_digit {
+                    let check_digit_norm = |text: &str| {
+                        let norm = normalize_digits_ascii_cow(text);
+                        if !*needle_has_dev_digit && matches!(norm, Cow::Borrowed(_)) {
+                            return false;
+                        }
+                        contains_literal(
+                            &norm,
+                            digit_norm_raw,
+                            digit_norm_lower,
+                            *digit_norm_lower_kind,
+                            *case_sensitive,
+                            *whole_word,
+                        )
+                    };
+                    if check_digit_norm(nepali) || en.is_some_and(check_digit_norm) {
+                        return Some(FuzzyMatch {
+                            score: 0.98,
+                            kind: FuzzyMatchKind::Exact,
+                        });
+                    }
+                }
+                None
+            }
+            CompiledSearchKind::Fuzzy {
+                compiled,
+                case_sensitive,
+                whole_word,
+            } => compiled.match_block_with_options(nepali, en, *case_sensitive, *whole_word),
+        }
     }
 }
 
@@ -164,14 +559,17 @@ impl CompiledFuzzyQuery {
         if q_trim.is_empty() {
             return None;
         }
+        let full_raw = q_trim.to_string();
         let full_lower = q_trim.to_lowercase();
         let full_lower_kind = classify_lower_needle(&full_lower);
 
         let tokens = q_trim
             .split_whitespace()
             .map(|qtok| {
+                let raw = qtok.to_string();
                 let lower = qtok.to_lowercase();
                 let lower_kind = classify_lower_needle(&lower);
+                let is_numeric = is_numeric_like_token(qtok);
                 let folded = nepali_orthographic_fold(qtok);
                 let folded_chars: Vec<char> = folded.chars().collect();
                 let folded_is_ascii = folded.is_ascii();
@@ -197,8 +595,10 @@ impl CompiledFuzzyQuery {
                 let skel_mask = skel_byte_mask(skel.as_bytes());
 
                 CompiledQueryToken {
+                    raw,
                     lower,
                     lower_kind,
+                    is_numeric,
                     folded,
                     folded_chars,
                     folded_is_ascii,
@@ -213,6 +613,7 @@ impl CompiledFuzzyQuery {
             .collect();
 
         Some(Self {
+            full_raw,
             full_lower,
             full_lower_kind,
             tokens,
@@ -222,15 +623,39 @@ impl CompiledFuzzyQuery {
     /// Score this precompiled query against a block's Nepali text and optional English text.
     /// Returns `None` if any query token fails to match, or `Some(FuzzyMatch)` with relevance `0.0..=1.0`.
     pub fn match_block(&self, nepali: &str, english: Option<&str>) -> Option<FuzzyMatch> {
+        self.match_block_with_options(nepali, english, false, false)
+    }
+
+    fn match_block_with_options(
+        &self,
+        nepali: &str,
+        english: Option<&str>,
+        case_sensitive: bool,
+        whole_word: bool,
+    ) -> Option<FuzzyMatch> {
         let en = english.filter(|e| !e.trim().is_empty());
         if nepali.trim().is_empty() && en.is_none() {
             return None;
         }
 
-        // Fast path: full-query exact case-insensitive substring match (zero heap allocations).
-        if contains_lower_needle(nepali, &self.full_lower, self.full_lower_kind)
-            || en.is_some_and(|e| contains_lower_needle(e, &self.full_lower, self.full_lower_kind))
-        {
+        // Fast path: full-query exact substring match (zero heap allocations).
+        if contains_literal(
+            nepali,
+            &self.full_raw,
+            &self.full_lower,
+            self.full_lower_kind,
+            case_sensitive,
+            whole_word,
+        ) || en.is_some_and(|e| {
+            contains_literal(
+                e,
+                &self.full_raw,
+                &self.full_lower,
+                self.full_lower_kind,
+                case_sensitive,
+                whole_word,
+            )
+        }) {
             return Some(FuzzyMatch {
                 score: 1.0,
                 kind: FuzzyMatchKind::Exact,
@@ -248,10 +673,25 @@ impl CompiledFuzzyQuery {
 
         let single_token = self.tokens.len() == 1;
         for qtok in &self.tokens {
-            // 1. Exact token substring (skip when single-token since Step 0 already checked `full_lower`)
+            // 1. Exact token substring (skip when single-token since Step 0 already checked `full`)
             if !single_token
-                && (contains_lower_needle(nepali, &qtok.lower, qtok.lower_kind)
-                    || en.is_some_and(|e| contains_lower_needle(e, &qtok.lower, qtok.lower_kind)))
+                && (contains_literal(
+                    nepali,
+                    &qtok.raw,
+                    &qtok.lower,
+                    qtok.lower_kind,
+                    case_sensitive,
+                    whole_word,
+                ) || en.is_some_and(|e| {
+                    contains_literal(
+                        e,
+                        &qtok.raw,
+                        &qtok.lower,
+                        qtok.lower_kind,
+                        case_sensitive,
+                        whole_word,
+                    )
+                }))
             {
                 total_score += 1.0;
                 continue;
@@ -266,22 +706,40 @@ impl CompiledFuzzyQuery {
             });
 
             // 2. Nepali orthographic fold substring (`बिक्री` <-> `विक्रि`, `२०८१` <-> `2081`)
-            if !qtok.folded.is_empty()
-                && (nf.contains(&qtok.folded) || ef.is_some_and(|f| f.contains(&qtok.folded)))
-            {
-                total_score += 0.94;
-                worst_kind = worse_kind(worst_kind, FuzzyMatchKind::Orthographic);
-                continue;
+            if !qtok.folded.is_empty() {
+                let matched_fold = if whole_word {
+                    contains_exact_cs_word(nf, &qtok.folded)
+                        || ef.is_some_and(|f| contains_exact_cs_word(f, &qtok.folded))
+                } else {
+                    nf.contains(&qtok.folded) || ef.is_some_and(|f| f.contains(&qtok.folded))
+                };
+                if matched_fold {
+                    total_score += 0.94;
+                    worst_kind = worse_kind(worst_kind, FuzzyMatchKind::Orthographic);
+                    continue;
+                }
+            }
+
+            // Numeric-only tokens (`591`, `५९१`, `6811.40.00`, `2081/04/15`) MUST stay exact across
+            // ASCII/Devanagari digit scripts and NEVER fall through to phonetic skeleton or Levenshtein.
+            if qtok.is_numeric {
+                return None;
             }
 
             // 3. Romanized -> Devanagari orthographic fold substring (`nepaal` -> `नेपाल`)
-            if let Some(ref rom_dev_fold) = qtok.rom_dev_fold
-                && (nf.contains(rom_dev_fold.as_str())
-                    || ef.is_some_and(|f| f.contains(rom_dev_fold.as_str())))
-            {
-                total_score += 0.92;
-                worst_kind = worse_kind(worst_kind, FuzzyMatchKind::RomanizedPhonetic);
-                continue;
+            if let Some(ref rom_dev_fold) = qtok.rom_dev_fold {
+                let matched_rom = if whole_word {
+                    contains_exact_cs_word(nf, rom_dev_fold.as_str())
+                        || ef.is_some_and(|f| contains_exact_cs_word(f, rom_dev_fold.as_str()))
+                } else {
+                    nf.contains(rom_dev_fold.as_str())
+                        || ef.is_some_and(|f| f.contains(rom_dev_fold.as_str()))
+                };
+                if matched_rom {
+                    total_score += 0.92;
+                    worst_kind = worse_kind(worst_kind, FuzzyMatchKind::RomanizedPhonetic);
+                    continue;
+                }
             }
 
             // Lazily materialize phonetic skeleton for steps 4 & 5
@@ -292,9 +750,12 @@ impl CompiledFuzzyQuery {
             // `skel` is guaranteed pure ASCII so byte length == char length.
             let q_skel_len = qtok.skel.len();
             if q_skel_len >= 2 {
-                // Require word-prefix or exact skeleton word match for 2-char skeletons to prevent noise;
-                // allow any substring match for 3+ char skeletons.
-                let matched_skel = if q_skel_len == 2 {
+                // Require exact skeleton word match when `whole_word`, word-prefix for 2-char
+                // skeletons, or substring for 3+ char skeletons.
+                let matched_skel = if whole_word {
+                    ns.split_whitespace().any(|w| w == qtok.skel)
+                        || es.is_some_and(|s| s.split_whitespace().any(|w| w == qtok.skel))
+                } else if q_skel_len == 2 {
                     ns.split_whitespace().any(|w| w.starts_with(&qtok.skel))
                         || es.is_some_and(|s| s.split_whitespace().any(|w| w.starts_with(&qtok.skel)))
                 } else {
@@ -321,9 +782,23 @@ impl CompiledFuzzyQuery {
             if best_fuzzy.is_none() && q_skel_len >= 3 {
                 let max_d = if q_skel_len >= 6 { 2 } else { 1 };
                 let q_skel_bytes = qtok.skel.as_bytes();
-                check_skel_fuzzy(ns, q_skel_bytes, qtok.skel_mask, max_d, &mut best_fuzzy);
+                check_skel_fuzzy(
+                    ns,
+                    q_skel_bytes,
+                    qtok.skel_mask,
+                    max_d,
+                    whole_word,
+                    &mut best_fuzzy,
+                );
                 if let Some(s) = es {
-                    check_skel_fuzzy(s, q_skel_bytes, qtok.skel_mask, max_d, &mut best_fuzzy);
+                    check_skel_fuzzy(
+                        s,
+                        q_skel_bytes,
+                        qtok.skel_mask,
+                        max_d,
+                        whole_word,
+                        &mut best_fuzzy,
+                    );
                 }
             }
 
@@ -399,13 +874,14 @@ fn check_skel_fuzzy(
     q_skel_bytes: &[u8],
     q_skel_mask: u64,
     max_d: usize,
+    whole_word: bool,
     best_fuzzy: &mut Option<f32>,
 ) {
     let q_len = q_skel_bytes.len();
     for w in skel_text.split_whitespace() {
         let wb = w.as_bytes();
-        // Also allow prefix comparison for compound Nepali words (e.g. `समझौतापत्रमा`)
-        let candidate = if wb.len() > q_len + max_d {
+        // Also allow prefix comparison for compound Nepali words (e.g. `समझौतापत्रमा`) unless whole_word
+        let candidate = if !whole_word && wb.len() > q_len + max_d {
             &wb[..q_len]
         } else {
             wb
@@ -844,7 +1320,7 @@ pub fn fuzzy_match_block(query: &str, text: &str) -> Option<FuzzyMatch> {
 
 fn worse_kind(a: FuzzyMatchKind, b: FuzzyMatchKind) -> FuzzyMatchKind {
     let rank = |k| match k {
-        FuzzyMatchKind::Exact => 0,
+        FuzzyMatchKind::Exact | FuzzyMatchKind::Regex => 0,
         FuzzyMatchKind::Orthographic => 1,
         FuzzyMatchKind::RomanizedPhonetic => 2,
         FuzzyMatchKind::FuzzyEdit => 3,
@@ -901,5 +1377,191 @@ mod tests {
         assert_eq!(phonetic_skeleton("सम्झौता-पत्र २०८१"), "smjt ptr 2081");
         assert_eq!(phonetic_skeleton("samman, kshatriya! gyaan"), "smn kstry gn");
         assert_eq!(phonetic_skeleton("क्षत्रिय ज्ञान"), "kstry gn");
+    }
+
+    #[test]
+    fn numeric_matching_is_exact_in_both_exact_and_fuzzy_modes() {
+        for fuzzy in [false, true] {
+            let opts = SearchOptions {
+                fuzzy,
+                ..Default::default()
+            };
+            let q = CompiledSearchQuery::compile("591", opts).unwrap().unwrap();
+            let hit_ascii = q.match_block("Article 591 applies", None);
+            assert!(hit_ascii.is_some(), "591 should match ASCII 591 (fuzzy={fuzzy})");
+            let hit_dev = q.match_block("दफा ५९१ बमोजिम", None);
+            assert!(hit_dev.is_some(), "591 should match Devanagari ५९१ (fuzzy={fuzzy})");
+            if !fuzzy {
+                assert_eq!(hit_ascii.unwrap().score, 1.0);
+                assert_eq!(hit_dev.unwrap().score, 0.98);
+                assert_eq!(hit_dev.unwrap().kind, FuzzyMatchKind::Exact);
+            }
+
+            // Must NEVER fuzzy-match neighboring or truncated numbers
+            for noise in [
+                "दफा 592 बमोजिम",
+                "दफा ५९२ बमोजिम",
+                "दफा 581 बमोजिम",
+                "दफा ५८१ बमोजिम",
+                "दफा 501 बमोजिम",
+                "दफा ५०१ बमोजिम",
+                "दफा 91 बमोजिम",
+                "दफा ९१ बमोजिम",
+                "code 59a1 here",
+            ] {
+                assert!(
+                    q.match_block(noise, None).is_none(),
+                    "591 must NOT match `{noise}` (fuzzy={fuzzy})"
+                );
+            }
+
+            // Devanagari query -> ASCII text and dotted HS codes
+            let q_dev = CompiledSearchQuery::compile("५९१", opts).unwrap().unwrap();
+            assert!(q_dev.match_block("Item 591", None).is_some());
+            assert!(q_dev.match_block("Item 592", None).is_none());
+
+            let q_hs = CompiledSearchQuery::compile("6811.40.00", opts)
+                .unwrap()
+                .unwrap();
+            assert!(q_hs.match_block("शीर्षक ६८११.४०.०० अन्तर्गत", None).is_some());
+            assert!(q_hs.match_block("शीर्षक ६८११.४०.०१ अन्तर्गत", None).is_none());
+
+            let q_year = CompiledSearchQuery::compile("2082", opts).unwrap().unwrap();
+            assert!(q_year.match_block("मिति २०८२/०१/०१", None).is_some());
+            assert!(q_year.match_block("मिति २०८१/०१/०१", None).is_none());
+        }
+
+        // Direct backward-compatible fuzzy_match_block must also stay exact for numeric tokens
+        assert!(fuzzy_match_block("591", "दफा ५९१").is_some());
+        assert!(fuzzy_match_block("591", "दफा ५९२").is_none());
+        assert!(fuzzy_match_block("591", "दफा 91").is_none());
+    }
+
+    #[test]
+    fn regex_search_mode_and_error_handling() {
+        let opts = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let q1 = CompiledSearchQuery::compile(r"दफा\s+[०-९0-9]+", opts)
+            .unwrap()
+            .unwrap();
+        let m1 = q1.match_block("ऐनको दफा ५९१ अनुसार", None).unwrap();
+        assert_eq!(m1.kind, FuzzyMatchKind::Regex);
+        assert_eq!(m1.kind.label(), "Regex");
+        assert_eq!(m1.score, 1.0);
+        assert!(q1.match_block("ऐनको नियम अनुसार", None).is_none());
+
+        let q2 = CompiledSearchQuery::compile(r"591|५९१", opts)
+            .unwrap()
+            .unwrap();
+        assert!(q2.match_block("Section 591", None).is_some());
+        assert!(q2.match_block("दफा ५९१", None).is_some());
+        assert!(q2.match_block("Section 592", None).is_none());
+
+        // Case-insensitive vs case-sensitive in Regex mode
+        let q_ci = CompiledSearchQuery::compile("rajpatra", opts)
+            .unwrap()
+            .unwrap();
+        assert!(q_ci.match_block("Nepal Rajpatra", None).is_some());
+        let q_cs = CompiledSearchQuery::compile(
+            "rajpatra",
+            SearchOptions {
+                regex: true,
+                case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(q_cs.match_block("Nepal Rajpatra", None).is_none());
+        assert!(q_cs.match_block("nepal rajpatra", None).is_some());
+
+        // Whole word in Regex mode
+        let q_ww = CompiledSearchQuery::compile(
+            "591|५९१",
+            SearchOptions {
+                regex: true,
+                whole_word: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(q_ww.match_block("Section 591 applies", None).is_some());
+        assert!(q_ww.match_block("Section 1591 applies", None).is_none());
+
+        // Invalid regex returns clean Err, never panics
+        assert!(CompiledSearchQuery::compile("[unclosed", opts).is_err());
+        assert!(CompiledSearchQuery::compile("(abc", opts).is_err());
+    }
+
+    #[test]
+    fn exact_mode_flags_and_opt_in_fuzzy() {
+        let clause = "संयुक्त आवास भवन (Apartment) खरिद विक्रि गर्ने सम्झौता-पत्र नेपाल।";
+
+        // Default Exact mode does NOT fuzzy-match Romanized to Devanagari
+        let exact_rom = CompiledSearchQuery::compile("samjhauta", SearchOptions::default())
+            .unwrap()
+            .unwrap();
+        assert!(exact_rom.match_block(clause, None).is_none());
+
+        // Opt-in Fuzzy mode DOES match Romanized to Devanagari
+        let fuzzy_rom = CompiledSearchQuery::compile(
+            "samjhauta",
+            SearchOptions {
+                fuzzy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(fuzzy_rom.match_block(clause, None).is_some());
+
+        // Case sensitivity (`Aa`)
+        let exact_ci = CompiledSearchQuery::compile("apartment", SearchOptions::default())
+            .unwrap()
+            .unwrap();
+        assert!(exact_ci.match_block(clause, None).is_some());
+
+        let exact_cs = CompiledSearchQuery::compile(
+            "apartment",
+            SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(exact_cs.match_block(clause, None).is_none());
+        let exact_cs_hit = CompiledSearchQuery::compile(
+            "Apartment",
+            SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(exact_cs_hit.match_block(clause, None).is_some());
+
+        // Whole word (`\b`) with Devanagari combining marks + punctuation + numerals
+        let ww = SearchOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        let q_sam = CompiledSearchQuery::compile("सम", ww).unwrap().unwrap();
+        assert!(
+            q_sam.match_block("सम्झौता", None).is_none(),
+            "whole_word must not split before Devanagari halant"
+        );
+        let q_nepal = CompiledSearchQuery::compile("नेपाल", ww).unwrap().unwrap();
+        assert!(q_nepal.match_block("नेपालको संविधान", None).is_none());
+        assert!(q_nepal.match_block(clause, None).is_some());
+
+        let q_591_ww = CompiledSearchQuery::compile("591", ww).unwrap().unwrap();
+        assert!(q_591_ww.match_block("दफा (५९१) अनुसार", None).is_some());
+        assert!(q_591_ww.match_block("दफा १५९१ अनुसार", None).is_none());
+        assert!(q_591_ww.match_block("Section 1591", None).is_none());
     }
 }
