@@ -1,5 +1,6 @@
 use crate::a11y;
 use crate::api;
+use crate::image_crop::ImageCropModal;
 use crate::share_state;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::{SearchOptions, resolve_font, romanized_to_devanagari};
@@ -27,6 +28,7 @@ pub fn DashboardPage(
     let upload_domain = RwSignal::new("private".to_string());
     let dragging = RwSignal::new(false);
     let uploading = RwSignal::new(false);
+    let pending_crop_image = RwSignal::new(Option::<(web_sys::File, String)>::None);
     let search_query = RwSignal::new(String::new());
     let search_input_ref = NodeRef::<leptos::html::Input>::new();
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
@@ -242,6 +244,17 @@ pub fn DashboardPage(
         }
 
         let domain = upload_domain.get_untracked();
+        let lower_mime = file.type_().to_ascii_lowercase();
+        let is_image = lower_name.ends_with(".jpg")
+            || lower_name.ends_with(".jpeg")
+            || lower_name.ends_with(".png")
+            || lower_mime == "image/jpeg"
+            || lower_mime == "image/png";
+        if is_image {
+            pending_crop_image.set(Some((file, domain)));
+            return;
+        }
+
         uploading.set(true);
         spawn_local(async move {
             match api::upload_pdf(file, &domain).await {
@@ -690,7 +703,7 @@ pub fn DashboardPage(
                                     {move || if uploading.get() {
                                         "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
                                     } else {
-                                        "📄 Drop a PDF or .akshar.json State File"
+                                        "📄 Drop a PDF, JPG/PNG Scan, or .akshar.json"
                                     }}
                                 </div>
                                 <div style="font-size: 0.8rem; color: var(--ink-muted); margin-bottom: 0.7rem;">
@@ -727,13 +740,13 @@ pub fn DashboardPage(
                                             }
                                         }
                                     >
-                                        "Choose PDF File"
+                                        "Choose PDF / Image"
                                     </button>
                                     <input
                                         node_ref=file_input_ref
                                         type="file"
-                                        accept=".pdf,application/pdf"
-                                        aria-label="Choose PDF file"
+                                        accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                                        aria-label="Choose PDF or image scan file"
                                         tabindex="-1"
                                         class="sr-only"
                                         disabled=move || uploading.get()
@@ -935,6 +948,40 @@ pub fn DashboardPage(
                     </Show>
                 </Show>
             </div>
+
+            <Show when=move || pending_crop_image.get().is_some()>
+                {
+                    let nav_for_crop = navigate.clone();
+                    move || {
+                        let nav_inner = nav_for_crop.clone();
+                        pending_crop_image.get().map(|(img_file, domain)| {
+                            view! {
+                                <ImageCropModal
+                                    file=img_file
+                                    domain_tag=domain
+                                    toast=toast
+                                    on_cancel=Callback::new(move |_| pending_crop_image.set(None))
+                                    on_imported=Callback::new(move |doc: DocumentSummary| {
+                                        pending_crop_image.set(None);
+                                        toast.set(Some(format!(
+                                            "Imported cropped scan {} ({} page)",
+                                            doc.filename, doc.page_count
+                                        )));
+                                        reload_docs(domain_filter.get_untracked());
+                                        nav_inner(
+                                            &api::app_route(&format!("/doc/{}", doc.id)),
+                                            NavigateOptions {
+                                                resolve: false,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    })
+                                />
+                            }
+                        })
+                    }
+                }
+            </Show>
         </div>
     }
 }

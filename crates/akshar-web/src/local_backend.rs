@@ -671,6 +671,17 @@ pub async fn upload_pdf_with_source(
     ingest_pdf_bytes_local(filename, bytes, domain_tag, source_url).await
 }
 
+pub async fn ingest_cropped_image_bytes(
+    filename: String,
+    jpeg_bytes: Vec<u8>,
+    domain_tag: &str,
+) -> Result<DocumentSummary, String> {
+    let (pdf_bytes, _crop) =
+        akshar_pdf::image_to_single_page_pdf(&jpeg_bytes, None, None, 0)
+            .map_err(|e| format!("Failed to wrap cropped image as PDF: {e}"))?;
+    ingest_pdf_bytes_local(filename, pdf_bytes, domain_tag, None).await
+}
+
 async fn ingest_pdf_bytes_local(
     filename: String,
     bytes: Vec<u8>,

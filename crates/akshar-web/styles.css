@@ -2439,3 +2439,22 @@ html[data-focus-mode] .scroll-reader-page-head {
     display: none;
   }
 }
+
+/* Archival Image Scan Crop Modal */
+.crop-modal-card {
+  max-width: 960px;
+  max-height: 92dvh;
+  padding: 1rem 1.15rem;
+}
+
+.crop-canvas-stage {
+  max-height: 62dvh;
+  align-items: center;
+}
+
+.crop-preview-canvas {
+  width: auto;
+  max-width: 100%;
+  max-height: 58dvh;
+  touch-action: none;
+}

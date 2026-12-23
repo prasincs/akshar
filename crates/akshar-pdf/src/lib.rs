@@ -1,5 +1,6 @@
 pub mod export;
 pub mod extract;
+pub mod image_intake;
 pub mod kalimati_cmap;
 pub mod render;
 pub mod ttf_embed;
@@ -11,6 +12,9 @@ pub use export::{
 pub use extract::{
     CollectorSpan, ExtractedBlock, ExtractedDocument, ExtractedPage, RawSpan, SpanCollectorDev,
     extract_document_from_bytes,
+};
+pub use image_intake::{
+    detect_image_crop_bounds, image_to_single_page_pdf, is_supported_image_bytes,
 };
 pub use kalimati_cmap::{
     CidToGidMap, DecodedCidRun, Type0CmapRepair, build_gid_to_unicode_from_ttf,

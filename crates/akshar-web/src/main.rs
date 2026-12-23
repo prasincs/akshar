@@ -1,5 +1,6 @@
 mod a11y;
 mod api;
+mod image_crop;
 mod issue_report;
 #[cfg(feature = "static-wasm")]
 mod local_backend;

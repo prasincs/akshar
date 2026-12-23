@@ -46,6 +46,7 @@ web-sys = { workspace = true, features = [
     "EventTarget",
     "HtmlCanvasElement",
     "CanvasRenderingContext2d",
+    "ImageData",
     "HtmlImageElement",
     "DomRect",
     "PointerEvent",
