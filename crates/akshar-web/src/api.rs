@@ -192,6 +192,50 @@ pub async fn upload_pdf_with_source(
     }
 }
 
+/// Upload an already-cropped JPEG scan produced by `ImageCropModal`.
+/// - On static Wasm, wraps the JPEG into a single-page PDF locally in pure Rust (`akshar-pdf`).
+/// - On native server, sends `auto_crop=none` so the server wraps the exact user-selected crop.
+pub async fn upload_cropped_image(
+    filename: &str,
+    jpeg_bytes: Vec<u8>,
+    domain_tag: &str,
+) -> Result<DocumentSummary, String> {
+    #[cfg(feature = "static-wasm")]
+    {
+        crate::local_backend::ingest_cropped_image_bytes(filename.to_string(), jpeg_bytes, domain_tag).await
+    }
+    #[cfg(not(feature = "static-wasm"))]
+    {
+        let arr = js_sys::Uint8Array::from(jpeg_bytes.as_slice());
+        let parts = js_sys::Array::new();
+        parts.push(&arr.buffer());
+        let props = web_sys::BlobPropertyBag::new();
+        props.set_type("image/jpeg");
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &props)
+            .map_err(|e| format!("{e:?}"))?;
+
+        let form = web_sys::FormData::new().map_err(|e| format!("{e:?}"))?;
+        form.append_with_blob_and_filename("file", &blob, filename)
+            .map_err(|e| format!("{e:?}"))?;
+        form.append_with_str("domain_tag", domain_tag)
+            .map_err(|e| format!("{e:?}"))?;
+        form.append_with_str("auto_crop", "none")
+            .map_err(|e| format!("{e:?}"))?;
+
+        let req = with_auth(Request::post("/api/documents"))
+            .body(form)
+            .map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if !resp.ok() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Image upload failed ({}): {body}", resp.status()));
+        }
+        resp.json::<DocumentSummary>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
 pub async fn import_pdf_from_url(
     url: &str,
     domain_tag: Option<&str>,

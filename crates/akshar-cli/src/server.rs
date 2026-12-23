@@ -338,9 +338,11 @@ async fn upload_document(
     state.require_private_or_admin(&headers)?;
 
     let mut filename = "document.pdf".to_string();
-    let mut pdf_bytes: Option<Vec<u8>> = None;
+    let mut upload_bytes: Option<Vec<u8>> = None;
     let mut domain_tag = DomainTag::Private;
     let mut source_url: Option<String> = None;
+    let mut auto_crop_mode: Option<akshar_types::AutoCropMode> =
+        Some(akshar_types::AutoCropMode::Sheet);
 
     while let Some(field) = multipart
         .next_field()
@@ -357,7 +359,7 @@ async fn upload_document(
                     .bytes()
                     .await
                     .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to read upload: {e}")))?;
-                pdf_bytes = Some(data.to_vec());
+                upload_bytes = Some(data.to_vec());
             }
             "domain_tag" => {
                 if let Ok(val) = field.text().await {
@@ -372,21 +374,44 @@ async fn upload_document(
                     }
                 }
             }
+            "auto_crop" => {
+                if let Ok(val) = field.text().await {
+                    auto_crop_mode = match akshar_types::AutoCropMode::from_str_opt(&val) {
+                        Some(akshar_types::AutoCropMode::Full) => None,
+                        Some(m) => Some(m),
+                        None => Some(akshar_types::AutoCropMode::Sheet),
+                    };
+                }
+            }
             _ => {}
         }
     }
 
-    let bytes = pdf_bytes
+    let raw_bytes = upload_bytes
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `file` multipart field".to_string()))?;
-    if !bytes.starts_with(b"%PDF-") {
+
+    let pdf_bytes = if raw_bytes.starts_with(b"%PDF-") {
+        raw_bytes
+    } else if akshar_pdf::is_supported_image_bytes(&raw_bytes) {
+        let (wrapped, _crop) =
+            akshar_pdf::image_to_single_page_pdf(&raw_bytes, auto_crop_mode, None, 0)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid image upload: {e}")))?;
+        wrapped
+    } else {
         return Err((
             StatusCode::BAD_REQUEST,
-            "uploaded file is not a valid PDF".to_string(),
+            "uploaded file is not a valid PDF, JPEG, or PNG".to_string(),
         ));
-    }
+    };
 
     let summary = state
-        .ingest_pdf_bytes_with_source(&filename, &bytes, domain_tag, false, source_url.as_deref())
+        .ingest_pdf_bytes_with_source(
+            &filename,
+            &pdf_bytes,
+            domain_tag,
+            false,
+            source_url.as_deref(),
+        )
         .map_err(internal_err)?;
     Ok((StatusCode::CREATED, Json(summary)))
 }

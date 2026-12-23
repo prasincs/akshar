@@ -46,7 +46,7 @@ krilla = { version = "0.8", default-features = false, features = ["simple-text"]
 lopdf = "0.42"
 pdf-extract = "0.12"
 rayon = "1.10"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # LLM stack
 async-openai = { version = "0.43", default-features = false, features = ["rustls", "chat-completion", "byot"] }

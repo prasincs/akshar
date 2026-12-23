@@ -1,3 +1,6 @@
+pub mod image_crop;
+pub use image_crop::{AutoCropMode, CropRect, detect_document_crop_rgba};
+
 use nepdate::NepaliDate;
 use serde::{Deserialize, Serialize};
 use std::fmt;
