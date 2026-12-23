@@ -54,6 +54,7 @@ web-sys = { workspace = true, features = [
     "Clipboard",
     "Url",
     "HtmlAnchorElement",
+    "NodeList",
 ] }
 js-sys.workspace = true
 console_error_panic_hook.workspace = true

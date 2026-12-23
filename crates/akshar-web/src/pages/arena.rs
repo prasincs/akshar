@@ -220,20 +220,40 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                 <div class="candidates-grid">
                                     <div
                                         class="candidate-card"
+                                        role="button"
+                                        tabindex="0"
+                                        aria-label="Choose Candidate A Deterministic Font Transcoding"
                                         on:click=move |_| cast_vote(ArenaCandidateChoice::Transcode, cand_a_sv.get_value())
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if ev.key() == "Enter" || ev.key() == " " {
+                                                ev.prevent_default();
+                                                cast_vote(ArenaCandidateChoice::Transcode, cand_a_sv.get_value());
+                                            }
+                                        }
                                     >
                                         <div class="row" style="justify-content: space-between; margin-bottom: 0.45rem;">
                                             <strong>"Candidate A · Deterministic Font/Heuristic"</strong>
                                             <span class="kbd">"1"</span>
                                         </div>
-                                        <div class="dev-text">{cand_a_sv.get_value()}</div>
+                                        <div class="dev-text" lang="ne">{cand_a_sv.get_value()}</div>
                                     </div>
 
                                     <div
                                         class="candidate-card"
+                                        role="button"
+                                        tabindex="0"
+                                        aria-label="Choose Candidate B Vision OCR"
                                         on:click=move |_| {
                                             if let Some(b_text) = cand_b_sv.get_value() {
                                                 cast_vote(ArenaCandidateChoice::VisionOcr, b_text);
+                                            }
+                                        }
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if ev.key() == "Enter" || ev.key() == " " {
+                                                ev.prevent_default();
+                                                if let Some(b_text) = cand_b_sv.get_value() {
+                                                    cast_vote(ArenaCandidateChoice::VisionOcr, b_text);
+                                                }
                                             }
                                         }
                                     >
@@ -241,7 +261,7 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                             <strong>"Candidate B · Vision OCR"</strong>
                                             <span class="kbd">"2"</span>
                                         </div>
-                                        <div class="dev-text">
+                                        <div class="dev-text" lang="ne">
                                             {cand_b_sv.get_value().unwrap_or_else(|| "(Vision OCR not run for this block yet — pick A or press E to edit)".to_string())}
                                         </div>
                                     </div>
@@ -263,6 +283,7 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                                             "pill-toggle"
                                                         }
                                                     }
+                                                    aria-pressed=move || if selected_tags.get().contains(&tag) { "true" } else { "false" }
                                                     on:click=move |_| toggle_tag(tag)
                                                 >
                                                     {tag.display_label()}
@@ -274,13 +295,14 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
 
                                 <div style="margin-bottom: 0.85rem;">
                                     <div class="row" style="justify-content: space-between; margin-bottom: 0.35rem;">
-                                        <label style="font-size: 0.84rem; font-weight: 700;">
+                                        <label for="arena-edit-textarea" style="font-size: 0.84rem; font-weight: 700;">
                                             "Quick-Edit Unicode Devanagari:"
                                         </label>
-                                        <div class="segmented">
+                                        <div class="segmented" role="group" aria-label="Quick edit input mode">
                                             <button
                                                 type="button"
                                                 class=move || if !romanized_edit.get() { "active" } else { "" }
+                                                aria-pressed=move || if !romanized_edit.get() { "true" } else { "false" }
                                                 on:click=move |_| romanized_edit.set(false)
                                             >
                                                 "Unicode (ने)"
@@ -288,6 +310,7 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class=move || if romanized_edit.get() { "active" } else { "" }
+                                                aria-pressed=move || if romanized_edit.get() { "true" } else { "false" }
                                                 on:click=move |_| romanized_edit.set(true)
                                             >
                                                 "Romanized (a → अ)"
@@ -300,6 +323,7 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                                 node_ref=romanized_input_ref
                                                 type="text"
                                                 class="input"
+                                                aria-label="Romanized Nepali quick-edit input"
                                                 style="flex: 1; padding: 0.35rem 0.55rem;"
                                                 placeholder="Type Romanized (e.g. kaaryaalaya) & press Enter to append/replace..."
                                                 prop:value=move || romanized_draft.get()
@@ -323,6 +347,7 @@ pub fn ArenaPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                         </div>
                                     </Show>
                                     <textarea
+                                        id="arena-edit-textarea"
                                         node_ref=edit_textarea_ref
                                         class="textarea dev-text"
                                         data-testid="arena-edit-textarea"

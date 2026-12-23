@@ -1,0 +1,81 @@
+name: WCAG 2.1 AA Accessibility Audit
+
+on:
+  pull_request:
+    paths:
+      - "crates/akshar-web/**"
+      - "crates/akshar-types/**"
+      - "tests/a11y_wcag_audit.py"
+      - "xtask/**"
+      - ".github/workflows/a11y-audit.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/akshar-web/**"
+      - "crates/akshar-types/**"
+      - "tests/a11y_wcag_audit.py"
+      - "xtask/**"
+      - ".github/workflows/a11y-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "a11y-audit-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  wcag-aa-audit:
+    name: Headless Chrome WCAG 2.1 AA Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Ensure Trunk is installed
+        env:
+          TRUNK_VERSION: "0.21.14"
+        run: |
+          if ! command -v trunk >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.local/bin:$PATH"
+          trunk --version
+
+      - name: Build static Wasm bundle
+        run: |
+          cargo xtask build-static --public-url "/"
+
+      - name: Verify Chrome/Chromium is available
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --version
+          elif command -v chromium >/dev/null 2>&1; then
+            chromium --version
+          elif command -v chromium-browser >/dev/null 2>&1; then
+            chromium-browser --version
+          else
+            sudo apt-get update && sudo apt-get install -y chromium-browser
+            chromium-browser --version
+          fi
+
+      - name: Run WCAG 2.1 AA Chrome CDP Accessibility Audit
+        run: |
+          uv run --no-project --script tests/a11y_wcag_audit.py \
+            --static-dir target/static-dist \
+            --summary-out "$GITHUB_STEP_SUMMARY"
