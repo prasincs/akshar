@@ -1,6 +1,7 @@
 use crate::a11y;
 use crate::api;
 use crate::issue_report::IssueReportModal;
+use crate::share_state;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index, step_wrapped};
 use crate::webmcp;
 use akshar_transcode::{
@@ -10,8 +11,8 @@ use akshar_transcode::{
 use akshar_types::{
     AppConfigDto, ArenaCandidateChoice, ArenaVoteRequest, BlockDto, BlockStyle, CmapHealth,
     DocumentDetail, DocumentFontInfo, DomainTag, FailureTag, FontEncodingKind, LegacyFont,
-    RevisionDto, TextAlign, UpdateBlockRequest, UpdateDocumentMetaRequest, VerificationState,
-    aggregate_document_fonts, clean_pdf_font_name,
+    PortableDocumentState, RevisionDto, TextAlign, UpdateBlockRequest, UpdateDocumentMetaRequest,
+    VerificationState, aggregate_document_fonts, clean_pdf_font_name,
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -20,6 +21,7 @@ use leptos_router::components::A;
 use leptos_router::hooks::{use_params_map, use_query_map};
 use serde_json::json;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
@@ -263,6 +265,13 @@ pub fn WorkbenchPage(
     let show_english = RwSignal::new(false);
     let show_details = RwSignal::new(false);
     let show_export_menu = RwSignal::new(false);
+    let show_share_popover = RwSignal::new(false);
+    let share_url_input = RwSignal::new(String::new());
+    let share_include_page = RwSignal::new(true);
+    let share_include_block = RwSignal::new(false);
+    let importing_state = RwSignal::new(false);
+    let attaching_pdf = RwSignal::new(false);
+    let attach_cors_url = RwSignal::new(Option::<(String, String)>::None);
     let show_search = RwSignal::new(false);
     let show_issue_report = RwSignal::new(false);
     let issue_report_block_id = RwSignal::new(Option::<String>::None);
@@ -510,6 +519,8 @@ pub fn WorkbenchPage(
         editing_block_id.set(None);
         editing_title.set(false);
         show_export_menu.set(false);
+        show_share_popover.set(false);
+        attach_cors_url.set(None);
         show_issue_report.set(false);
         issue_report_block_id.set(None);
         current_page.set(1);
@@ -526,17 +537,50 @@ pub fn WorkbenchPage(
                     doc_tags.set(d.document.tags.clone());
                     doc_notes.set(d.document.notes.clone());
                     last_saved_notes.set(d.document.notes.clone());
+                    share_url_input.set(d.document.source_url.clone().unwrap_or_default());
                     current_page.set(target_page);
 
-                    let resolved_block = initial_block.or_else(|| {
-                        d.pages
-                            .iter()
-                            .find(|p| p.page.page_number == target_page)
-                            .and_then(|p| p.blocks.first())
-                            .map(|b| b.id.clone())
-                    });
+                    let page_blocks = d
+                        .pages
+                        .iter()
+                        .find(|p| p.page.page_number == target_page)
+                        .map(|p| p.blocks.as_slice())
+                        .unwrap_or(&[]);
+                    let resolved_block = initial_block
+                        .as_deref()
+                        .and_then(|req_blk| {
+                            if page_blocks.iter().any(|b| b.id == req_blk) {
+                                return Some(req_blk.to_string());
+                            }
+                            if let Ok(one_based) = req_blk.parse::<usize>()
+                                && one_based >= 1
+                            {
+                                return page_blocks
+                                    .iter()
+                                    .find(|b| b.block_order + 1 == one_based)
+                                    .or_else(|| page_blocks.get(one_based - 1))
+                                    .map(|b| b.id.clone());
+                            }
+                            None
+                        })
+                        .or_else(|| initial_block.clone())
+                        .or_else(|| page_blocks.first().map(|b| b.id.clone()));
+                    let scroll_target = initial_block.as_ref().and(resolved_block.clone());
                     active_block_id.set(resolved_block);
                     detail.set(Some(d));
+                    if let Some(bid) = scroll_target {
+                        let _ = set_timeout_with_handle(
+                            move || {
+                                if let Some(doc_dom) = web_sys::window().and_then(|w| w.document())
+                                    && let Ok(Some(el)) =
+                                        doc_dom.query_selector(&format!("[data-block-id=\"{bid}\"]"))
+                                {
+                                    el.scroll_into_view();
+                                }
+                            },
+                            std::time::Duration::from_millis(60),
+                        );
+                    }
                 }
                 Err(e) => toast.set(Some(format!("Failed to load document: {e}"))),
             }
@@ -638,6 +682,9 @@ pub fn WorkbenchPage(
             }
             if show_export_menu.get_untracked() {
                 show_export_menu.set(false);
+            }
+            if show_share_popover.get_untracked() {
+                show_share_popover.set(false);
             }
             if highlight_sel.get_untracked().is_some() {
                 highlight_sel.set(None);
@@ -957,10 +1004,13 @@ pub fn WorkbenchPage(
         }
     });
 
-    // Close Export dropdown on outside click
+    // Close Export / Share popovers on outside click
     let click_handle = window_event_listener(ev::click, move |_| {
         if show_export_menu.get_untracked() {
             show_export_menu.set(false);
+        }
+        if show_share_popover.get_untracked() {
+            show_share_popover.set(false);
         }
     });
     on_cleanup(move || click_handle.remove());
@@ -1115,15 +1165,25 @@ pub fn WorkbenchPage(
         })
     });
 
+    let doc_has_pdf = Memo::new(move |_| {
+        detail.with(|d| d.as_ref().is_some_and(|doc| doc.document.has_pdf))
+    });
+
     // Resolve active page image src (direct `/api/...` in server mode, cached hayro Blob URL in static-wasm)
     Effect::new(move |_| {
         let shell = doc_shell.get();
+        let has_pdf = doc_has_pdf.get();
         let pnum = current_page.get();
         let Some((d_id, _)) = shell else {
             page_img_src.set(String::new());
             page_img_loading.set(false);
             return;
         };
+        if !has_pdf {
+            page_img_src.set(String::new());
+            page_img_loading.set(false);
+            return;
+        }
         if !api::IS_STATIC_WASM {
             page_img_src.set(format!("/api/documents/{d_id}/pages/{pnum}/image"));
             page_img_loading.set(false);
@@ -1220,6 +1280,7 @@ pub fn WorkbenchPage(
                 domain_tag: None,
                 tags: None,
                 notes: None,
+                source_url: None,
             },
             "Document title saved",
         );
@@ -1242,6 +1303,7 @@ pub fn WorkbenchPage(
                     domain_tag: None,
                     tags: Some(next),
                     notes: None,
+                    source_url: None,
                 },
                 "Tag added",
             );
@@ -1259,6 +1321,7 @@ pub fn WorkbenchPage(
                 domain_tag: None,
                 tags: Some(next),
                 notes: None,
+                source_url: None,
             },
             "Tag removed",
         );
@@ -1276,9 +1339,46 @@ pub fn WorkbenchPage(
                 domain_tag: None,
                 tags: None,
                 notes: Some(notes),
+                source_url: None,
             },
             "Notes saved",
         );
+    };
+
+    let overlay_state_file = move |file: web_sys::File| {
+        let Some(target_id) =
+            detail.with_untracked(|d| d.as_ref().map(|doc| doc.document.id.clone()))
+        else {
+            return;
+        };
+        let keep_page = current_page.get_untracked();
+        let keep_block = active_block_id.get_untracked();
+        importing_state.set(true);
+        spawn_local(async move {
+            let text_res = JsFuture::from(file.text())
+                .await
+                .ok()
+                .and_then(|v| v.as_string());
+            match text_res {
+                Some(raw_json) => match serde_json::from_str::<PortableDocumentState>(&raw_json) {
+                    Ok(state) => match api::import_portable_state(&state, Some(&target_id)).await {
+                        Ok(updated) => {
+                            show_share_popover.set(false);
+                            show_export_menu.set(false);
+                            toast.set(Some(format!(
+                                "Applied .akshar.json state onto {} (revisions preserved)",
+                                updated.filename
+                            )));
+                            load_doc(target_id, Some(keep_page), keep_block);
+                        }
+                        Err(e) => toast.set(Some(format!("Apply state failed: {e}"))),
+                    },
+                    Err(e) => toast.set(Some(format!("Invalid .akshar.json file: {e}"))),
+                },
+                None => toast.set(Some("Failed to read .akshar.json file.".to_string())),
+            }
+            importing_state.set(false);
+        });
     };
 
     view! {
@@ -1527,6 +1627,220 @@ pub fn WorkbenchPage(
                                             <span aria-hidden="true">"⚑ "</span>"Report Issue"
                                         </button>
 
+                                        // CyberChef-style Share Link + Portable .akshar.json Popover
+                                        <div
+                                            class="dropdown-wrap"
+                                            on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                        >
+                                            <button
+                                                type="button"
+                                                class=move || if show_share_popover.get() { "btn btn-sm btn-emerald" } else { "btn btn-sm" }
+                                                data-testid="share-menu-btn"
+                                                title="Generate a CyberChef-style #pdf=... share link or export/load .akshar.json edited state"
+                                                on:click=move |_| {
+                                                    show_export_menu.set(false);
+                                                    show_share_popover.update(|v| *v = !*v);
+                                                }
+                                            >
+                                                "🔗 Share"
+                                            </button>
+                                            <Show when=move || show_share_popover.get()>
+                                                <div
+                                                    class="dropdown-menu share-popover"
+                                                    data-testid="share-popover"
+                                                >
+                                                    <div style="font-size: 0.84rem; font-weight: 700; margin-bottom: 0.25rem;">
+                                                        "Shareable Deep-Link (#pdf=...)"
+                                                    </div>
+                                                    <div style="font-size: 0.74rem; color: var(--ink-muted); margin-bottom: 0.45rem; line-height: 1.4;">
+                                                        "Paste any public PDF URL to generate a CyberChef-style link that opens directly to this page."
+                                                    </div>
+
+                                                    <div class="row" style="gap: 0.35rem; margin-bottom: 0.45rem; flex-wrap: nowrap;">
+                                                        <input
+                                                            type="url"
+                                                            class="input mono"
+                                                            style="flex: 1; padding: 0.3rem 0.5rem; font-size: 0.76rem;"
+                                                            data-testid="share-source-url-input"
+                                                            aria-label="Public source PDF URL"
+                                                            placeholder="https://www.moljpa.gov.np/public/uploads/...pdf"
+                                                            prop:value=move || share_url_input.get()
+                                                            on:input=move |ev| share_url_input.set(api::event_target_value(&ev))
+                                                        />
+                                                        <Show when=can_edit>
+                                                            <button
+                                                                type="button"
+                                                                class="btn btn-sm"
+                                                                style="width: auto; white-space: nowrap;"
+                                                                data-testid="share-save-url-btn"
+                                                                on:click=move |_| {
+                                                                    let raw = share_url_input.get_untracked();
+                                                                    let trimmed = raw.trim().to_string();
+                                                                    if !trimmed.is_empty()
+                                                                        && let Err(e) = share_state::validate_public_pdf_url(&trimmed)
+                                                                    {
+                                                                        toast.set(Some(e));
+                                                                        return;
+                                                                    }
+                                                                    patch_doc_meta(
+                                                                        UpdateDocumentMetaRequest {
+                                                                            filename: None,
+                                                                            status: None,
+                                                                            domain_tag: None,
+                                                                            tags: None,
+                                                                            notes: None,
+                                                                            source_url: Some(trimmed),
+                                                                        },
+                                                                        "Source PDF URL saved",
+                                                                    );
+                                                                }
+                                                            >
+                                                                "Save URL"
+                                                            </button>
+                                                        </Show>
+                                                    </div>
+
+                                                    <div class="row" style="gap: 0.7rem; margin-bottom: 0.45rem; font-size: 0.76rem;">
+                                                        <label class="issue-inline-check">
+                                                            <input
+                                                                type="checkbox"
+                                                                prop:checked=move || share_include_page.get()
+                                                                on:change=move |ev| {
+                                                                    if let Some(t) = ev.target()
+                                                                        && let Ok(inp) = t.dyn_into::<web_sys::HtmlInputElement>()
+                                                                    {
+                                                                        share_include_page.set(inp.checked());
+                                                                    }
+                                                                }
+                                                            />
+                                                            <span>{move || format!("Include page (&page={})", current_page.get())}</span>
+                                                        </label>
+                                                        <label class="issue-inline-check">
+                                                            <input
+                                                                type="checkbox"
+                                                                prop:checked=move || share_include_block.get()
+                                                                on:change=move |ev| {
+                                                                    if let Some(t) = ev.target()
+                                                                        && let Ok(inp) = t.dyn_into::<web_sys::HtmlInputElement>()
+                                                                    {
+                                                                        share_include_block.set(inp.checked());
+                                                                    }
+                                                                }
+                                                            />
+                                                            <span>"Include active block"</span>
+                                                        </label>
+                                                    </div>
+
+                                                    {move || {
+                                                        let raw = share_url_input.get();
+                                                        let active_block_num = if share_include_block.get() {
+                                                            let cur_bid = active_block_id.get();
+                                                            let pnum = current_page.get();
+                                                            cur_bid.and_then(|bid| {
+                                                                detail.with(|d| {
+                                                                    d.as_ref()
+                                                                        .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                                                                        .and_then(|p| p.blocks.iter().find(|b| b.id == bid))
+                                                                        .map(|b| b.block_order + 1)
+                                                                })
+                                                            })
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let page_opt = share_include_page.get().then(|| current_page.get());
+                                                        match share_state::validate_public_pdf_url(&raw) {
+                                                            Ok(valid_url) => {
+                                                                let share_url = share_state::build_share_url(
+                                                                    &api::current_app_base_url(),
+                                                                    &valid_url,
+                                                                    page_opt,
+                                                                    active_block_num,
+                                                                );
+                                                                let copy_url = share_url.clone();
+                                                                view! {
+                                                                    <div class="share-url-box" data-testid="share-url-preview">
+                                                                        {share_url}
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-sm btn-primary"
+                                                                        style="margin-top: 0.35rem; justify-content: center;"
+                                                                        data-testid="share-copy-link-btn"
+                                                                        on:click=move |_| {
+                                                                            api::copy_to_clipboard(&copy_url);
+                                                                            toast.set(Some("Copied CyberChef-style share link to clipboard!".to_string()));
+                                                                        }
+                                                                    >
+                                                                        "📋 Copy Share Link"
+                                                                    </button>
+                                                                }.into_any()
+                                                            }
+                                                            Err(_) => view! {
+                                                                <div style="font-size: 0.74rem; color: var(--ink-muted); padding: 0.35rem 0.45rem; background: var(--surface-muted); border-radius: 6px;">
+                                                                    "Enter a valid public http(s):// PDF URL above to generate a 1-click share link."
+                                                                </div>
+                                                            }.into_any(),
+                                                        }
+                                                    }}
+
+                                                    <div style="border-top: 1px solid var(--border); margin: 0.6rem 0 0.5rem;"></div>
+
+                                                    <div style="font-size: 0.8rem; font-weight: 700; margin-bottom: 0.35rem;">
+                                                        "Portable Edited State (.akshar.json)"
+                                                    </div>
+                                                    <div class="row" style="gap: 0.35rem; flex-wrap: wrap;">
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-sm btn-emerald"
+                                                            style="width: auto;"
+                                                            data-testid="share-export-state-btn"
+                                                            disabled=move || exporting.get()
+                                                            on:click=move |_| {
+                                                                let id = d_id_sv.get_value();
+                                                                exporting.set(true);
+                                                                spawn_local(async move {
+                                                                    match api::export_portable_state(&id).await {
+                                                                        Ok(fname) => toast.set(Some(format!("Exported {fname}"))),
+                                                                        Err(e) => toast.set(Some(format!("State export failed: {e}"))),
+                                                                    }
+                                                                    exporting.set(false);
+                                                                });
+                                                            }
+                                                        >
+                                                            "⬇ Export State (.akshar.json)"
+                                                        </button>
+                                                        <Show when=can_edit>
+                                                            <label
+                                                                class="btn btn-sm"
+                                                                style="cursor: pointer; width: auto;"
+                                                                data-testid="share-load-state-btn"
+                                                                title="Overlay edits from an exported .akshar.json file onto this open document"
+                                                            >
+                                                                {move || if importing_state.get() { "Applying..." } else { "⬆ Load State JSON" }}
+                                                                <input
+                                                                    type="file"
+                                                                    accept=".json,.akshar.json,application/json"
+                                                                    style="display: none;"
+                                                                    data-testid="share-load-state-input"
+                                                                    disabled=move || importing_state.get()
+                                                                    on:change=move |ev: web_sys::Event| {
+                                                                        if let Some(t) = ev.target()
+                                                                            && let Ok(inp) = t.dyn_into::<web_sys::HtmlInputElement>()
+                                                                            && let Some(files) = inp.files()
+                                                                            && let Some(file) = files.get(0)
+                                                                        {
+                                                                            overlay_state_file(file);
+                                                                            inp.set_value("");
+                                                                        }
+                                                                    }
+                                                                />
+                                                            </label>
+                                                        </Show>
+                                                    </div>
+                                                </div>
+                                            </Show>
+                                        </div>
+
                                         <div
                                             class="dropdown-wrap"
                                             on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
@@ -1537,7 +1851,10 @@ pub fn WorkbenchPage(
                                                 aria-haspopup="menu"
                                                 aria-expanded=move || if show_export_menu.get() { "true" } else { "false" }
                                                 data-testid="export-menu-btn"
-                                                on:click=move |_| show_export_menu.update(|v| *v = !*v)
+                                                on:click=move |_| {
+                                                    show_share_popover.set(false);
+                                                    show_export_menu.update(|v| *v = !*v);
+                                                }
                                             >
                                                 "Export "<span aria-hidden="true">"▾"</span>
                                             </button>
@@ -1550,10 +1867,11 @@ pub fn WorkbenchPage(
                                                     on:click=move |_| show_export_menu.set(false)
                                                 >
                                                     {if api::IS_STATIC_WASM {
-                                                        let items: [(&'static str, &'static str); 7] = [
+                                                        let items: [(&'static str, &'static str); 8] = [
                                                             ("original-ttf-pdf", "Original-TTF Exact Layout PDF (.pdf)"),
                                                             ("pdf", "Unicode TTF Layout PDF (.pdf)"),
                                                             ("bilingual-pdf", "Bilingual PDF (.pdf)"),
+                                                            ("state-json", "Edited State (.akshar.json)"),
                                                             ("md", "Markdown (.md)"),
                                                             ("txt", "Plain Text (.txt)"),
                                                             ("preeti-txt", "Preeti Legacy Text (.txt)"),
@@ -1595,10 +1913,12 @@ pub fn WorkbenchPage(
                                                             .collect_view()
                                                             .into_any()
                                                     } else {
+                                                        let state_json_url = format!("/api/documents/{d_id}/state.json");
                                                         view! {
                                                             <a role="menuitem" href=format!("{export_base}?format=original-ttf-pdf") target="_blank">"Original-TTF Exact Layout PDF (.pdf)"</a>
                                                             <a role="menuitem" href=format!("{export_base}?format=pdf") target="_blank">"Unicode TTF Layout PDF (.pdf)"</a>
                                                             <a role="menuitem" href=format!("{export_base}?format=bilingual-pdf") target="_blank">"Bilingual PDF (.pdf)"</a>
+                                                            <a role="menuitem" href=state_json_url target="_blank" data-testid="export-state-json-btn">"Edited State (.akshar.json)"</a>
                                                             <a role="menuitem" href=format!("{export_base}?format=md") target="_blank">"Markdown (.md)"</a>
                                                             <a role="menuitem" href=format!("{export_base}?format=txt") target="_blank">"Plain Text (.txt)"</a>
                                                             <a role="menuitem" href=format!("{export_base}?format=preeti-txt") target="_blank">"Preeti Legacy Text (.txt)"</a>
@@ -1881,6 +2201,7 @@ pub fn WorkbenchPage(
                                                             domain_tag: Some(DomainTag::from_str_lossy(&d)),
                                                             tags: None,
                                                             notes: None,
+                                                            source_url: None,
                                                         },
                                                         "Domain updated",
                                                     );
@@ -1908,6 +2229,7 @@ pub fn WorkbenchPage(
                                                             domain_tag: None,
                                                             tags: None,
                                                             notes: None,
+                                                            source_url: None,
                                                         },
                                                         "Status updated",
                                                     );
@@ -2109,6 +2431,127 @@ pub fn WorkbenchPage(
                                         </div>
                                     </Show>
 
+                                    <Show
+                                        when=move || doc_has_pdf.get()
+                                        fallback=move || {
+                                            let expected_sha = detail.with(|d| {
+                                                d.as_ref()
+                                                    .map(|doc| doc.document.sha256.chars().take(16).collect::<String>())
+                                                    .unwrap_or_default()
+                                            });
+                                            let maybe_src = detail.with(|d| {
+                                                d.as_ref().and_then(|doc| doc.document.source_url.clone())
+                                            });
+                                            view! {
+                                                <div class="missing-pdf-card" data-testid="missing-pdf-banner">
+                                                    <div style="font-size: 1rem; font-weight: 700; color: #f8fafc; margin-bottom: 0.45rem;">
+                                                        "📄 Edited State Loaded (No Source PDF Attached)"
+                                                    </div>
+                                                    <p style="font-size: 0.84rem; color: #cbd5e1; margin: 0 0 0.8rem; line-height: 1.55;">
+                                                        "All pages, blocks, formatting, and edits from the imported "
+                                                        <code>".akshar.json"</code>
+                                                        " are active on the right. Attach the matching PDF to restore the original scan preview and Original-TTF export."
+                                                    </p>
+                                                    {(!expected_sha.is_empty()).then(|| view! {
+                                                        <div class="mono" style="font-size: 0.74rem; color: #94a3b8; margin-bottom: 0.85rem;">
+                                                            {format!("Expected SHA-256: {expected_sha}…")}
+                                                        </div>
+                                                    })}
+                                                    <div class="row" style="justify-content: center; gap: 0.55rem; flex-wrap: wrap;">
+                                                        <label class="btn btn-primary" style="cursor: pointer;" data-testid="attach-pdf-btn">
+                                                            {move || if attaching_pdf.get() { "Attaching PDF..." } else { "📎 Attach Matching PDF" }}
+                                                            <input
+                                                                type="file"
+                                                                accept=".pdf,application/pdf"
+                                                                style="display: none;"
+                                                                data-testid="attach-pdf-input"
+                                                                disabled=move || attaching_pdf.get()
+                                                                on:change=move |ev: web_sys::Event| {
+                                                                    if let Some(t) = ev.target()
+                                                                        && let Ok(inp) = t.dyn_into::<web_sys::HtmlInputElement>()
+                                                                        && let Some(files) = inp.files()
+                                                                        && let Some(file) = files.get(0)
+                                                                    {
+                                                                        let id = d_id_sv.get_value();
+                                                                        attaching_pdf.set(true);
+                                                                        spawn_local(async move {
+                                                                            match api::attach_pdf_file_to_document(&id, file).await {
+                                                                                Ok(updated) => {
+                                                                                    attach_cors_url.set(None);
+                                                                                    detail.update(|maybe| {
+                                                                                        if let Some(d) = maybe {
+                                                                                            d.document = updated;
+                                                                                        }
+                                                                                    });
+                                                                                    toast.set(Some("Matching PDF attached — rendering scan!".to_string()));
+                                                                                }
+                                                                                Err(e) => toast.set(Some(e)),
+                                                                            }
+                                                                            attaching_pdf.set(false);
+                                                                        });
+                                                                        inp.set_value("");
+                                                                    }
+                                                                }
+                                                            />
+                                                        </label>
+
+                                                        {maybe_src.map(|src_url| {
+                                                            let fetch_url = src_url.clone();
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-emerald"
+                                                                    data-testid="attach-pdf-from-url-btn"
+                                                                    disabled=move || attaching_pdf.get()
+                                                                    on:click=move |_| {
+                                                                        let id = d_id_sv.get_value();
+                                                                        let u = fetch_url.clone();
+                                                                        attaching_pdf.set(true);
+                                                                        spawn_local(async move {
+                                                                            match api::attach_pdf_url_to_document(&id, &u).await {
+                                                                                Ok(api::RemotePdfImportOutcome::Loaded(updated)) => {
+                                                                                    attach_cors_url.set(None);
+                                                                                    detail.update(|maybe| {
+                                                                                        if let Some(d) = maybe {
+                                                                                            d.document = *updated;
+                                                                                        }
+                                                                                    });
+                                                                                    toast.set(Some("Fetched & attached PDF from source URL!".to_string()));
+                                                                                }
+                                                                                Ok(api::RemotePdfImportOutcome::CorsBlocked { url, host, .. }) => {
+                                                                                    attach_cors_url.set(Some((url, host)));
+                                                                                }
+                                                                                Err(e) => toast.set(Some(e)),
+                                                                            }
+                                                                            attaching_pdf.set(false);
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    "🌐 Fetch PDF from Source URL"
+                                                                </button>
+                                                            }
+                                                        })}
+                                                    </div>
+
+                                                    {move || attach_cors_url.get().map(|(url, host)| view! {
+                                                        <div style="margin-top: 0.85rem; padding: 0.65rem 0.8rem; border-radius: 8px; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(251, 191, 36, 0.45); font-size: 0.78rem; color: #fde68a; text-align: left;">
+                                                            <div style="margin-bottom: 0.4rem;">
+                                                                {format!("Browser CORS blocked direct fetch from {host}. Download the file directly and click \"Attach Matching PDF\" above (or run `akshar serve` locally):")}
+                                                            </div>
+                                                            <a
+                                                                href=url
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                class="btn btn-sm btn-primary"
+                                                            >
+                                                                "Download PDF from Source ↗"
+                                                            </a>
+                                                        </div>
+                                                    })}
+                                                </div>
+                                            }
+                                        }
+                                    >
                                     <div
                                         class="page-canvas-wrap"
                                         style=move || format!("width: {}%;", zoom_pct.get())
@@ -2332,6 +2775,7 @@ pub fn WorkbenchPage(
                                             </div>
                                         </Show>
                                     </div>
+                                    </Show>
                                 </div>
 
                                 // RIGHT PANE: Clean Highlight-and-Edit Document Sheet
@@ -2481,6 +2925,9 @@ pub fn WorkbenchPage(
                                     });
                                     let img_url = page_img_src.get_untracked();
                                     let init_bid = issue_report_block_id.get_untracked();
+                                    let init_src_url = detail.with_untracked(|d| {
+                                        d.as_ref().and_then(|doc| doc.document.source_url.clone())
+                                    });
                                     let version = app_config.get_untracked().version;
                                     maybe_page.map(|pd| {
                                         view! {
@@ -2488,6 +2935,7 @@ pub fn WorkbenchPage(
                                                 page_detail=pd
                                                 page_image_url=img_url
                                                 initial_block_id=init_bid
+                                                initial_source_url=init_src_url
                                                 app_version=version
                                                 toast=toast
                                                 on_close=Callback::new(move |_| show_issue_report.set(false))

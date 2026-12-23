@@ -1,5 +1,6 @@
 use crate::a11y;
 use crate::api;
+use crate::share_state;
 use akshar_types::{BBox, BlockDto, CmapHealth, FontAuditEntry, PageDetail};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -73,6 +74,7 @@ pub struct IssueReportInput {
     pub scrubbed_blocks_text: Option<String>,
     pub redaction_count: usize,
     pub cropped_to_selection: bool,
+    pub source_url: Option<String>,
 }
 
 /// Map CSS pointer coordinates (`client`) over a displayed `<canvas>`
@@ -258,6 +260,21 @@ fn cmap_health_label(health: CmapHealth) -> &'static str {
 /// Format structured diagnostics for the GitHub issue `diagnostics` field.
 pub fn format_diagnostics(input: &IssueReportInput) -> String {
     let mut parts = Vec::new();
+
+    if let Some(raw_url) = input.source_url.as_deref()
+        && let Ok(valid_url) = share_state::validate_public_pdf_url(raw_url)
+    {
+        let repro_url = share_state::build_share_url(
+            share_state::PUBLIC_PLAYGROUND_BASE_URL,
+            &valid_url,
+            Some(input.page_number),
+            None,
+        );
+        parts.push(format!(
+            "- **Public PDF URL:** {valid_url}\n- **1-Click Repro Link (akshar Wasm):** [Open Page {} in akshar]({repro_url})",
+            input.page_number
+        ));
+    }
 
     parts.push(format!(
         "- **Runtime:** {}\n- **Version:** {}\n- **Page:** {}\n- **Extraction mode:** {}\n- **Selected blocks:** {}\n- **Screenshot:** {} ({} redaction box(es) applied)",
@@ -736,6 +753,7 @@ pub fn IssueReportModal(
     page_detail: PageDetail,
     page_image_url: String,
     initial_block_id: Option<String>,
+    initial_source_url: Option<String>,
     app_version: String,
     toast: RwSignal<Option<String>>,
     on_close: Callback<()>,
@@ -758,6 +776,7 @@ pub fn IssueReportModal(
     let category = RwSignal::new(ISSUE_CATEGORIES[0].to_string());
     let title = RwSignal::new(String::new());
     let summary = RwSignal::new(String::new());
+    let source_url_input = RwSignal::new(initial_source_url.unwrap_or_default());
     let selected_ids = RwSignal::new(initial_selected);
 
     let include_font_diagnostics = RwSignal::new(true);
@@ -942,6 +961,15 @@ pub fn IssueReportModal(
             scrubbed_blocks_text: Some(scrubbed_text.get_untracked()),
             redaction_count: total_redaction_boxes.get_untracked(),
             cropped_to_selection: crop_to_selection.get_untracked(),
+            source_url: {
+                let raw = source_url_input.get_untracked();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            },
         }
     };
 
@@ -1280,6 +1308,34 @@ pub fn IssueReportModal(
                                 placeholder="e.g., Words joined together in Preeti body paragraph"
                                 prop:value=move || title.get()
                                 on:input=move |ev| title.set(api::event_target_value(&ev))
+                            />
+                        </div>
+
+                        <div class="issue-field">
+                            <div class="row" style="justify-content: space-between; margin-bottom: 0.2rem;">
+                                <label class="issue-label" for="issue-source-url-input" style="margin: 0;">
+                                    "Public PDF URL (optional — adds 1-click CyberChef Repro Link)"
+                                </label>
+                                {move || {
+                                    let val = source_url_input.get();
+                                    if val.trim().is_empty() {
+                                        ().into_any()
+                                    } else if share_state::validate_public_pdf_url(&val).is_ok() {
+                                        view! { <span class="badge badge-gold">"✓ Repro Link Ready"</span> }.into_any()
+                                    } else {
+                                        view! { <span class="badge badge-red">"Invalid http(s) URL"</span> }.into_any()
+                                    }
+                                }}
+                            </div>
+                            <input
+                                type="url"
+                                class="input mono"
+                                style="font-size: 0.82rem;"
+                                id="issue-source-url-input"
+                                    data-testid="issue-source-url-input"
+                                placeholder="https://www.moljpa.gov.np/public/uploads/...pdf (only for public PDFs)"
+                                prop:value=move || source_url_input.get()
+                                on:input=move |ev| source_url_input.set(api::event_target_value(&ev))
                             />
                         </div>
 
@@ -1663,6 +1719,7 @@ mod tests {
             scrubbed_blocks_text: None,
             redaction_count: 2,
             cropped_to_selection: true,
+            source_url: None,
         }
     }
 
@@ -1851,5 +1908,29 @@ mod tests {
         let md_no_fonts = format_markdown_report(&input);
         assert!(!md_no_fonts.contains("Font & CMap Audit"));
         assert!(!md_no_fonts.contains("ABCDEF+Preeti"));
+    }
+
+    #[test]
+    fn includes_cyberchef_repro_link_when_public_source_url_is_present() {
+        let mut input = sample_input();
+        input.source_url = Some(
+            "https://www.moljpa.gov.np/public/uploads/d869b9f2-3bca-429a-a795-478b4fc02d2c.pdf"
+                .to_string(),
+        );
+        let diag = format_diagnostics(&input);
+        let expected_repro = "https://nextdoorhacker.com/akshar/#pdf=https%3A%2F%2Fwww.moljpa.gov.np%2Fpublic%2Fuploads%2Fd869b9f2-3bca-429a-a795-478b4fc02d2c.pdf&page=2";
+        assert!(
+            diag.contains(expected_repro),
+            "Expected CyberChef repro link in diagnostics, got:\n{diag}"
+        );
+
+        let gh_url = build_github_issue_url(&input);
+        assert!(gh_url.contains(&percent_encode(expected_repro)));
+        assert!(gh_url.len() <= MAX_GITHUB_URL_LEN);
+
+        // Dangerous schemes must never be embedded as repro links
+        input.source_url = Some("javascript:alert(1)".to_string());
+        let diag_bad = format_diagnostics(&input);
+        assert!(!diag_bad.contains("Repro Link"));
     }
 }

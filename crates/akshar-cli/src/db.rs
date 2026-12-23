@@ -4,9 +4,10 @@ use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
     ApiFormat, ArenaCandidateChoice, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest,
     ArenaVoteResponse, BBox, BlockDto, BlockStyle, BsDateMention, DocumentDetail, DocumentSummary,
-    DomainTag, FailureTag, FontAuditEntry, LegacyFont, PageDetail, PageSummary, RevisionDto,
-    SearchHitDto, UpdateBlockRequest, UpdateDocumentMetaRequest, UpdateSettingsRequest,
-    VerificationState, aggregate_document_fonts, devanagari_digits_to_ascii,
+    DomainTag, FailureTag, FontAuditEntry, LegacyFont, PORTABLE_STATE_SCHEMA_VERSION, PageDetail,
+    PageSummary, PortableDocumentState, RevisionDto, SearchHitDto, UpdateBlockRequest,
+    UpdateDocumentMetaRequest, UpdateSettingsRequest, VerificationState, aggregate_document_fonts,
+    devanagari_digits_to_ascii, extract_bs_dates,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -79,6 +80,7 @@ impl Database {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 notes TEXT NOT NULL DEFAULT '',
                 pdf_path TEXT NOT NULL,
+                source_url TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -157,6 +159,7 @@ impl Database {
         )?;
 
         // Idempotent schema migrations for existing SQLite databases
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN source_url TEXT", []);
         let _ = conn.execute("ALTER TABLE pages ADD COLUMN width_pt REAL NOT NULL DEFAULT 595.0", []);
         let _ = conn.execute("ALTER TABLE pages ADD COLUMN height_pt REAL NOT NULL DEFAULT 842.0", []);
         let _ = conn.execute("ALTER TABLE blocks ADD COLUMN style_json TEXT NOT NULL DEFAULT ''", []);
@@ -261,9 +264,32 @@ impl Database {
         pdf_path: &str,
         extracted: &ExtractedDocument,
     ) -> Result<DocumentSummary> {
+        self.insert_extracted_document_with_source(
+            filename,
+            sha256,
+            domain_tag,
+            is_gold_honeypot_doc,
+            pdf_path,
+            None,
+            extracted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_extracted_document_with_source(
+        &self,
+        filename: &str,
+        sha256: &str,
+        domain_tag: DomainTag,
+        is_gold_honeypot_doc: bool,
+        pdf_path: &str,
+        source_url: Option<&str>,
+        extracted: &ExtractedDocument,
+    ) -> Result<DocumentSummary> {
         let doc_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let bs_dates_json = serde_json::to_string(&extracted.bs_dates)?;
+        let clean_source = source_url.map(str::trim).filter(|s| !s.is_empty());
 
         {
             let mut conn = self.conn.lock().unwrap();
@@ -271,8 +297,8 @@ impl Database {
 
             tx.execute(
                 "INSERT INTO documents
-                 (id, filename, sha256, domain_tag, is_gold_honeypot_doc, page_count, status, bs_dates_json, tags_json, notes, pdf_path, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ingested', ?7, '[]', '', ?8, ?9, ?9)",
+                 (id, filename, sha256, domain_tag, is_gold_honeypot_doc, page_count, status, bs_dates_json, tags_json, notes, pdf_path, source_url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ingested', ?7, '[]', '', ?8, ?9, ?10, ?10)",
                 params![
                     doc_id,
                     filename,
@@ -282,6 +308,7 @@ impl Database {
                     extracted.page_count as i64,
                     bs_dates_json,
                     pdf_path,
+                    clean_source,
                     now,
                 ],
             )?;
@@ -397,7 +424,8 @@ impl Database {
                  COUNT(b.id) AS total_blocks,
                  COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
                  json_group_array(DISTINCT b.font_name) AS fonts_json,
-                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
+                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json,
+                 d.source_url, d.pdf_path
              FROM documents d
              LEFT JOIN pages p ON p.document_id = d.id
              LEFT JOIN blocks b ON b.page_id = p.id
@@ -411,7 +439,8 @@ impl Database {
                  COUNT(b.id) AS total_blocks,
                  COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
                  json_group_array(DISTINCT b.font_name) AS fonts_json,
-                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
+                 (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json,
+                 d.source_url, d.pdf_path
              FROM documents d
              LEFT JOIN pages p ON p.document_id = d.id
              LEFT JOIN blocks b ON b.page_id = p.id
@@ -427,6 +456,385 @@ impl Database {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
+    }
+
+    pub fn find_document_by_sha256(&self, sha256: &str) -> Result<Option<DocumentSummary>> {
+        let trimmed = sha256.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let doc_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM documents WHERE sha256 = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match doc_id {
+            Some(id) => get_document_summary_conn(&conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_document_by_source_url(&self, source_url: &str) -> Result<Option<DocumentSummary>> {
+        let trimmed = source_url.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let doc_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM documents WHERE source_url = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match doc_id {
+            Some(id) => get_document_summary_conn(&conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn attach_pdf_to_document(
+        &self,
+        doc_id: &str,
+        pdf_path: &str,
+        sha256: &str,
+        source_url: Option<&str>,
+    ) -> Result<Option<DocumentSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let clean_source = source_url.map(str::trim).filter(|s| !s.is_empty());
+        let updated = conn.execute(
+            "UPDATE documents
+             SET pdf_path = ?2,
+                 sha256 = CASE WHEN TRIM(sha256) = '' THEN ?3 ELSE sha256 END,
+                 source_url = COALESCE(?4, source_url),
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![doc_id, pdf_path, sha256, clean_source, now],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        get_document_summary_conn(&conn, doc_id)
+    }
+
+    pub fn set_document_source_url(
+        &self,
+        doc_id: &str,
+        source_url: Option<&str>,
+    ) -> Result<Option<DocumentSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let clean_source = source_url.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE documents SET source_url = ?2, updated_at = ?3 WHERE id = ?1",
+            params![doc_id, clean_source, now],
+        )?;
+        get_document_summary_conn(&conn, doc_id)
+    }
+
+    pub fn export_portable_state(&self, doc_id: &str) -> Result<Option<PortableDocumentState>> {
+        let Some(detail) = self.get_document_detail(doc_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(PortableDocumentState::from_detail(
+            &detail,
+            Utc::now().to_rfc3339(),
+        )))
+    }
+
+    /// Import a `.akshar.json` `PortableDocumentState`.
+    ///
+    /// - If `target_doc_id` is supplied, OR a local document with the same non-empty `sha256`
+    ///   already exists, overlays all block edits, styles, English text, verification states,
+    ///   page approvals, notes, tags, status, and source URL onto that existing document while
+    ///   recording undoable revisions and preserving its PDF binary.
+    /// - Otherwise creates a new state-only editable document (`pdf_path = ""`, `has_pdf = false`)
+    ///   populated with every page and block from the JSON so the user can edit immediately and
+    ///   attach the matching PDF later.
+    pub fn import_portable_state(
+        &self,
+        state: &PortableDocumentState,
+        target_doc_id: Option<&str>,
+    ) -> Result<DocumentSummary> {
+        if state.schema_version == 0 || state.schema_version > PORTABLE_STATE_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "Unsupported portable state schema_version {} (supported: 1..={})",
+                state.schema_version,
+                PORTABLE_STATE_SCHEMA_VERSION
+            ));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+
+        let existing_doc_id: Option<String> = if let Some(tid) = target_doc_id.filter(|s| !s.trim().is_empty()) {
+            let exists: Option<String> = conn
+                .query_row("SELECT id FROM documents WHERE id = ?1", params![tid], |r| r.get(0))
+                .optional()?;
+            if exists.is_none() {
+                return Err(anyhow!("Target document `{tid}` not found"));
+            }
+            exists
+        } else if !state.sha256.trim().is_empty() {
+            conn.query_row(
+                "SELECT id FROM documents WHERE sha256 = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![state.sha256.trim()],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        let tx = conn.transaction()?;
+
+        let final_doc_id = if let Some(doc_id) = existing_doc_id {
+            // Overlay onto existing document (preserving pdf_path & recording undoable revisions)
+            let tags_json = serde_json::to_string(&state.tags)?;
+            let clean_source = state
+                .source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status = if state.status.trim().is_empty() {
+                "ingested"
+            } else {
+                state.status.trim()
+            };
+            let domain = DomainTag::from_str_lossy(&state.domain_tag);
+
+            tx.execute(
+                "UPDATE documents
+                 SET status = ?2,
+                     domain_tag = ?3,
+                     tags_json = ?4,
+                     notes = ?5,
+                     source_url = COALESCE(?6, source_url),
+                     updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    doc_id,
+                    status,
+                    domain.as_str(),
+                    tags_json,
+                    state.notes,
+                    clean_source,
+                    now,
+                ],
+            )?;
+
+            for p_state in &state.pages {
+                let page_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM pages WHERE document_id = ?1 AND page_number = ?2",
+                        params![doc_id, p_state.page_number as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(page_id) = page_id else {
+                    continue;
+                };
+                tx.execute(
+                    "UPDATE pages SET approved = ?2 WHERE id = ?1",
+                    params![page_id, i32::from(p_state.approved)],
+                )?;
+
+                for b_state in &p_state.blocks {
+                    let existing_blk: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT id, current_unicode_text FROM blocks WHERE page_id = ?1 AND block_order = ?2",
+                            params![page_id, b_state.block_order as i64],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((block_id, prev_text)) = existing_blk else {
+                        continue;
+                    };
+
+                    if prev_text != b_state.current_unicode_text {
+                        let rev_id = Uuid::new_v4().to_string();
+                        tx.execute(
+                            "INSERT INTO revisions (id, block_id, previous_text, new_text, font_override, reason, created_at)
+                             VALUES (?1, ?2, ?3, ?4, NULL, 'import_state_json', ?5)",
+                            params![
+                                rev_id,
+                                block_id,
+                                prev_text,
+                                b_state.current_unicode_text,
+                                now,
+                            ],
+                        )?;
+                    }
+
+                    let style_json = serde_json::to_string(&b_state.style)?;
+                    tx.execute(
+                        "UPDATE blocks
+                         SET current_unicode_text = ?2,
+                             english_text = ?3,
+                             style_json = ?4,
+                             verification_state = ?5
+                         WHERE id = ?1",
+                        params![
+                            block_id,
+                            b_state.current_unicode_text,
+                            b_state.english_text,
+                            style_json,
+                            b_state.verification_state.as_str(),
+                        ],
+                    )?;
+
+                    sync_fts(
+                        &tx,
+                        &block_id,
+                        &b_state.current_unicode_text,
+                        b_state.english_text.as_deref(),
+                    )?;
+                }
+            }
+
+            // Refresh BS dates after overlaying edited text
+            let mut text_stmt = tx.prepare(
+                "SELECT b.current_unicode_text
+                 FROM blocks b
+                 JOIN pages p ON p.id = b.page_id
+                 WHERE p.document_id = ?1
+                 ORDER BY p.page_number ASC, b.block_order ASC",
+            )?;
+            let all_texts: Vec<String> = text_stmt
+                .query_map(params![doc_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(text_stmt);
+            let combined = all_texts.join("\n");
+            let bs_dates_json = serde_json::to_string(&extract_bs_dates(&combined))?;
+            tx.execute(
+                "UPDATE documents SET bs_dates_json = ?2 WHERE id = ?1",
+                params![doc_id, bs_dates_json],
+            )?;
+
+            doc_id
+        } else {
+            // Create a new state-only editable document (pdf_path = "" -> has_pdf = false)
+            let doc_id = Uuid::new_v4().to_string();
+            let filename = if state.filename.trim().is_empty() {
+                "imported-state.pdf"
+            } else {
+                state.filename.trim()
+            };
+            let domain = DomainTag::from_str_lossy(&state.domain_tag);
+            let status = if state.status.trim().is_empty() {
+                "ingested"
+            } else {
+                state.status.trim()
+            };
+            let tags_json = serde_json::to_string(&state.tags)?;
+            let clean_source = state
+                .source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut all_text = String::new();
+            for p in &state.pages {
+                for b in &p.blocks {
+                    all_text.push_str(&b.current_unicode_text);
+                    all_text.push('\n');
+                }
+            }
+            let bs_dates_json = serde_json::to_string(&extract_bs_dates(&all_text))?;
+
+            tx.execute(
+                "INSERT INTO documents
+                 (id, filename, sha256, domain_tag, is_gold_honeypot_doc, page_count, status, bs_dates_json, tags_json, notes, pdf_path, source_url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?11)",
+                params![
+                    doc_id,
+                    filename,
+                    state.sha256.trim(),
+                    domain.as_str(),
+                    state.pages.len() as i64,
+                    status,
+                    bs_dates_json,
+                    tags_json,
+                    state.notes,
+                    clean_source,
+                    now,
+                ],
+            )?;
+
+            for p_state in &state.pages {
+                let page_id = Uuid::new_v4().to_string();
+                let font_audit_json = serde_json::to_string(&p_state.font_audit)?;
+                let mode = if p_state.extraction_mode.trim().is_empty() {
+                    "portable_state_json"
+                } else {
+                    p_state.extraction_mode.trim()
+                };
+                tx.execute(
+                    "INSERT INTO pages (id, document_id, page_number, width_pt, height_pt, extraction_mode, font_audit_json, approved)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        page_id,
+                        doc_id,
+                        p_state.page_number as i64,
+                        p_state.width_pt as f64,
+                        p_state.height_pt as f64,
+                        mode,
+                        font_audit_json,
+                        i32::from(p_state.approved),
+                    ],
+                )?;
+
+                for b_state in &p_state.blocks {
+                    let block_id = Uuid::new_v4().to_string();
+                    let bbox_json = serde_json::to_string(&b_state.bbox)?;
+                    let style_json = serde_json::to_string(&b_state.style)?;
+                    let transcoded = if b_state.transcoded_text.is_empty() {
+                        &b_state.current_unicode_text
+                    } else {
+                        &b_state.transcoded_text
+                    };
+                    tx.execute(
+                        "INSERT INTO blocks
+                         (id, page_id, block_order, bbox_json, raw_text, font_name, font_fingerprint,
+                          transcoded_text, vision_ocr_text, current_unicode_text, english_text,
+                          confidence_score, verification_state, is_honeypot, honeypot_gold_text, style_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, 0, NULL, ?13)",
+                        params![
+                            block_id,
+                            page_id,
+                            b_state.block_order as i64,
+                            bbox_json,
+                            b_state.raw_text,
+                            b_state.font_name,
+                            b_state.font_fingerprint,
+                            transcoded,
+                            b_state.current_unicode_text,
+                            b_state.english_text,
+                            b_state.confidence,
+                            b_state.verification_state.as_str(),
+                            style_json,
+                        ],
+                    )?;
+
+                    sync_fts(
+                        &tx,
+                        &block_id,
+                        &b_state.current_unicode_text,
+                        b_state.english_text.as_deref(),
+                    )?;
+                }
+            }
+
+            doc_id
+        };
+
+        tx.commit()?;
+        get_document_summary_conn(&conn, &final_doc_id)?
+            .ok_or_else(|| anyhow!("imported document missing after commit"))
     }
 
     pub fn get_document_summary(&self, doc_id: &str) -> Result<Option<DocumentSummary>> {
@@ -537,6 +945,18 @@ impl Database {
             conn.execute(
                 "UPDATE documents SET notes = ?2, updated_at = ?3 WHERE id = ?1",
                 params![doc_id, notes, now],
+            )?;
+        }
+        if let Some(source_url) = &req.source_url {
+            let trimmed = source_url.trim();
+            let val: Option<&str> = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            conn.execute(
+                "UPDATE documents SET source_url = ?2, updated_at = ?3 WHERE id = ?1",
+                params![doc_id, val, now],
             )?;
         }
         get_document_summary_conn(&conn, doc_id)
@@ -1384,11 +1804,15 @@ fn row_to_document_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSu
             .take(6)
             .collect()
     };
+    let source_url: Option<String> = r.get(16)?;
+    let pdf_path: String = r.get(17)?;
 
     Ok(DocumentSummary {
         id: r.get(0)?,
         filename: r.get(1)?,
         sha256: r.get(2)?,
+        source_url,
+        has_pdf: !pdf_path.trim().is_empty(),
         domain_tag: DomainTag::from_str_lossy(r.get_ref(3)?.as_str()?),
         is_gold_honeypot_doc: r.get::<_, i64>(4)? != 0,
         page_count: r.get::<_, i64>(5)? as usize,
@@ -1413,7 +1837,8 @@ fn get_document_summary_conn(conn: &Connection, doc_id: &str) -> Result<Option<D
              COUNT(b.id) AS total_blocks,
              COALESCE(SUM(CASE WHEN b.verification_state = 'verified_gold' THEN 1 ELSE 0 END), 0) AS verified_blocks,
              json_group_array(DISTINCT b.font_name) AS fonts_json,
-             (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json
+             (SELECT json_group_array(p2.font_audit_json) FROM pages p2 WHERE p2.document_id = d.id) AS page_audits_json,
+             d.source_url, d.pdf_path
          FROM documents d
          LEFT JOIN pages p ON p.document_id = d.id
          LEFT JOIN blocks b ON b.page_id = p.id

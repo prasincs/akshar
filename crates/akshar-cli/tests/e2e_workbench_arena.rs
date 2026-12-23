@@ -3,9 +3,10 @@ use akshar_cli::server::{AppState, build_router};
 use akshar_pdf::extract_document_from_bytes;
 use akshar_types::{
     ArenaCandidateChoice, ArenaVoteRequest, ArenaVoteResponse, DocumentDetail, DocumentSummary,
-    DomainTag, FailureTag, FontEncodingKind, HfPreferenceRecord, LegacyFont, PageSummary,
-    RegressionRecord, SearchHitDto, UpdateBlockRequest, UpdateDocumentMetaRequest,
-    UpdatePageRequest, VerificationState,
+    DomainTag, FailureTag, FontEncodingKind, HfPreferenceRecord, ImportUrlRequest, LegacyFont,
+    PORTABLE_STATE_SCHEMA_VERSION, PageSummary, PortableDocumentState, RegressionRecord,
+    RevisionDto, SearchHitDto, UpdateBlockRequest, UpdateDocumentMetaRequest, UpdatePageRequest,
+    VerificationState,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -160,6 +161,7 @@ async fn e2e_private_workbench_edit_fts5_and_krilla_roundtrip() {
         domain_tag: Some(DomainTag::SupremeCourtNkp),
         tags: Some(vec!["writ".to_string(), "2081".to_string()]),
         notes: Some("Verified bench citation".to_string()),
+        source_url: None,
     };
     let resp = app
         .clone()
@@ -1094,4 +1096,357 @@ async fn api_search_supports_standard_exact_regex_flags_and_opt_in_fuzzy() {
     let err_json: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(err_json.get("error").and_then(|v| v.as_str()).is_some());
+}
+
+#[tokio::test]
+async fn e2e_portable_state_json_export_overlay_reload_and_ssrf_guard() {
+    let pdf = build_synthetic_pdf_with_preeti_and_english();
+    let boundary = "STATEBOUNDARY789";
+    let body = multipart_pdf_body(boundary, "rajpatra_act_2081.pdf", "rajpatra", &pdf);
+    let source_pdf_url =
+        "https://www.moljpa.gov.np/public/uploads/d869b9f2-3bca-429a-a795-478b4fc02d2c.pdf";
+
+    // Instance A: upload PDF, attach source_url, edit block 0, approve page 1, export .akshar.json
+    let tmp_a = tempfile::tempdir().unwrap();
+    let state_a = Arc::new(AppState::new(tmp_a.path().to_path_buf(), false, None).unwrap());
+    let app_a = build_router(state_a);
+
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let doc_a: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(doc_a.has_pdf);
+
+    // Save metadata including source_url
+    let meta_req = UpdateDocumentMetaRequest {
+        filename: None,
+        status: Some("in_review".to_string()),
+        domain_tag: Some(DomainTag::Rajpatra),
+        tags: Some(vec!["gazette".to_string(), "reviewed".to_string()]),
+        notes: Some("Edited by Reviewer A".to_string()),
+        source_url: Some(source_pdf_url.to_string()),
+    };
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/documents/{}", doc_a.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&meta_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated_meta: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(updated_meta.source_url.as_deref(), Some(source_pdf_url));
+
+    // Approve page 1 and edit block 0
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/documents/{}/pages/1", doc_a.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&UpdatePageRequest { approved: true }).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}", doc_a.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail_a: DocumentDetail =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let blk0 = &detail_a.pages[0].blocks[0];
+    let edited_text = "नेपाल सरकार राजपत्र संशोधित पाठ २०८१";
+    let custom_style = akshar_types::BlockStyle {
+        font_size_pt: 13.0,
+        bold: true,
+        italic: true,
+        underline: false,
+        align: akshar_types::TextAlign::Center,
+        indent_pt: 6.0,
+        line_spacing: 1.45,
+    };
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/blocks/{}", blk0.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateBlockRequest {
+                        current_unicode_text: edited_text.to_string(),
+                        english_text: Some("Government of Nepal Amended Gazette 2081".to_string()),
+                        font_override: None,
+                        reason: Some("reviewer_a_edit".to_string()),
+                        mark_verified: Some(true),
+                        style: Some(custom_style.clone()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Export GET /api/documents/{id}/state.json
+    let resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}/state.json", doc_a.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let disp = resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        disp.contains(".akshar.json"),
+        "expected .akshar.json Content-Disposition, got {disp}"
+    );
+    let exported_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let portable: PortableDocumentState = serde_json::from_slice(&exported_bytes).unwrap();
+    assert_eq!(portable.schema_version, PORTABLE_STATE_SCHEMA_VERSION);
+    assert_eq!(portable.sha256, doc_a.sha256);
+    assert_eq!(portable.source_url.as_deref(), Some(source_pdf_url));
+    assert_eq!(portable.status, "in_review");
+    assert_eq!(portable.tags, vec!["gazette", "reviewed"]);
+    assert_eq!(portable.notes, "Edited by Reviewer A");
+    assert!(portable.pages[0].approved);
+    assert!(portable.pages[0].blocks[0].edited);
+    assert_eq!(portable.pages[0].blocks[0].current_unicode_text, edited_text);
+    assert_eq!(portable.pages[0].blocks[0].style, custom_style);
+
+    // Instance B (no PDF yet): POST /api/documents/import-state creates state-only doc (has_pdf = false)
+    let tmp_b = tempfile::tempdir().unwrap();
+    let state_b = Arc::new(AppState::new(tmp_b.path().to_path_buf(), false, None).unwrap());
+    let app_b = build_router(state_b);
+
+    let resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents/import-state")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(exported_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc_b: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!doc_b.has_pdf);
+    assert_eq!(doc_b.source_url.as_deref(), Some(source_pdf_url));
+    assert_eq!(doc_b.notes, "Edited by Reviewer A");
+
+    // Requesting page image before attaching PDF returns clean 404 (not 500)
+    let resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}/pages/1/image", doc_b.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Attach matching PDF to state-only doc -> restores hayro rendering while preserving edits!
+    let resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/documents/{}/attach-pdf", doc_b.id))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let attached_b: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(attached_b.has_pdf);
+
+    let resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}/pages/1/image", doc_b.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let png_b = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_b.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // Instance C (matching PDF ALREADY uploaded locally): POST /api/documents/import-state OVERLAYS
+    // edits, styles, approvals & metadata onto existing doc and records undoable revisions!
+    let tmp_c = tempfile::tempdir().unwrap();
+    let state_c = Arc::new(AppState::new(tmp_c.path().to_path_buf(), false, None).unwrap());
+    let app_c = build_router(state_c);
+
+    let resp = app_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let orig_c: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    let resp = app_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/documents/import-state")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(exported_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let overlaid_c: DocumentSummary =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    // Must overlay onto the SAME document ID and preserve its PDF!
+    assert_eq!(overlaid_c.id, orig_c.id);
+    assert!(overlaid_c.has_pdf);
+    assert_eq!(overlaid_c.source_url.as_deref(), Some(source_pdf_url));
+    assert_eq!(overlaid_c.tags, vec!["gazette", "reviewed"]);
+    assert_eq!(overlaid_c.notes, "Edited by Reviewer A");
+    assert_eq!(overlaid_c.status, "in_review");
+
+    let resp = app_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/documents/{}", orig_c.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail_c: DocumentDetail =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(detail_c.pages[0].page.approved);
+    let overlaid_blk0 = &detail_c.pages[0].blocks[0];
+    assert_eq!(overlaid_blk0.current_unicode_text, edited_text);
+    assert_eq!(
+        overlaid_blk0.english_text.as_deref(),
+        Some("Government of Nepal Amended Gazette 2081")
+    );
+    assert_eq!(overlaid_blk0.style, custom_style);
+    assert_eq!(
+        overlaid_blk0.verification_state,
+        VerificationState::VerifiedGold
+    );
+
+    // Confirm an undoable revision was recorded on block 0
+    let resp = app_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/blocks/{}/revisions", overlaid_blk0.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let revs: Vec<RevisionDto> =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        revs.iter().any(|r| r.reason == "import_state_json" && r.new_text == edited_text),
+        "expected import_state_json revision, got {revs:?}"
+    );
+
+    // SSRF guard checks on POST /api/documents/import-url
+    for (bad_url, expected_status) in [
+        ("http://127.0.0.1:8080/internal.pdf", StatusCode::FORBIDDEN),
+        ("http://169.254.169.254/latest/meta-data/", StatusCode::FORBIDDEN),
+        ("file:///etc/passwd", StatusCode::BAD_REQUEST),
+    ] {
+        let req_body = serde_json::to_vec(&ImportUrlRequest {
+            url: bad_url.to_string(),
+            domain_tag: None,
+        })
+        .unwrap();
+        let resp = app_c
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/documents/import-url")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "expected {expected_status} for SSRF URL `{bad_url}`"
+        );
+    }
 }

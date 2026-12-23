@@ -1748,3 +1748,105 @@ table.doc-table th {
     scroll-behavior: auto !important;
   }
 }
+
+/* CyberChef-style #pdf=... Share Banner, CORS Fallback, Share Popover & State-Only Placeholder */
+.share-banner {
+  background: var(--blue-soft);
+  border-color: #93c5fd;
+  margin-bottom: 0.75rem;
+}
+
+.share-cors-card {
+  background: var(--amber-soft);
+  border: 1.5px solid #f59e0b;
+  margin-bottom: 0.75rem;
+}
+
+.share-error-card {
+  background: var(--accent-soft);
+  border: 1.5px solid #fca5a5;
+  margin-bottom: 0.75rem;
+}
+
+.intake-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 0.95fr);
+  gap: 0.75rem;
+  align-items: stretch;
+  margin-bottom: 1rem;
+}
+
+.intake-dropzone {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.intake-or-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.intake-or-divider span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: var(--ink-muted);
+  letter-spacing: 0.04em;
+}
+
+.intake-url-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border: 1.5px solid #bfdbfe;
+  background: linear-gradient(135deg, #ffffff 0%, #eff6ff 100%);
+}
+
+@media (max-width: 900px) {
+  .intake-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.share-popover {
+  min-width: 360px;
+  max-width: 440px;
+  padding: 0.8rem 0.9rem;
+}
+
+.share-url-box {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  padding: 0.45rem 0.55rem;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  word-break: break-all;
+  max-height: 92px;
+  overflow-y: auto;
+  user-select: all;
+}
+
+.missing-pdf-card {
+  padding: 2rem 1.35rem;
+  border-radius: 10px;
+  border: 1.5px dashed rgba(148, 163, 184, 0.45);
+  background: rgba(15, 23, 42, 0.65);
+  text-align: center;
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}

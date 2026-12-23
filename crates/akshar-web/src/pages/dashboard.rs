@@ -1,10 +1,11 @@
 use crate::a11y;
 use crate::api;
+use crate::share_state;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::{SearchOptions, resolve_font, romanized_to_devanagari};
 use akshar_types::{
     AppConfigDto, CmapHealth, DocumentFontInfo, DocumentSummary, DomainTag, FontEncodingKind,
-    SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
+    PortableDocumentState, SearchHitDto, UpdateDocumentMetaRequest, clean_pdf_font_name,
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -13,6 +14,7 @@ use leptos_router::NavigateOptions;
 use leptos_router::components::A;
 use leptos_router::hooks::use_navigate;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 #[component]
 pub fn DashboardPage(
@@ -40,9 +42,14 @@ pub fn DashboardPage(
     let selected_doc_idx = RwSignal::new(0usize);
     let dash_vim_prefix = RwSignal::new(VimPrefixState::default());
     let dash_prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
+    let state_input_ref = NodeRef::<leptos::html::Input>::new();
+    let url_input = RwSignal::new(String::new());
+    let url_trigger_seq = StoredValue::new_local(0u64);
+    let share_trigger = use_context::<RwSignal<Option<(u64, share_state::PdfShareTarget)>>>();
     let navigate = use_navigate();
 
     // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
+    let nav_for_keys = navigate.clone();
     let dash_key_handle = window_event_listener(ev::keydown, move |ev| {
         if a11y::is_any_dialog_open() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
@@ -146,7 +153,7 @@ pub fn DashboardPage(
                 let idx = selected_doc_idx.get_untracked().min(docs.len().saturating_sub(1));
                 if let Some(doc) = docs.get(idx) {
                     ev.prevent_default();
-                    navigate(
+                    nav_for_keys(
                         &api::app_route(&format!("/doc/{}", doc.id)),
                         NavigateOptions {
                             resolve: false,
@@ -187,7 +194,53 @@ pub fn DashboardPage(
         reload_docs(d);
     });
 
+    let nav_for_state = navigate.clone();
     let handle_file_upload = move |file: web_sys::File| {
+        let lower_name = file.name().to_ascii_lowercase();
+        let nav = nav_for_state.clone();
+        if lower_name.ends_with(".akshar.json") || lower_name.ends_with(".json") {
+            uploading.set(true);
+            spawn_local(async move {
+                let text_res = JsFuture::from(file.text())
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string());
+                match text_res {
+                    Some(raw_json) => match serde_json::from_str::<PortableDocumentState>(&raw_json)
+                    {
+                        Ok(state) => match api::import_portable_state(&state, None).await {
+                            Ok(doc) => {
+                                toast.set(Some(if doc.has_pdf {
+                                    format!(
+                                        "Overlaid edited state onto {} (PDF preserved)",
+                                        doc.filename
+                                    )
+                                } else {
+                                    format!(
+                                        "Loaded edited state for {} (attach matching PDF to view scan)",
+                                        doc.filename
+                                    )
+                                }));
+                                reload_docs(domain_filter.get_untracked());
+                                nav(
+                                    &api::app_route(&format!("/doc/{}", doc.id)),
+                                    NavigateOptions {
+                                        resolve: false,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            Err(e) => toast.set(Some(format!("State import failed: {e}"))),
+                        },
+                        Err(e) => toast.set(Some(format!("Invalid .akshar.json file: {e}"))),
+                    },
+                    None => toast.set(Some("Could not read JSON file contents.".to_string())),
+                }
+                uploading.set(false);
+            });
+            return;
+        }
+
         let domain = upload_domain.get_untracked();
         uploading.set(true);
         spawn_local(async move {
@@ -205,13 +258,67 @@ pub fn DashboardPage(
         });
     };
 
+    let on_open_url_submit = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        let raw = url_input.get_untracked();
+        match share_state::validate_public_pdf_url(&raw) {
+            Ok(valid_url) => {
+                let hash = share_state::build_share_hash(&valid_url, None, None);
+                if let Some(win) = web_sys::window() {
+                    let current_hash = win.location().hash().unwrap_or_default();
+                    if current_hash == hash {
+                        if let Some(trig) = share_trigger {
+                            let seq = url_trigger_seq.get_value().wrapping_add(1);
+                            url_trigger_seq.set_value(seq);
+                            trig.set(Some((
+                                seq,
+                                share_state::PdfShareTarget {
+                                    pdf_url: valid_url,
+                                    page: None,
+                                    block: None,
+                                },
+                            )));
+                        }
+                    } else {
+                        let _ = win.location().set_hash(&hash);
+                    }
+                } else if let Some(trig) = share_trigger {
+                    let seq = url_trigger_seq.get_value().wrapping_add(1);
+                    url_trigger_seq.set_value(seq);
+                    trig.set(Some((
+                        seq,
+                        share_state::PdfShareTarget {
+                            pdf_url: valid_url,
+                            page: None,
+                            block: None,
+                        },
+                    )));
+                }
+            }
+            Err(e) => toast.set(Some(e)),
+        }
+    };
+
+    let handle_file_for_input = handle_file_upload.clone();
     let on_file_input = move |ev: web_sys::Event| {
         if let Some(target) = ev.target()
             && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
             && let Some(files) = input.files()
             && let Some(file) = files.get(0)
         {
-            handle_file_upload(file);
+            handle_file_for_input(file);
+            input.set_value("");
+        }
+    };
+
+    let handle_file_for_state = handle_file_upload.clone();
+    let on_state_file_input = move |ev: web_sys::Event| {
+        if let Some(target) = ev.target()
+            && let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>()
+            && let Some(files) = input.files()
+            && let Some(file) = files.get(0)
+        {
+            handle_file_for_state(file);
             input.set_value("");
         }
     };
@@ -506,8 +613,12 @@ pub fn DashboardPage(
                 </Show>
             </div>
 
-            // Upload dropzone (Private mode) or Public Corpus lock notice
-            {move || {
+            // Upload dropzone + Open PDF from URL + Import State JSON (Private mode) or Public Corpus lock notice
+            {
+                let on_file_input = on_file_input.clone();
+                let on_state_file_input = on_state_file_input.clone();
+                let on_drop = on_drop.clone();
+                move || {
                 let is_public = app_config.get().public_corpus;
                 if is_public {
                     view! {
@@ -523,100 +634,223 @@ pub fn DashboardPage(
                         </div>
                     }.into_any()
                 } else {
+                    let on_file_input = on_file_input.clone();
+                    let on_state_file_input = on_state_file_input.clone();
+                    let on_drop = on_drop.clone();
                     view! {
-                        <div
-                            class=move || if dragging.get() { "dropzone dragging" } else { "dropzone" }
-                            role="button"
-                            tabindex="0"
-                            aria-label="Upload a Nepali PDF file"
-                            data-testid="pdf-dropzone"
-                            style="margin-bottom: 1rem;"
-                            on:dragover=move |ev: web_sys::DragEvent| {
-                                ev.prevent_default();
-                                dragging.set(true);
-                            }
-                            on:dragleave=move |_| dragging.set(false)
-                            on:drop=on_drop
-                            on:click=move |ev: web_sys::MouseEvent| {
-                                if uploading.get_untracked() {
-                                    return;
+                        <div class="intake-grid" data-testid="landing-intake-grid">
+                            // Option 1: Drop or choose a local PDF / .akshar.json file
+                            <div
+                                class=move || if dragging.get() { "dropzone intake-dropzone dragging" } else { "dropzone intake-dropzone" }
+                                role="button"
+                                tabindex="0"
+                                aria-label="Upload a Nepali PDF or .akshar.json state file"
+                                data-testid="landing-file-dropzone"
+                                on:dragover=move |ev: web_sys::DragEvent| {
+                                    ev.prevent_default();
+                                    dragging.set(true);
                                 }
-                                if let Some(target) = ev.target()
-                                    && let Ok(el) = target.dyn_into::<web_sys::Element>()
-                                {
-                                    let tag = el.tag_name().to_ascii_uppercase();
-                                    if matches!(tag.as_str(), "SELECT" | "OPTION" | "BUTTON" | "INPUT" | "LABEL") {
+                                on:dragleave=move |_| dragging.set(false)
+                                on:drop=on_drop
+                                on:click=move |ev: web_sys::MouseEvent| {
+                                    if uploading.get_untracked() {
                                         return;
                                     }
-                                }
-                                if let Some(inp) = file_input_ref.get() {
-                                    inp.click();
-                                }
-                            }
-                            on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                if uploading.get_untracked() {
-                                    return;
-                                }
-                                if let Some(target) = ev.target()
-                                    && let Ok(el) = target.dyn_into::<web_sys::Element>()
-                                    && el.get_attribute("data-testid").as_deref() != Some("pdf-dropzone")
-                                {
-                                    return;
-                                }
-                                if ev.key() == "Enter" || ev.key() == " " {
-                                    ev.prevent_default();
+                                    if let Some(target) = ev.target()
+                                        && let Ok(el) = target.dyn_into::<web_sys::Element>()
+                                    {
+                                        let tag = el.tag_name().to_ascii_uppercase();
+                                        if matches!(tag.as_str(), "SELECT" | "OPTION" | "BUTTON" | "INPUT" | "LABEL") {
+                                            return;
+                                        }
+                                    }
                                     if let Some(inp) = file_input_ref.get() {
                                         inp.click();
                                     }
                                 }
-                            }
-                        >
-                            <div role="status" aria-live="polite" style="font-weight: 700; margin-bottom: 0.35rem;">
-                                {move || if uploading.get() {
-                                    "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
-                                } else {
-                                    "Drop a Nepali PDF here or click to upload"
-                                }}
-                            </div>
-                            <div class="row" style="justify-content: center; margin-top: 0.5rem;">
-                                <select
-                                    class="select"
-                                    aria-label="Document domain for uploaded PDF"
-                                    style="width: auto;"
-                                    prop:value=move || upload_domain.get()
-                                    on:change=move |ev| upload_domain.set(api::event_target_value(&ev))
-                                >
-                                    <option value="private">"Domain: Private"</option>
-                                    <option value="rajpatra">"Domain: Nepal Rajpatra"</option>
-                                    <option value="supreme_court_nkp">"Domain: Supreme Court (NKP)"</option>
-                                    <option value="civil_code">"Domain: Civil Code (Samhita)"</option>
-                                    <option value="nrb_directive">"Domain: NRB Directive"</option>
-                                    <option value="malpot_template">"Domain: Malpot Template"</option>
-                                </select>
-                                <button
-                                    type="button"
-                                    class="btn btn-primary"
-                                    data-testid="choose-pdf-btn"
-                                    disabled=move || uploading.get()
-                                    on:click=move |ev: web_sys::MouseEvent| {
-                                        ev.stop_propagation();
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    if uploading.get_untracked() {
+                                        return;
+                                    }
+                                    if let Some(target) = ev.target()
+                                        && let Ok(el) = target.dyn_into::<web_sys::Element>()
+                                        && el.get_attribute("data-testid").as_deref() != Some("landing-file-dropzone")
+                                    {
+                                        return;
+                                    }
+                                    if ev.key() == "Enter" || ev.key() == " " {
+                                        ev.prevent_default();
                                         if let Some(inp) = file_input_ref.get() {
                                             inp.click();
                                         }
                                     }
-                                >
-                                    "Choose PDF File"
-                                </button>
-                                <input
-                                    node_ref=file_input_ref
-                                    type="file"
-                                    accept=".pdf,application/pdf"
-                                    aria-label="Choose PDF file"
-                                    tabindex="-1"
-                                    class="sr-only"
-                                    disabled=move || uploading.get()
-                                    on:change=on_file_input
-                                />
+                                }
+                            >
+                                <div role="status" aria-live="polite" style="font-weight: 700; font-size: 0.98rem; margin-bottom: 0.25rem;">
+                                    {move || if uploading.get() {
+                                        "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
+                                    } else {
+                                        "📄 Drop a PDF or .akshar.json State File"
+                                    }}
+                                </div>
+                                <div style="font-size: 0.8rem; color: var(--ink-muted); margin-bottom: 0.7rem;">
+                                    {if api::IS_STATIC_WASM {
+                                        "Processed 100% locally in WebAssembly — your file never leaves your browser."
+                                    } else {
+                                        "Upload a Nepali legacy-TTF PDF or restore an exported .akshar.json edit snapshot."
+                                    }}
+                                </div>
+                                <div class="row" style="justify-content: center; gap: 0.45rem;">
+                                    <select
+                                        class="select"
+                                        aria-label="Document domain for uploaded PDF"
+                                        style="width: auto; font-size: 0.84rem; padding: 0.42rem 0.6rem;"
+                                        prop:value=move || upload_domain.get()
+                                        on:change=move |ev| upload_domain.set(api::event_target_value(&ev))
+                                    >
+                                        <option value="private">"Domain: Private"</option>
+                                        <option value="rajpatra">"Domain: Nepal Rajpatra"</option>
+                                        <option value="supreme_court_nkp">"Domain: Supreme Court (NKP)"</option>
+                                        <option value="civil_code">"Domain: Civil Code (Samhita)"</option>
+                                        <option value="nrb_directive">"Domain: NRB Directive"</option>
+                                        <option value="malpot_template">"Domain: Malpot Template"</option>
+                                    </select>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        data-testid="choose-pdf-btn"
+                                        disabled=move || uploading.get()
+                                        on:click=move |ev: web_sys::MouseEvent| {
+                                            ev.stop_propagation();
+                                            if let Some(inp) = file_input_ref.get() {
+                                                inp.click();
+                                            }
+                                        }
+                                    >
+                                        "Choose PDF File"
+                                    </button>
+                                    <input
+                                        node_ref=file_input_ref
+                                        type="file"
+                                        accept=".pdf,application/pdf"
+                                        aria-label="Choose PDF file"
+                                        tabindex="-1"
+                                        class="sr-only"
+                                        disabled=move || uploading.get()
+                                        on:change=on_file_input
+                                    />
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        data-testid="import-state-btn"
+                                        title="Import or overlay an exported .akshar.json state file"
+                                        disabled=move || uploading.get()
+                                        on:click=move |ev: web_sys::MouseEvent| {
+                                            ev.stop_propagation();
+                                            if let Some(inp) = state_input_ref.get() {
+                                                inp.click();
+                                            }
+                                        }
+                                    >
+                                        "Import .akshar.json"
+                                    </button>
+                                    <input
+                                        node_ref=state_input_ref
+                                        type="file"
+                                        accept=".json,.akshar.json,application/json"
+                                        aria-label="Import .akshar.json state file"
+                                        tabindex="-1"
+                                        class="sr-only"
+                                        disabled=move || uploading.get()
+                                        on:change=on_state_file_input
+                                    />
+                                </div>
+                            </div>
+
+                            <div class="intake-or-divider" aria-hidden="true">
+                                <span>"OR"</span>
+                            </div>
+
+                            // Option 2: Paste a public PDF URL (triggers CyberChef-style #pdf=... flow)
+                            <div class="card intake-url-card" data-testid="landing-url-card">
+                                <div style="font-weight: 700; font-size: 0.98rem; margin-bottom: 0.25rem;">
+                                    "🔗 Open PDF from Public URL"
+                                </div>
+                                <div style="font-size: 0.8rem; color: var(--ink-muted); margin-bottom: 0.65rem; line-height: 1.45;">
+                                    "Paste any public "
+                                    <code>"https://...pdf"</code>
+                                    " link — updates the address bar to "
+                                    <code>"#pdf=..."</code>
+                                    " so it is immediately shareable."
+                                </div>
+
+                                <form on:submit=on_open_url_submit>
+                                    <div class="row" style="gap: 0.45rem; flex-wrap: nowrap;">
+                                        <input
+                                            type="url"
+                                            class="input mono"
+                                            style="flex: 1; min-width: 0; font-size: 0.82rem; padding: 0.45rem 0.65rem;"
+                                            data-testid="import-url-input"
+                                            aria-label="Public PDF URL"
+                                            placeholder="https://www.moljpa.gov.np/public/uploads/...pdf"
+                                            prop:value=move || url_input.get()
+                                            on:input=move |ev| url_input.set(api::event_target_value(&ev))
+                                        />
+                                        <button
+                                            type="submit"
+                                            class="btn btn-primary"
+                                            style="white-space: nowrap;"
+                                            data-testid="import-url-btn"
+                                            disabled=move || uploading.get() || url_input.get().trim().is_empty()
+                                        >
+                                            "Open URL →"
+                                        </button>
+                                    </div>
+
+                                    {move || {
+                                        let raw = url_input.get();
+                                        if raw.trim().is_empty() {
+                                            ().into_any()
+                                        } else if let Ok(valid_url) = share_state::validate_public_pdf_url(&raw) {
+                                            let full_share = share_state::build_share_url(
+                                                &api::current_app_base_url(),
+                                                &valid_url,
+                                                None,
+                                                None,
+                                            );
+                                            let copy_target = full_share.clone();
+                                            view! {
+                                                <div class="row" style="margin-top: 0.5rem; justify-content: space-between; gap: 0.4rem;">
+                                                    <span
+                                                        class="mono"
+                                                        data-testid="landing-share-hash-preview"
+                                                        style="font-size: 0.72rem; color: var(--emerald); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;"
+                                                        title=full_share.clone()
+                                                    >
+                                                        {share_state::build_share_hash(&valid_url, None, None)}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        data-testid="landing-copy-share-url-btn"
+                                                        on:click=move |_| {
+                                                            api::copy_to_clipboard(&copy_target);
+                                                            toast.set(Some("Copied shareable #pdf= link to clipboard!".to_string()));
+                                                        }
+                                                    >
+                                                        "Copy Share Link"
+                                                    </button>
+                                                </div>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <div style="margin-top: 0.45rem; font-size: 0.74rem; color: var(--accent);">
+                                                    "Enter a valid http:// or https:// PDF URL."
+                                                </div>
+                                            }.into_any()
+                                        }
+                                    }}
+                                </form>
                             </div>
                         </div>
                     }.into_any()
@@ -764,6 +998,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: None,
                 notes: None,
+                source_url: None,
             },
             "Document renamed",
         );
@@ -783,6 +1018,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: None,
                 notes: Some(note),
+                source_url: None,
             },
             "Notes saved",
         );
@@ -806,6 +1042,7 @@ fn DocumentRow(
                     domain_tag: None,
                     tags: Some(next),
                     notes: None,
+                    source_url: None,
                 },
                 "Tag added",
             );
@@ -823,6 +1060,7 @@ fn DocumentRow(
                 domain_tag: None,
                 tags: Some(next),
                 notes: None,
+                source_url: None,
             },
             "Tag removed",
         );
@@ -888,8 +1126,14 @@ fn DocumentRow(
                     </div>
                 </Show>
 
-                <div style="font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.15rem;">
-                    {format!("{} page(s) · sha256:{}", doc.page_count, sha_short)}
+                <div class="row" style="gap: 0.35rem; font-size: 0.74rem; color: var(--ink-muted); margin-top: 0.15rem;">
+                    <span>{format!("{} page(s) · sha256:{}", doc.page_count, sha_short)}</span>
+                    {doc.source_url.as_ref().map(|u| view! {
+                        <span class="badge badge-blue" title=u.clone()>"🔗 URL"</span>
+                    })}
+                    {(!doc.has_pdf).then(|| view! {
+                        <span class="badge badge-warn" title="Loaded from .akshar.json — open to attach matching PDF">"State Only"</span>
+                    })}
                 </div>
 
                 // Inline Tags & Notes row
@@ -1022,6 +1266,7 @@ fn DocumentRow(
                                     domain_tag: Some(DomainTag::from_str_lossy(&d)),
                                     tags: None,
                                     notes: None,
+                                    source_url: None,
                                 },
                                 "Domain updated",
                             );
@@ -1172,6 +1417,7 @@ fn DocumentRow(
                                     domain_tag: None,
                                     tags: None,
                                     notes: None,
+                                    source_url: None,
                                 },
                                 "Status updated",
                             );
