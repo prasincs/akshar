@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+image-preprocess = ["akshar-types/image-preprocess"]
+
 [dependencies]
 akshar-types.workspace = true
 akshar-transcode.workspace = true

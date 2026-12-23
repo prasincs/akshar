@@ -1,5 +1,13 @@
 pub mod image_crop;
 pub use image_crop::{AutoCropMode, CropRect, detect_document_crop_rgba};
+#[cfg(feature = "image-preprocess")]
+pub mod image_preprocess;
+#[cfg(feature = "image-preprocess")]
+pub use image_preprocess::{
+    PreprocessOptions, Quad, detect_document_quad_rgba, detect_text_line_bboxes_rgba,
+    estimate_deskew_angle_rgba, rotate_rgba_bilinear, sauvola_binarize_rgba,
+    suppress_stamps_rgba, warp_perspective_rgba,
+};
 
 use nepdate::NepaliDate;
 use serde::{Deserialize, Serialize};

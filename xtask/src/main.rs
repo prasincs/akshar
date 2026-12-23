@@ -117,7 +117,7 @@ fn build_static(public_url: Option<&str>) -> Result<()> {
             "--config",
             "Trunk.static.toml",
             "--features",
-            "static-wasm",
+            "static-wasm,image-preprocess",
             "--public-url",
             &effective_public_url,
         ]);

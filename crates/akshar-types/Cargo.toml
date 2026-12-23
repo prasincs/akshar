@@ -8,6 +8,10 @@ repository.workspace = true
 authors.workspace = true
 description = "Shared serde DTOs and Bikram Sambat date utilities for akshar (native + wasm32)"
 
+[features]
+default = []
+image-preprocess = []
+
 [dependencies]
 serde.workspace = true
 nepdate.workspace = true
