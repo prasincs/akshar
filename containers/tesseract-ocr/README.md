@@ -55,3 +55,21 @@ Useful flags:
 - `--save-outputs /tmp/akshar-ocr-bench` — keep derivative PNGs and `.txt` outputs for inspection
 - `--json /tmp/akshar-ocr-bench.json` — emit structured JSON metrics
 - `--show-sample` — print a short text snippet per variant (omitted by default to avoid echoing private scan text)
+
+## Batch Archival Benchmark (`EAP272/1/1` via IIIF)
+
+Download a polite, rate-limited batch of public historical Nepali ephemera scans
+from the British Library Endangered Archives Programme (`EAP272/1/1`, digitised
+by Madan Puraskar Pustakalaya) into gitignored `corpus-cache/eap272/` and
+benchmark every preprocessing variant side-by-side:
+
+```bash
+# Download 10 Devanagari items (IIIF !1200x1200, 1s delay) and benchmark:
+uv run --script scripts/bench_eap272_batch.py --count 10 --runs 1
+
+# Re-run offline against the local cache (zero HTTP requests):
+uv run --script scripts/bench_eap272_batch.py --offline --runs 2
+```
+
+Downloaded images and OCR text stay strictly inside `corpus-cache/eap272/`
+and are never committed to Git.
