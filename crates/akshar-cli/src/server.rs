@@ -274,7 +274,7 @@ async fn get_local_models(
     headers: HeaderMap,
 ) -> Result<Json<LocalLlamaStatus>, (StatusCode, String)> {
     state.require_private_or_admin(&headers)?;
-    let status = state.llama.status().map_err(internal_err)?;
+    let status = state.llama.status().await.map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -312,7 +312,19 @@ async fn stop_local_llama(
     headers: HeaderMap,
 ) -> Result<Json<LocalLlamaStatus>, (StatusCode, String)> {
     state.require_private_or_admin(&headers)?;
-    let status = state.llama.stop_server().map_err(internal_err)?;
+    let (status, stopped_url) = state.llama.stop_server().await.map_err(internal_err)?;
+    if let Some(stopped) = stopped_url
+        && let Ok(cfg) = state.db.load_llm_config()
+        && cfg.base_url.trim().trim_end_matches('/') == stopped.trim_end_matches('/')
+    {
+        let _ = state.db.update_llm_settings(&UpdateSettingsRequest {
+            api_format: None,
+            openai_base_url: Some(String::new()),
+            openai_api_key: None,
+            vision_model: Some(String::new()),
+            text_model: Some(String::new()),
+        });
+    }
     Ok(Json(status))
 }
 
