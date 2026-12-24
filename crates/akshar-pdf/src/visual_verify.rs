@@ -150,7 +150,7 @@ pub struct DocumentVisualReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AksharaErrorKind {
-    /// Missing, fused, or spurious inserted whitespace (`थियो ।` vs `थियो।`, Typst word splits).
+    /// Missing, fused, or spurious inserted whitespace (`थियो । उपाध्यक्ष` vs `थियो।उपाध्यक्ष`, Typst word splits).
     WhitespaceSplit,
     /// Dependent vowel sign (*matra*) dropped, inserted, substituted, or reordered (`दिन` vs `दीन`).
     MatraOrder,
@@ -273,11 +273,14 @@ impl AksharaErrorTaxonomy {
         self.dominant_kind = if self.total_edits == 0 {
             None
         } else {
+            // Tie-break toward the earliest (most specific structural Devanagari) bucket,
+            // never catch-all `PunctuationOther`.
             self.as_ordered_pairs()
                 .into_iter()
-                .max_by_key(|(_, count)| *count)
-                .filter(|(_, count)| *count > 0)
-                .map(|(kind, _)| kind)
+                .enumerate()
+                .max_by(|(i, (_, a)), (j, (_, b))| a.cmp(b).then_with(|| j.cmp(i)))
+                .filter(|(_, (_, count))| *count > 0)
+                .map(|(_, (kind, _))| kind)
         };
     }
 }
@@ -299,6 +302,7 @@ pub struct SemanticTextSimilarity {
     /// True when Devanagari (`०-९`) vs ASCII (`0-9`) digit scripts disagree.
     pub digit_script_mismatch: bool,
     /// Fine-grained Devanagari akshara-level error counts across normalized edits.
+    #[serde(default)]
     pub error_taxonomy: AksharaErrorTaxonomy,
 }
 
@@ -1652,7 +1656,7 @@ fn is_devanagari_matra(ch: char) -> bool {
 fn is_nukta_or_bindu(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0901}'..='\u{0903}' | '\u{093C}' | '\u{0958}'..='\u{095F}'
+        '\u{0900}'..='\u{0903}' | '\u{093C}' | '\u{0958}'..='\u{095F}'
     )
 }
 
@@ -1676,7 +1680,7 @@ fn is_devanagari_letter(ch: char) -> bool {
 
 #[inline]
 fn is_danda_or_punct(ch: char) -> bool {
-    matches!(ch, '।' | '॥') || ch.is_ascii_punctuation()
+    matches!(ch, '।' | '॥' | '\u{0970}') || ch.is_ascii_punctuation()
 }
 
 fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
@@ -1690,7 +1694,14 @@ fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
     }
 }
 
-fn classify_single_char(ch: char, in_ra_halant_ctx: bool) -> AksharaErrorKind {
+/// True if `seq[idx]` sits directly before or after an intact *reph* pair `['र', '\u{094D}']`.
+fn touches_reph_pair(seq: &[char], idx: usize) -> bool {
+    let preceded_by_reph = idx >= 2 && seq[idx - 2] == 'र' && seq[idx - 1] == '\u{094D}';
+    let followed_by_reph = idx + 2 < seq.len() && seq[idx + 1] == 'र' && seq[idx + 2] == '\u{094D}';
+    preceded_by_reph || followed_by_reph
+}
+
+fn classify_single_char(ch: char, in_ra_halant_ctx: bool, cross_script_dev: bool) -> AksharaErrorKind {
     if ch.is_whitespace() {
         AksharaErrorKind::WhitespaceSplit
     } else if is_digit_any(ch) {
@@ -1705,6 +1716,8 @@ fn classify_single_char(ch: char, in_ra_halant_ctx: bool) -> AksharaErrorKind {
         AksharaErrorKind::MatraOrder
     } else if is_devanagari_letter(ch) {
         AksharaErrorKind::ConsonantVowel
+    } else if cross_script_dev && ch.is_ascii_alphabetic() {
+        AksharaErrorKind::LatinMistranscode
     } else {
         AksharaErrorKind::PunctuationOther
     }
@@ -1715,7 +1728,6 @@ fn classify_edit_pair(
     cb: char,
     ra_ctx_a: bool,
     ra_ctx_b: bool,
-    is_transposition: bool,
 ) -> AksharaErrorKind {
     if ca.is_whitespace() || cb.is_whitespace() {
         return AksharaErrorKind::WhitespaceSplit;
@@ -1734,7 +1746,7 @@ fn classify_edit_pair(
     if (a_dev && cb.is_ascii_punctuation()) || (b_dev && ca.is_ascii_punctuation()) {
         return AksharaErrorKind::LatinMistranscode;
     }
-    if ra_ctx_a || ra_ctx_b || (is_transposition && (ca == 'र' || cb == 'र')) {
+    if ra_ctx_a || ra_ctx_b {
         return AksharaErrorKind::RephR;
     }
     if is_halant_or_joiner(ca) || is_halant_or_joiner(cb) {
@@ -1752,11 +1764,35 @@ fn classify_edit_pair(
     AksharaErrorKind::PunctuationOther
 }
 
+/// Split long sequences into aligned chunks of at most `max_len` chars so full-page OCR
+/// comparisons preserve exact OSA alignment (reorderings, 1× substitutions, Reph, Latin)
+/// while bounding Wasm DP memory to `<= ~1 MiB`.
+fn align_chunk_boundary(seq: &[char], target_end: usize, max_len: usize) -> usize {
+    if target_end >= seq.len() {
+        return seq.len();
+    }
+    let lo = target_end.saturating_sub(max_len / 4).max(1);
+    let hi = target_end.min(seq.len());
+    (lo..=hi)
+        .rev()
+        .find(|&idx| seq.get(idx).is_some_and(|c| c.is_whitespace()))
+        .unwrap_or(hi)
+}
+
+#[derive(Clone, Copy)]
+enum EditOp {
+    Transpose(AksharaErrorKind),
+    Sub(AksharaErrorKind),
+    Del { ch: char, pos: usize, kind: AksharaErrorKind, reph_adj: bool },
+    Ins { ch: char, pos: usize, kind: AksharaErrorKind, reph_adj: bool },
+}
+
 /// Classify Akshara-level differences between `expected_human_text` and `parsed_text`
 /// using normalized Optimal String Alignment (OSA / restricted Damerau-Levenshtein) backtracking.
 ///
-/// Caps DP allocation at `512 × 512` `u32` cells (~1 MiB) for Wasm safety; longer inputs fall
-/// back cleanly to a linear character-multiset delta while preserving `sum(buckets) == total_edits`.
+/// Long inputs (`> 512` chars) are partitioned into aligned `<= 512`-char windows merged via
+/// [`AksharaErrorTaxonomy::merge`], keeping Wasm peak DP memory under ~1 MiB while preserving
+/// reordering detection, `1×` substitution counts, `RephR`, and `LatinMistranscode`.
 pub fn classify_akshara_errors(
     expected_human_text: &str,
     parsed_text: &str,
@@ -1770,6 +1806,59 @@ pub fn classify_akshara_errors(
 
 fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
     const MAX_ALIGN_LEN: usize = 512;
+    let m = a.len();
+    let n = b.len();
+
+    if m == 0 && n == 0 {
+        return AksharaErrorTaxonomy::default();
+    }
+
+    if m > MAX_ALIGN_LEN || n > MAX_ALIGN_LEN {
+        // Chunk proportionally at whitespace boundaries (skipping the shared separator).
+        let mut merged = AksharaErrorTaxonomy::default();
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        while ai < m || bi < n {
+            let rem_a = m - ai;
+            let rem_b = n - bi;
+            if rem_a == 0 || rem_b == 0 {
+                let end_a = (ai + MAX_ALIGN_LEN).min(m);
+                let end_b = (bi + MAX_ALIGN_LEN).min(n);
+                merged.merge(&classify_akshara_error_chunk(&a[ai..end_a], &b[bi..end_b]));
+                ai = end_a;
+                bi = end_b;
+                continue;
+            }
+            if rem_a <= MAX_ALIGN_LEN && rem_b <= MAX_ALIGN_LEN {
+                merged.merge(&classify_akshara_error_chunk(&a[ai..m], &b[bi..n]));
+                break;
+            }
+            let max_rem = rem_a.max(rem_b) as f64;
+            let step_a = ((rem_a as f64 / max_rem) * MAX_ALIGN_LEN as f64)
+                .round()
+                .clamp(1.0, MAX_ALIGN_LEN as f64) as usize;
+            let step_b = ((rem_b as f64 / max_rem) * MAX_ALIGN_LEN as f64)
+                .round()
+                .clamp(1.0, MAX_ALIGN_LEN as f64) as usize;
+            let mut end_a = align_chunk_boundary(a, ai + step_a, MAX_ALIGN_LEN);
+            let mut end_b = align_chunk_boundary(b, bi + step_b, MAX_ALIGN_LEN);
+            if end_a == ai {
+                end_a = (ai + step_a).min(m);
+            }
+            if end_b == bi {
+                end_b = (bi + step_b).min(n);
+            }
+            merged.merge(&classify_akshara_error_chunk(&a[ai..end_a], &b[bi..end_b]));
+            ai = end_a;
+            bi = end_b;
+        }
+        return merged;
+    }
+
+    classify_akshara_error_chunk(a, b)
+}
+
+fn classify_akshara_error_chunk(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
     let mut tax = AksharaErrorTaxonomy::default();
     let m = a.len();
     let n = b.len();
@@ -1778,24 +1867,8 @@ fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
         return tax;
     }
 
-    if m > MAX_ALIGN_LEN || n > MAX_ALIGN_LEN {
-        // Bounded-memory fallback using character frequency delta.
-        let mut counts: std::collections::BTreeMap<char, isize> = std::collections::BTreeMap::new();
-        for &ch in a {
-            *counts.entry(ch).or_insert(0) += 1;
-        }
-        for &ch in b {
-            *counts.entry(ch).or_insert(0) -= 1;
-        }
-        for (ch, diff) in counts {
-            let kind = classify_single_char(ch, false);
-            for _ in 0..diff.unsigned_abs() {
-                tax.record(kind, false);
-            }
-        }
-        tax.recompute_dominant();
-        return tax;
-    }
+    let a_has_dev = a.iter().any(|&c| is_devanagari_char(c));
+    let b_has_dev = b.iter().any(|&c| is_devanagari_char(c));
 
     let stride = n + 1;
     let mut dp = vec![0u32; (m + 1) * stride];
@@ -1824,6 +1897,7 @@ fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
     }
 
     // Backtrack optimal edit script.
+    let mut ops: Vec<EditOp> = Vec::new();
     let mut i = m;
     let mut j = n;
     while i > 0 || j > 0 {
@@ -1841,27 +1915,91 @@ fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
         {
             let ra = is_ra_halant_context(a, i - 1) || is_ra_halant_context(a, i - 2);
             let rb = is_ra_halant_context(b, j - 1) || is_ra_halant_context(b, j - 2);
-            let kind = classify_edit_pair(a[i - 2], a[i - 1], ra, rb, true);
-            tax.record(kind, true);
+            let kind = classify_edit_pair(a[i - 2], a[i - 1], ra, rb);
+            ops.push(EditOp::Transpose(kind));
             i -= 2;
             j -= 2;
         } else if i > 0 && j > 0 && cur == dp[(i - 1) * stride + (j - 1)] + 1 {
             let ra = is_ra_halant_context(a, i - 1);
             let rb = is_ra_halant_context(b, j - 1);
-            let kind = classify_edit_pair(a[i - 1], b[j - 1], ra, rb, false);
-            tax.record(kind, false);
+            let kind = classify_edit_pair(a[i - 1], b[j - 1], ra, rb);
+            ops.push(EditOp::Sub(kind));
             i -= 1;
             j -= 1;
         } else if i > 0 && cur == dp[(i - 1) * stride + j] + 1 {
-            let kind = classify_single_char(a[i - 1], is_ra_halant_context(a, i - 1));
-            tax.record(kind, false);
+            let ch = a[i - 1];
+            let kind = classify_single_char(ch, is_ra_halant_context(a, i - 1), b_has_dev);
+            ops.push(EditOp::Del {
+                ch,
+                pos: i - 1,
+                kind,
+                reph_adj: touches_reph_pair(a, i - 1),
+            });
             i -= 1;
         } else if j > 0 {
-            let kind = classify_single_char(b[j - 1], is_ra_halant_context(b, j - 1));
-            tax.record(kind, false);
+            let ch = b[j - 1];
+            let kind = classify_single_char(ch, is_ra_halant_context(b, j - 1), a_has_dev);
+            ops.push(EditOp::Ins {
+                ch,
+                pos: j - 1,
+                kind,
+                reph_adj: touches_reph_pair(b, j - 1),
+            });
             j -= 1;
         } else {
             break;
+        }
+    }
+
+    // Reclassify classic Devanagari reph migration (e.g. `कार्य` <-> `कायर्`, `अर्थ` <-> `अथर्`):
+    // OSA keeps the 2-char `['र', '्']` pair matched and emits Delete(c) + Insert(c) straddling it.
+    let mut reph_reclass = vec![false; ops.len()];
+    for (idx_d, op_d) in ops.iter().enumerate() {
+        let EditOp::Del {
+            ch: dc,
+            pos: dp_idx,
+            reph_adj: true,
+            ..
+        } = *op_d
+        else {
+            continue;
+        };
+        if !is_devanagari_letter(dc) {
+            continue;
+        }
+        for (idx_i, op_i) in ops.iter().enumerate() {
+            if reph_reclass[idx_i] {
+                continue;
+            }
+            let EditOp::Ins {
+                ch: ic,
+                pos: ip_idx,
+                reph_adj: true,
+                ..
+            } = *op_i
+            else {
+                continue;
+            };
+            if dc == ic && dp_idx.abs_diff(ip_idx) <= 4 {
+                reph_reclass[idx_d] = true;
+                reph_reclass[idx_i] = true;
+                break;
+            }
+        }
+    }
+
+    for (idx, op) in ops.into_iter().enumerate() {
+        match op {
+            EditOp::Transpose(kind) => tax.record(kind, true),
+            EditOp::Sub(kind) => tax.record(kind, false),
+            EditOp::Del { kind, .. } | EditOp::Ins { kind, .. } => {
+                let effective = if reph_reclass[idx] {
+                    AksharaErrorKind::RephR
+                } else {
+                    kind
+                };
+                tax.record(effective, false);
+            }
         }
     }
 

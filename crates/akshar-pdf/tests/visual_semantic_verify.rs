@@ -418,16 +418,38 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(conj.conjunct_halant, 1);
     assert_taxonomy_invariant(&conj);
 
-    // 5. Reph / subscript ra drop & transposition (कार्य -> काय, क्रम -> कम)
+    // 5. Reph / subscript ra drop, migration & transposition (कार्य -> काय, क्रम -> कम, कार्य -> कायर्, र् -> ्र)
     let reph = classify_akshara_errors("कार्य", "काय");
     assert_eq!(reph.dominant_kind, Some(AksharaErrorKind::RephR));
     assert!(reph.reph_r >= 2);
     assert_taxonomy_invariant(&reph);
 
+    let sub_ra = classify_akshara_errors("क्रम", "कम");
+    assert_eq!(sub_ra.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert_eq!(sub_ra.reph_r, 2);
+    assert_taxonomy_invariant(&sub_ra);
+
+    let reph_move = classify_akshara_errors("कार्य", "कायर्");
+    assert_eq!(reph_move.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert_eq!(reph_move.reph_r, 2);
+    assert_eq!(reph_move.consonant_vowel, 0);
+    assert_taxonomy_invariant(&reph_move);
+
     let reph_trans = classify_akshara_errors("र्", "्र");
     assert_eq!(reph_trans.dominant_kind, Some(AksharaErrorKind::RephR));
     assert_eq!(reph_trans.transpositions, 1);
     assert_taxonomy_invariant(&reph_trans);
+
+    // Halant-free 'र' transpositions must NOT be misclassified as RephR
+    let ri_trans = classify_akshara_errors("रि", "िर");
+    assert_eq!(ri_trans.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert_eq!(ri_trans.reph_r, 0);
+    assert_taxonomy_invariant(&ri_trans);
+
+    let kara_trans = classify_akshara_errors("कर", "रक");
+    assert_eq!(kara_trans.dominant_kind, Some(AksharaErrorKind::ConsonantVowel));
+    assert_eq!(kara_trans.reph_r, 0);
+    assert_taxonomy_invariant(&kara_trans);
 
     // 6. Nukta / anusvara / visarga (दुःख -> दुख, संसार -> ससार)
     let nukta = classify_akshara_errors("दुःख संसार", "दुख ससार");
@@ -441,11 +463,24 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(digits.digit_script, 4);
     assert_taxonomy_invariant(&digits);
 
-    // 8. Latin mistranscode (English-as-Preeti style)
+    // 8. Latin mistranscode (English-as-Preeti style; unmatched ASCII letter in Devanagari context)
     let latin = classify_akshara_errors("Nepal", "लभउब");
     assert_eq!(latin.dominant_kind, Some(AksharaErrorKind::LatinMistranscode));
-    assert!(latin.latin_mistranscode >= 4);
+    assert_eq!(latin.latin_mistranscode, 5);
     assert_taxonomy_invariant(&latin);
+
+    // Devanagari abbreviation sign '॰' (U+0970) vs ASCII '.' is PunctuationOther, not LatinMistranscode
+    let abbr = classify_akshara_errors("दफा नं॰ ५", "दफा नं. ५");
+    assert_eq!(abbr.dominant_kind, Some(AksharaErrorKind::PunctuationOther));
+    assert_eq!(abbr.latin_mistranscode, 0);
+    assert_taxonomy_invariant(&abbr);
+
+    // Tie-breaking prioritizes structural Devanagari buckets over PunctuationOther
+    let tied = classify_akshara_errors("दिन?", "दीन!");
+    assert_eq!(tied.matra_order, 1);
+    assert_eq!(tied.punctuation_other, 1);
+    assert_eq!(tied.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert_taxonomy_invariant(&tied);
 
     // 9. Core consonant mismatch
     let cons = classify_akshara_errors("कमल", "गगल");
@@ -453,9 +488,20 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(cons.consonant_vowel, 2);
     assert_taxonomy_invariant(&cons);
 
-    // 10. SemanticTextSimilarity wires taxonomy seamlessly
+    // 10. SemanticTextSimilarity wires taxonomy seamlessly & supports legacy serde without field
     let sim = semantic_text_similarity("दिन", "दीन");
     assert_eq!(sim.error_taxonomy, matra);
+    let legacy_json = r#"{
+        "char_similarity": 1.0,
+        "word_similarity": 1.0,
+        "spaceless_char_similarity": 1.0,
+        "semantic_score": 1.0,
+        "missing_space_suspected": false,
+        "digit_script_mismatch": false
+    }"#;
+    let decoded: akshar_pdf::SemanticTextSimilarity =
+        serde_json::from_str(legacy_json).expect("legacy SemanticTextSimilarity JSON decodes");
+    assert_eq!(decoded.error_taxonomy, AksharaErrorTaxonomy::default());
 
     // 11. Merge additivity
     let mut merged = AksharaErrorTaxonomy::default();
@@ -466,10 +512,30 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(merged.dominant_kind, Some(AksharaErrorKind::DigitScript));
     assert_taxonomy_invariant(&merged);
 
-    // 12. >512-char bounded-memory fallback preserves invariant
-    let long_a = "नेपाल ".repeat(120);
+    // 12. >512-char chunked OSA preserves reorderings, 1× substitutions, and RephR
+    let long_a = "नेपाल सरकार ".repeat(60);
     let long_b = format!("{long_a} २०८२");
     let big = classify_akshara_errors(&long_a, &long_b);
     assert_eq!(big.digit_script, 4);
     assert_taxonomy_invariant(&big);
+
+    let scrambled_b = "नपाले सरकार ".repeat(60);
+    let big_scramble = classify_akshara_errors(&long_a, &scrambled_b);
+    assert_eq!(big_scramble.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert!(big_scramble.matra_order >= 60);
+    assert_taxonomy_invariant(&big_scramble);
+
+    let long_sub_a = format!("{long_a}२०८२");
+    let long_sub_b = format!("{long_a}2082");
+    let big_sub = classify_akshara_errors(&long_sub_a, &long_sub_b);
+    assert_eq!(big_sub.digit_script, 4, "must count 1x substitutions, not 2x");
+    assert_eq!(big_sub.total_edits, 4);
+    assert_taxonomy_invariant(&big_sub);
+
+    let long_reph_a = "कार्य प्रगति ".repeat(55);
+    let long_reph_b = "कायर् प्रगति ".repeat(55);
+    let big_reph = classify_akshara_errors(&long_reph_a, &long_reph_b);
+    assert_eq!(big_reph.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert!(big_reph.reph_r >= 55);
+    assert_taxonomy_invariant(&big_reph);
 }
