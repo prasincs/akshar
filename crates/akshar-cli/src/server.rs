@@ -204,7 +204,7 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfigDto> {
         llm_configured,
         llm_format,
         llm_base_url,
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: akshar_types::BUILD_VERSION.to_string(),
     })
 }
 

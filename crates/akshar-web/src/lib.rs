@@ -62,7 +62,7 @@ pub fn App() -> impl IntoView {
         llm_configured: false,
         llm_format: None,
         llm_base_url: None,
-        version: "0.1.0".to_string(),
+        version: akshar_types::BUILD_VERSION.to_string(),
     });
     let toast = RwSignal::new(Option::<String>::None);
     let show_settings = RwSignal::new(false);
@@ -110,7 +110,7 @@ pub fn App() -> impl IntoView {
     webmcp::init_bridge();
     webmcp::register_sync_tool(
         "akshar_get_app_state",
-        "Inspect current akshar UI route, server config, settings modal visibility, and toast state.",
+        "Inspect current akshar UI route, build/server version metadata, server config, settings modal visibility, and toast state.",
         json!({ "type": "object", "properties": {} }),
         move |_| {
             let cfg = app_config.get_untracked();
@@ -123,6 +123,9 @@ pub fn App() -> impl IntoView {
                 "llm_configured": cfg.llm_configured,
                 "llm_format": cfg.llm_format.map(|f| f.as_str()),
                 "llm_base_url": cfg.llm_base_url,
+                "build_version": akshar_types::BUILD_VERSION,
+                "build_git_sha": akshar_types::BUILD_GIT_SHA,
+                "server_version": cfg.version,
                 "settings_open": show_settings.get_untracked(),
                 "toast": toast.get_untracked(),
             }))
@@ -528,7 +531,12 @@ pub fn App() -> impl IntoView {
             </a>
 
             <header class="topbar">
-                <A href=api::app_route("/") attr:class="brand" attr:data-testid="brand-link">
+                <A
+                    href=api::app_route("/")
+                    attr:class="brand"
+                    attr:data-testid="brand-link"
+                    attr:title=format!("akshar {}", akshar_types::BUILD_LONG_VERSION)
+                >
                     <span class="brand-mark" aria-hidden="true">"अ"</span>
                     <span>"akshar"</span>
                 </A>
@@ -652,19 +660,70 @@ pub fn App() -> impl IntoView {
 
             <footer class="app-footer" data-testid="app-footer">
                 <div class="container app-footer-inner">
-                    <span>
+                    <span class="footer-copy">
                         <strong>"अक्षर akshar"</strong>
-                        " — 100% Pure-Rust Nepali Legacy-TTF (Preeti, Kantipur, Himali, Sagarmatha, Kanchan) PDF → Unicode Devanagari Workbench. Runs privately in your browser via WebAssembly."
+                        " — 100% Pure-Rust Nepali PDF and image converter (Preeti, Kantipur, Himali, Sagarmatha, Kanchan TTF PDFs & archival JPG/PNG scans → Unicode Devanagari). Runs privately in your browser via WebAssembly."
                     </span>
-                    <a
-                        href="https://github.com/prasincs/akshar"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="footer-repo-link"
-                        data-testid="footer-github-link"
-                    >
-                        "github.com/prasincs/akshar ↗"
-                    </a>
+                    <div class="footer-meta">
+                        {move || {
+                            let server_ver = app_config.get().version;
+                            let has_skew = !api::IS_STATIC_WASM
+                                && server_ver != akshar_types::BUILD_VERSION;
+                            let server_short = server_ver
+                                .split('+')
+                                .next()
+                                .unwrap_or(server_ver.as_str())
+                                .trim_start_matches('v');
+                            let visible_label = if has_skew {
+                                format!("{} · server v{server_short}", akshar_types::BUILD_DISPLAY)
+                            } else {
+                                akshar_types::BUILD_DISPLAY.to_string()
+                            };
+                            let tooltip = if has_skew {
+                                format!(
+                                    "UI build: {} · Server: {server_ver}",
+                                    akshar_types::BUILD_LONG_VERSION
+                                )
+                            } else {
+                                format!("Build: {}", akshar_types::BUILD_LONG_VERSION)
+                            };
+                            if let Some(url) = akshar_types::build_commit_url() {
+                                let aria = format!("{visible_label} — view commit on GitHub");
+                                view! {
+                                    <a
+                                        href=url
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        class="footer-build-badge"
+                                        data-testid="app-build-version"
+                                        aria-label=aria
+                                        title=tooltip
+                                    >
+                                        {visible_label}
+                                    </a>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <span
+                                        class="footer-build-badge"
+                                        data-testid="app-build-version"
+                                        title=tooltip
+                                    >
+                                        {visible_label}
+                                    </span>
+                                }.into_any()
+                            }
+                        }}
+                        <a
+                            href="https://github.com/prasincs/akshar"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="footer-repo-link"
+                            data-testid="footer-github-link"
+                        >
+                            "github.com/prasincs/akshar ↗"
+                        </a>
+                    </div>
                 </div>
             </footer>
 

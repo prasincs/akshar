@@ -3,11 +3,11 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo/akshar-logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/logo/akshar-logo.svg" />
-  <img alt="akshar (अक्षर) — Pure-Rust Nepali PDF → Unicode Workbench" src="assets/logo/akshar-logo.svg" width="560" />
+  <img alt="akshar (अक्षर) — Pure-Rust Nepali PDF &amp; Image Converter" src="assets/logo/akshar-logo.svg" width="560" />
 </picture>
 
 <p>
-  <strong>100% Pure-Rust &amp; WebAssembly workbench for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) with layout fidelity.</strong>
+  <strong>100% Pure-Rust &amp; WebAssembly PDF and image converter for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) and archival JPG/PNG scans with layout fidelity.</strong>
 </p>
 
 <p>
@@ -42,7 +42,7 @@
 
 ## Key Highlights
 
-- **100% Private In-Browser Wasm Mode:** Runs entirely inside your browser at [`https://nextdoorhacker.com/akshar/`](https://nextdoorhacker.com/akshar/) (`https://prasincs.github.io/akshar/` redirects here) via WebAssembly + IndexedDB — PDFs are parsed, rasterized (`hayro`), edited, searched, and re-exported locally with **zero server uploads** and zero external tracking.
+- **100% Private In-Browser Wasm Mode:** Runs entirely inside your browser at [`https://nextdoorhacker.com/akshar/`](https://nextdoorhacker.com/akshar/) (`https://prasincs.github.io/akshar/` redirects here) via WebAssembly + IndexedDB — PDFs and archival JPG/PNG scans are parsed, auto-cropped, rasterized (`hayro`), edited, searched, and re-exported locally with **zero server uploads** and zero external tracking.
 - **Pure-Rust, Zero Native/C Dependencies:** Single-binary CLI/server or static Wasm bundle with no Poppler, no MuPDF/Ghostscript, no OpenSSL, and no Python runtime in production.
 - **3-Tier Legacy Font Resolution:** Handles subset-prefixed (`ABCDEF+Preeti`), obfuscated (`F1`/`TT0`), and PUA-shifted (`U+F0xx`) PDFs while preserving inline English spans (`Writ No. 079-WO-1024`, `Core Capital / Tier-1 CAR: 8.50%`) byte-for-byte.
 - **Highlight-and-Edit + Romanized IME + Vim Rapid Review:** Highlight any phrase to fix it inline with live phonetic preview (`kaaryaalaya` → `कार्यालय`), track edited blocks live on the PDF with emerald margin pins, and navigate at keyboard speed (`j`/`k`, `h`/`l`, `/`, `i`, `v`, `?`).
@@ -59,7 +59,7 @@
 ![akshar split-pane workbench animated walkthrough](docs/media/workbench-demo.gif)
 
 *Walkthrough captured on a synthetic public-domain Nepal Rajpatra (*नेपाल राजपत्र*) PDF running in zero-backend `Local Browser Wasm` mode:*
-1. **Library Dashboard (`Local Browser Wasm`)** — drop/upload a Nepali PDF for instant in-browser parsing, font auditing, Bikram Sambat (`BS → AD`) date detection, and fuzzy Romanized search (`rajpatra` → `राजपत्र`).
+1. **Library Dashboard (`Local Browser Wasm`)** — drop/upload a Nepali PDF or archival JPG/PNG scan for instant in-browser parsing, auto-cropping, font auditing, Bikram Sambat (`BS → AD`) date detection, and fuzzy Romanized search (`rajpatra` → `राजपत्र`).
 2. **Split-Pane Workbench** — crisp pure-Rust `hayro` PDF rendering on the left synchronized block-for-block with bold-formatted Unicode Devanagari on the right.
 3. **Highlight-and-Edit with Romanized IME** — highlight a typo (`कायालय`), type `kaaryaalaya` with live HarfBuzz preview (`Preview → कार्यालय`), and save inline.
 4. **Live Emerald Modified-Block Tracking** — edited blocks immediately light up on the PDF with an emerald outline, left-margin `✎` pin, and `✎ 1 Modified` page navigator strip.
@@ -76,9 +76,23 @@
 
 ### Library Dashboard & Fuzzy Romanized Search
 
-![Document Library dashboard with Local Browser Wasm badge and fuzzy Romanized search results](docs/media/dashboard.png)
+![Document Library dashboard with Nepali PDF & Image Converter header, Local Browser Wasm badge, upload dropzone, and footer build badge](docs/media/dashboard.png)
 
-*Cross-document phonetic/fuzzy search (`rajpatra` → `राजपत्र`), domain classification (`rajpatra`, `nrb_directive`, `supreme_court_nkp`, `civil_code`, `malpot_template`), and automatic `BS → AD` date pills.*
+*Updated **PDF & Image Converter** landing screen with `Choose PDF / Image` intake, public URL `#pdf=` sharing, exact/regex/fuzzy search controls, and embedded `build.rs` version badge.*
+
+### Archival Image Scan Parsing & Pure-Rust CV
+
+| Auto-Sheet Crop (Excludes Ruler & Color Card) | OCR Preview (Deskew + Stamp Mute + Sauvola B&W) |
+| :---: | :---: |
+| ![Synthetic archival Nepali notice auto-cropped in browser Wasm excluding the synthetic ruler and color calibration target](docs/media/archival-crop.png) | ![Pure-Rust CV OCR preview showing deskew, muted red stamp/date, Sauvola B&W binarization, and original-preserved notice](docs/media/archival-crop-sauvola.png) |
+
+*100% synthetic archival fixture (`MIT OR Apache-2.0`) processed locally in WebAssembly (`--features static-wasm,image-preprocess`): automatically isolates the document sheet (`945 × 945 px`, `79% × 79%`) from scanner rulers and color targets, with opt-in **OCR-copy-only** deskew, stamp muting, and Sauvola adaptive binarization (**55× less peak RAM** via `(2r+2)`-row `u64` ring buffer) — keeping the imported archival original intact.*
+
+#### Side-by-Side OCR Decode Output (Pure-Rust CV + Containerized Tesseract)
+
+![Side-by-side comparison of raw synthetic archival scan OCR vs pure-Rust preprocessed stamp-muted OCR using akshar-tesseract:local](docs/media/archival-ocr-decode.png)
+
+*Real verbatim output from `scripts/bench_ocr_container.py` (`akshar-tesseract:local`, `tesseract 5.3.0 -l nep+eng --psm 6`): pure-Rust `crop_sheet` + `stamp_muted` (`15.85 ms`) removes synthetic ruler and color-bar noise, raises Devanagari share from **83.0% → 90.3%** (peak **91.0%** on `deskew_color`), and cuts Tesseract latency by **17.1%** on `ocr_bw` (`1,393 ms → 1,155 ms`). Offline browser Wasm runs crop/CV locally without bundled OCR weights; OCR decoding runs via the optional [`containers/tesseract-ocr`](containers/tesseract-ocr) sidecar or BYOK Vision OCR.*
 
 ### Offline Wasm Scratchpad & UTF-8 Byte Debugger
 
@@ -151,7 +165,7 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 
 | Tool Name | Scope | Purpose |
 | :--- | :--- | :--- |
-| `akshar_get_app_state` | Global | Inspect current route, mode, AI config, settings modal state, and active toast |
+| `akshar_get_app_state` | Global | Inspect current route, build/server version metadata, mode, AI config, settings modal state, and active toast |
 | `akshar_set_settings_modal` | Global | Open or close the AI Settings & Local `llama.cpp` modal |
 | `akshar_dismiss_toast` | Global | Clear any active toast notification |
 | `akshar_workbench_get_state` | Workbench | Snapshot document ID, page `N/M`, input mode, active block, highlight, and page blocks |
@@ -165,8 +179,8 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 
 ```mermaid
 flowchart LR
-    PDF["Legacy / Unicode Nepali PDF"] --> EXT["akshar-pdf::extract\n(lopdf + pdf-extract + 2 Tr faux-bold)"]
-    PDF --> REND["akshar-pdf::render\n(hayro pure-Rust PNG rasterizer)"]
+    SRC["Nepali PDF or Archival JPG/PNG Scan"] --> EXT["akshar-pdf::extract & image_intake\n(lopdf + pdf-extract + auto-crop/CV)"]
+    SRC --> REND["akshar-pdf::render\n(hayro pure-Rust PNG rasterizer)"]
     EXT --> TRANS["akshar-transcode\n(3-tier font resolution, PUA U+F0xx,\nPreeti/Kantipur/Himali/Sagarmatha,\nRomanized IME & fuzzy search)"]
     TRANS --> CORE["akshar-types\n(BBox, BlockStyle, BS→AD nepdate,\nConfidenceReport, DTOs)"]
     CORE --> WEB["akshar-web (Leptos 0.8 CSR Wasm)\nSplit-Pane Workbench · Vim Mode · WebMCP"]
@@ -176,14 +190,14 @@ flowchart LR
     CORE --> LLM["akshar-llm (Optional BYOK)\nOpenAI-Compat / Anthropic / llama.cpp"]
     LLM --> WEB
     CORE --> EXPORT["akshar-pdf::export\n(krilla + rustybuzz HarfBuzz shaping)\nOriginal-TTF · Unicode PDF · MD · JSON"]
-    PDF -. "Recovered TTF" .-> EXPORT
+    SRC -. "Recovered TTF" .-> EXPORT
 ```
 
 ### Workspace Crate Structure
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`akshar-types`** | [`crates/akshar-types`](crates/akshar-types) | Shared domain types (`LegacyFont`, `FontResolutionTier`, `BBox`, `BlockStyle`, `ConfidenceReport`, API DTOs) and `nepdate` Bikram Sambat (`BS → AD`) extraction. |
+| **`akshar-types`** | [`crates/akshar-types`](crates/akshar-types) | Shared domain types (`LegacyFont`, `FontResolutionTier`, `BBox`, `BlockStyle`, `ConfidenceReport`, API DTOs), `build.rs` version metadata, archival image crop/preprocess CV, and `nepdate` Bikram Sambat (`BS → AD`) extraction. |
 | **`akshar-transcode`** | [`crates/akshar-transcode`](crates/akshar-transcode) | Legacy Nepali TTF → Unicode transcoder, SHA-256 font fingerprinting, PUA `U+F0xx` normalization, reverse `unicode_to_preeti`, phonetic Romanized IME, Devanagari Confidence Linter, and fuzzy orthographic search. |
 | **`akshar-pdf`** | [`crates/akshar-pdf`](crates/akshar-pdf) | Pure-Rust PDF span/style extraction (`lopdf`, `pdf-extract`), `2 Tr` faux-bold detection, `hayro` PNG rendering & block cropping, embedded Preeti TTF recovery, and `krilla` + `rustybuzz` layout-preserving PDF export. |
 | **`akshar-llm`** | [`crates/akshar-llm`](crates/akshar-llm) | Protocol-driven BYOK AI client supporting OpenAI-compatible endpoints and native Anthropic Messages API, live model discovery, Vision OCR, typo cleanup, and legal translation. |

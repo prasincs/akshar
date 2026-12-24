@@ -749,7 +749,7 @@ pub async fn fetch_app_config() -> Result<AppConfigDto, String> {
         llm_configured,
         llm_format,
         llm_base_url,
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: akshar_types::BUILD_VERSION.to_string(),
     })
 }
 
