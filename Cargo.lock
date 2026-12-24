@@ -105,6 +105,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "akshar-eval"
+version = "0.1.0"
+dependencies = [
+ "akshar-pdf",
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "akshar-feedback"
 version = "0.1.0"
 dependencies = [

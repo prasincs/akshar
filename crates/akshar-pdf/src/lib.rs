@@ -3,6 +3,7 @@ pub mod extract;
 pub mod image_intake;
 pub mod kalimati_cmap;
 pub mod render;
+pub mod routing;
 pub mod ttf_embed;
 pub mod visual_verify;
 
@@ -24,6 +25,10 @@ pub use kalimati_cmap::{
 pub use render::{
     VISION_OCR_MAX_PNG_BYTES, render_all_pages_png, render_block_crop, render_block_crop_bounded,
     render_page_png,
+};
+pub use routing::{
+    PageRoutingInput, RouteTarget, RoutingDecision, RoutingPolicy, RoutingReason,
+    compute_uncovered_ink_ratio, decide_page_route,
 };
 pub use ttf_embed::{OriginalTtfBundle, extract_original_ttf_fonts};
 pub use visual_verify::{
