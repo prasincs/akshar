@@ -167,43 +167,19 @@ pub fn romanized_to_devanagari(input: &str) -> String {
         // Fold non-ITRANS uppercase ASCII letters (B,C,E,F,G,J,K,L,O,P,Q,V,W,X,Y,Z) to lowercase
         // on a 4-byte stack array (longest Romanized sequence is 3 bytes), avoiding heap allocations.
         let mut folded_buf = [0u8; 4];
-        let working: &[u8] = if matches!(
-            b0,
-            b'B' | b'C'
-                | b'E'
-                | b'F'
-                | b'G'
-                | b'J'
-                | b'K'
-                | b'L'
-                | b'O'
-                | b'P'
-                | b'Q'
-                | b'V'
-                | b'W'
-                | b'X'
-                | b'Y'
-                | b'Z'
-        ) {
-            let rest_bytes = rest.as_bytes();
-            let copy_len = rest_bytes.len().min(4);
-            folded_buf[..copy_len].copy_from_slice(&rest_bytes[..copy_len]);
-            folded_buf[0] = b0.to_ascii_lowercase();
-            &folded_buf[..copy_len]
-        } else {
-            rest.as_bytes()
-        };
+        let working = fold_non_itrans_upper(rest.as_bytes(), &mut folded_buf);
 
         // Try consonant cluster + optional following vowel
         if let Some((cons_len, cons_dev)) = match_consonant(working) {
             out.push_str(cons_dev);
             rest = &rest[cons_len..];
 
-            let next_bytes = rest.as_bytes();
-            if let Some((v_len, _, matra)) = match_vowel(next_bytes) {
+            let mut next_buf = [0u8; 4];
+            let next_working = fold_non_itrans_upper(rest.as_bytes(), &mut next_buf);
+            if let Some((v_len, _, matra)) = match_vowel(next_working) {
                 out.push_str(matra);
                 rest = &rest[v_len..];
-            } else if match_consonant(next_bytes).is_some() {
+            } else if match_consonant(next_working).is_some() {
                 // Immediately followed by another consonant -> insert halant to form conjunct
                 out.push('्');
             }
@@ -223,6 +199,45 @@ pub fn romanized_to_devanagari(input: &str) -> String {
     }
 
     out
+}
+
+#[inline]
+fn is_non_itrans_upper(b: u8) -> bool {
+    matches!(
+        b,
+        b'B' | b'C'
+            | b'E'
+            | b'F'
+            | b'G'
+            | b'J'
+            | b'K'
+            | b'L'
+            | b'O'
+            | b'P'
+            | b'Q'
+            | b'V'
+            | b'W'
+            | b'X'
+            | b'Y'
+            | b'Z'
+    )
+}
+
+#[inline]
+fn fold_non_itrans_upper<'a>(s: &'a [u8], buf: &'a mut [u8; 4]) -> &'a [u8] {
+    let copy_len = s.len().min(4);
+    let any_upper = s[..copy_len].iter().any(|&b| is_non_itrans_upper(b));
+    if !any_upper {
+        return s;
+    }
+    for i in 0..copy_len {
+        buf[i] = if is_non_itrans_upper(s[i]) {
+            s[i].to_ascii_lowercase()
+        } else {
+            s[i]
+        };
+    }
+    &buf[..copy_len]
 }
 
 #[inline]
@@ -428,5 +443,25 @@ mod tests {
         }
         assert_eq!(romanized_to_devanagari("Kनेपाल"), "कनेपाल");
         assert_eq!(romanized_to_devanagari("Kshatriya"), "क्षत्रिय");
+    }
+
+    #[test]
+    fn issue38_uppercase_lookahead_folds_non_itrans_letters() {
+        assert_eq!(romanized_to_devanagari("KE"), "के");
+        assert_eq!(romanized_to_devanagari("KO"), "को");
+        assert_eq!(romanized_to_devanagari("KEE"), "की");
+        assert_eq!(romanized_to_devanagari("KOO"), "कू");
+        assert_eq!(romanized_to_devanagari("KPa"), "क्प");
+        assert_eq!(romanized_to_devanagari("kE"), "के");
+        assert_eq!(romanized_to_devanagari("kO"), "को");
+        assert_eq!(romanized_to_devanagari("kPa"), "क्प");
+        assert_eq!(romanized_to_devanagari("nePaaL"), "नेपाल");
+        assert_eq!(romanized_to_devanagari("PEEP"), "पीप");
+        // Verify ITRANS uppercase letters remain case-sensitive
+        assert_eq!(romanized_to_devanagari("kA"), "का");
+        assert_eq!(romanized_to_devanagari("kI"), "की");
+        assert_eq!(romanized_to_devanagari("kU"), "कू");
+        assert_eq!(romanized_to_devanagari("kR"), "कृ");
+        assert_eq!(romanized_to_devanagari("saMvidhaan"), "संविधान");
     }
 }

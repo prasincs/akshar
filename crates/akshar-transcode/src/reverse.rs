@@ -10,7 +10,22 @@
 ///   the caller splits script runs first (call this on Devanagari runs).
 pub fn unicode_to_preeti(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = input
+        .chars()
+        .filter_map(|c| match c {
+            // Preeti has no nukta glyph: strip combining nukta and normalize precomposed forms.
+            '\u{093C}' => None,
+            '\u{0958}' => Some('क'),
+            '\u{0959}' => Some('ख'),
+            '\u{095A}' => Some('ग'),
+            '\u{095B}' => Some('ज'),
+            '\u{095C}' => Some('ड'),
+            '\u{095D}' => Some('ढ'),
+            '\u{095E}' => Some('फ'),
+            '\u{095F}' => Some('य'),
+            other => Some(other),
+        })
+        .collect();
     let len = chars.len();
     let mut i = 0usize;
 
@@ -127,6 +142,11 @@ pub fn unicode_to_preeti(input: &str) -> String {
                 if let Some((consumed, mapped)) = match_special_conjunct(&chars[i..]) {
                     cluster_preeti.push_str(mapped);
                     i += consumed;
+                    // `क्ष्` (`consumed == 4`, `"I"`) already consumed its trailing halant and
+                    // represents a half-form, so continue directly into the following consonant.
+                    if mapped == "I" {
+                        continue;
+                    }
                     // If followed by `्` + another consonant, keep going
                     if i + 1 < len && chars[i] == '\u{094D}' && is_dev_consonant(chars[i + 1]) {
                         // Add explicit halant if conjunct doesn't end in halant
@@ -573,5 +593,44 @@ mod tests {
         assert!(!zwj_preeti.contains('\u{200D}'));
         assert_eq!(zwj_preeti, "Sif");
         assert_eq!(transcode(&zwj_preeti, LegacyFont::Preeti), "क्ष");
+    }
+
+    #[test]
+    fn issue38_half_ksha_cluster_and_nukta_normalization() {
+        // Half-`क्ष्` followed by a consonant keeps short-i prefix and trailing reph around the
+        // entire conjunct cluster instead of breaking right after `I`.
+        assert_eq!(unicode_to_preeti("क्ष्मि"), "lId");
+        assert_eq!(unicode_to_preeti("र्क्ष्म"), "Id{");
+        assert_eq!(unicode_to_preeti("क्ष्मा"), "Idf");
+        assert_eq!(unicode_to_preeti("लक्ष्मी"), "nIdL");
+        assert_eq!(transcode(&unicode_to_preeti("लक्ष्मी"), LegacyFont::Preeti), "लक्ष्मी");
+
+        // Precomposed (U+0958..=U+095F) and decomposed (base + U+093C) nukta consonants never leak
+        // raw Unicode into Preeti output.
+        let nukta_cases = [
+            ("क़ि", "कि"),
+            ("क\u{093C}ि", "कि"),
+            ("ख़बर", "खबर"),
+            ("ग़ज़ल", "गजल"),
+            ("ज़रूरी", "जरूरी"),
+            ("सड़क", "सडक"),
+            ("पढ़ाई", "पढाई"),
+            ("फ़ैसला", "फैसला"),
+            ("य़ा", "या"),
+            ("फ\u{093C}्रांस", "फ्रांस"),
+        ];
+        for (input, base_expected) in nukta_cases {
+            let preeti = unicode_to_preeti(input);
+            assert!(
+                !preeti.contains('\u{093C}')
+                    && !preeti.chars().any(|c| ('\u{0958}'..='\u{095F}').contains(&c)),
+                "nukta leaked into Preeti for {input:?}: {preeti:?}"
+            );
+            assert_eq!(
+                preeti,
+                unicode_to_preeti(base_expected),
+                "nukta should normalize to base consonant for {input:?}"
+            );
+        }
     }
 }
