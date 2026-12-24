@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 akshar-types.workspace = true
+akshar-feedback.workspace = true
 akshar-transcode.workspace = true
 akshar-pdf.workspace = true
 akshar-llm.workspace = true

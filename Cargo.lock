@@ -74,6 +74,7 @@ dependencies = [
 name = "akshar-cli"
 version = "0.1.0"
 dependencies = [
+ "akshar-feedback",
  "akshar-llm",
  "akshar-pdf",
  "akshar-transcode",
@@ -101,6 +102,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "akshar-feedback"
+version = "0.1.0"
+dependencies = [
+ "akshar-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

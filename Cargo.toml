@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/akshar-types",
+    "crates/akshar-feedback",
     "crates/akshar-transcode",
     "crates/akshar-pdf",
     "crates/akshar-llm",
@@ -22,6 +23,7 @@ authors = ["akshar contributors"]
 
 [workspace.dependencies]
 akshar-types = { path = "crates/akshar-types" }
+akshar-feedback = { path = "crates/akshar-feedback" }
 akshar-transcode = { path = "crates/akshar-transcode" }
 akshar-pdf = { path = "crates/akshar-pdf" }
 akshar-llm = { path = "crates/akshar-llm" }
