@@ -75,7 +75,7 @@ pub fn image_to_single_page_pdf(
         img.crop_imm(x, y, cw, ch)
     };
 
-    let rgb = cropped.to_rgb8();
+    let rgb = cropped.into_rgb8();
     let (img_w, img_h) = (rgb.width(), rgb.height());
     if img_w == 0 || img_h == 0 {
         bail!("cropped image has zero dimensions");
