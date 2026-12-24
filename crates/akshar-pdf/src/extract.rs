@@ -4,7 +4,7 @@ use crate::kalimati_cmap::{
 };
 use akshar_transcode::{
     compute_font_fingerprint, contains_devanagari, is_devanagari, lint_unicode_confidence,
-    resolve_font, strip_subset_prefix, transcode_span,
+    resolve_font, strip_subset_prefix, transcode_span_no_lint,
 };
 use akshar_types::{
     BBox, BlockStyle, BsDateMention, CmapHealth, ConfidenceReport, FontAuditEntry,
@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdf_extract::{MediaBox, OutputDev, OutputError, Transform};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Raw text span extracted from a PDF page before block grouping.
 #[derive(Debug, Clone)]
@@ -70,6 +71,98 @@ enum SimpleBaseEncoding {
     Standard,
 }
 
+/// Compact 2-level paged CID -> Unicode lookup table (`[u16; 256]` directory + 1 KiB active pages
+/// indexing into a single packed UTF-8 arena `String`).
+/// Eliminates SipHash overhead and per-glyph heap `String` allocations on Type0 CID fonts:
+/// - `entry == 0` => unmapped
+/// - `bit31 == 0` => single Unicode scalar (`char::from_u32(entry - 1)`)
+/// - `bit31 == 1` => slice `(off = entry & 0x007F_FFFF, len = (entry >> 23) & 0xFF)` in `arena`
+#[derive(Debug, Clone)]
+struct PagedCidTable {
+    dir: Box<[u16; 256]>,
+    pages: Vec<[u32; 256]>,
+    arena: Box<str>,
+}
+
+impl PagedCidTable {
+    const EMPTY_PAGE: u16 = u16::MAX;
+
+    fn from_map(map: &HashMap<u16, String>) -> Option<Self> {
+        if map.is_empty() {
+            return None;
+        }
+        let mut dir = Box::new([Self::EMPTY_PAGE; 256]);
+        let mut pages: Vec<[u32; 256]> = Vec::new();
+        let mut arena = String::new();
+        for (&cid, s) in map {
+            if s.is_empty() {
+                continue;
+            }
+            let encoded = {
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    // Encode single scalar directly (`+1` keeps `0` reserved for unmapped).
+                    (ch as u32) + 1
+                } else {
+                    let off = arena.len();
+                    let len = s.len();
+                    if off >= (1 << 23) || len > 0xFF {
+                        return None;
+                    }
+                    arena.push_str(s);
+                    0x8000_0000 | ((len as u32) << 23) | (off as u32)
+                }
+            };
+            let hi = (cid >> 8) as usize;
+            let lo = (cid & 0xFF) as usize;
+            let page_idx = if dir[hi] == Self::EMPTY_PAGE {
+                if pages.len() >= Self::EMPTY_PAGE as usize {
+                    return None;
+                }
+                let idx = pages.len() as u16;
+                pages.push([0u32; 256]);
+                dir[hi] = idx;
+                idx as usize
+            } else {
+                dir[hi] as usize
+            };
+            pages[page_idx][lo] = encoded;
+        }
+        Some(Self {
+            dir,
+            pages,
+            arena: arena.into_boxed_str(),
+        })
+    }
+
+    #[inline]
+    fn push_decoded(&self, cid: u16, out: &mut String) -> bool {
+        let page_idx = self.dir[(cid >> 8) as usize];
+        if page_idx == Self::EMPTY_PAGE {
+            return false;
+        }
+        let entry = self.pages[page_idx as usize][(cid & 0xFF) as usize];
+        if entry == 0 {
+            return false;
+        }
+        if (entry & 0x8000_0000) == 0 {
+            if let Some(ch) = char::from_u32(entry - 1) {
+                out.push(ch);
+                return true;
+            }
+            return false;
+        }
+        let len = ((entry >> 23) & 0xFF) as usize;
+        let off = (entry & 0x007F_FFFF) as usize;
+        if let Some(slice) = self.arena.get(off..off + len) {
+            out.push_str(slice);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PdfFontMeta {
     raw_base_font: String,
@@ -83,6 +176,8 @@ struct PdfFontMeta {
     encoding_differences: HashMap<u8, String>,
     has_to_unicode: bool,
     to_unicode_map: HashMap<u16, String>,
+    /// Fast flat 2-level lookup table built once per font for Type0 CID `/ToUnicode` runs.
+    cid_lut: Option<PagedCidTable>,
     /// True when reliable PDF width metrics (`/W`+`/DW` for Type0, `/Widths`+`/FirstChar`
     /// for simple fonts) were parsed from the font dictionary.
     has_width_metrics: bool,
@@ -381,23 +476,28 @@ pub fn extract_document_from_bytes(
     let page_map = doc.get_pages(); // BTreeMap<u32, ObjectId>, 1-based page numbers
     let mut pages = Vec::with_capacity(page_map.len());
     let mut all_unicode = String::new();
+    // Document-wide font parse cache keyed by indirect PDF `/Font` ObjectId so multi-page PDFs
+    // inflate `/ToUnicode`, fingerprint, and invert OpenType GSUB tables at most once per font.
+    let mut font_cache: HashMap<ObjectId, Arc<PdfFontMeta>> = HashMap::new();
 
     for (&page_num_u32, &page_id) in &page_map {
         let page_number = page_num_u32 as usize;
         let page_geom = page_visual_box_and_rotation(&doc, page_id);
         let width_pt = page_geom.vis_width;
         let height_pt = page_geom.vis_height;
-        let page_resources = collect_page_resources(&doc, page_id);
+        let page_resources = collect_page_resources(&doc, page_id, &mut font_cache);
 
         // Extract exact per-font spans from lopdf content streams (including nested Form XObjects)
         let mut cmap_stats: HashMap<(String, String), (usize, usize)> = HashMap::new();
-        let mut all_page_fonts: Vec<PdfFontMeta> = page_resources.fonts.values().cloned().collect();
+        let mut all_page_fonts: Vec<Arc<PdfFontMeta>> =
+            page_resources.fonts.values().cloned().collect();
         let lopdf_entries = extract_lopdf_page_spans(
             &doc,
             page_id,
             page_number,
             &page_geom,
             &page_resources,
+            &mut font_cache,
             &mut all_page_fonts,
             &mut cmap_stats,
         );
@@ -416,10 +516,20 @@ pub fn extract_document_from_bytes(
             lopdf_total_chars > 0 && lopdf_fffd_chars * 2 >= lopdf_total_chars;
         let lopdf_has_healthy_unicode = lopdf_dev_chars > 0 && !lopdf_mostly_unresolved;
 
-        let needs_collector = lopdf_entries.is_empty()
-            || (any_cid_to_unicode
-                && (lopdf_mostly_unresolved
-                    || (!lopdf_has_healthy_unicode && !any_cid_repaired && !any_cid_unresolved)));
+        #[cfg(target_arch = "wasm32")]
+        let needs_collector = !all_page_fonts.is_empty()
+            && any_cid_to_unicode
+            && (lopdf_entries.is_empty()
+                || lopdf_mostly_unresolved
+                || (!lopdf_has_healthy_unicode && !any_cid_repaired && !any_cid_unresolved));
+        #[cfg(not(target_arch = "wasm32"))]
+        let needs_collector = !all_page_fonts.is_empty()
+            && (lopdf_entries.is_empty()
+                || (any_cid_to_unicode
+                    && (lopdf_mostly_unresolved
+                        || (!lopdf_has_healthy_unicode
+                            && !any_cid_repaired
+                            && !any_cid_unresolved))));
         let collector_spans = if needs_collector {
             let c = collector.get_or_insert_with(|| {
                 let mut dev = SpanCollectorDev::new();
@@ -552,23 +662,23 @@ pub fn extract_document_from_bytes(
             Vec::with_capacity(span_entries.len());
 
         for (span, hint) in &span_entries {
-            let (unicode, res, _) = if hint.is_actual_text {
+            let (unicode, res) = if hint.is_actual_text {
+                let is_dev = contains_devanagari(&span.raw_text);
                 let res = akshar_transcode::FontResolution {
-                    font: if contains_devanagari(&span.raw_text) {
+                    font: if is_dev {
                         LegacyFont::Unicode
                     } else {
                         LegacyFont::Latin
                     },
-                    tier: if contains_devanagari(&span.raw_text) {
+                    tier: if is_dev {
                         FontResolutionTier::AlreadyUnicode
                     } else {
                         FontResolutionTier::PreservedLatin
                     },
                 };
-                let report = lint_unicode_confidence(&span.raw_text);
-                (span.raw_text.clone(), res, report)
+                (span.raw_text.clone(), res)
             } else {
-                transcode_span(
+                transcode_span_no_lint(
                     &span.raw_text,
                     &span.raw_font_name,
                     if span.font_fingerprint.is_empty() {
@@ -611,7 +721,12 @@ pub fn extract_document_from_bytes(
         }
 
         let mut font_audit: Vec<FontAuditEntry> = audit_map.into_values().collect();
-        font_audit.sort_by_key(|a| std::cmp::Reverse(a.span_count));
+        font_audit.sort_by(|a, b| {
+            b.span_count
+                .cmp(&a.span_count)
+                .then_with(|| a.raw_font_name.cmp(&b.raw_font_name))
+                .then_with(|| a.font_fingerprint.cmp(&b.font_fingerprint))
+        });
 
         pages.push(ExtractedPage {
             page_number,
@@ -1438,7 +1553,7 @@ fn extract_rect_corners(
 
 #[derive(Debug, Clone)]
 struct ResourceScope<'a> {
-    fonts: HashMap<String, PdfFontMeta>,
+    fonts: BTreeMap<String, Arc<PdfFontMeta>>,
     xobjects: HashMap<String, &'a Object>,
     properties: HashMap<Vec<u8>, &'a Dictionary>,
 }
@@ -1446,7 +1561,7 @@ struct ResourceScope<'a> {
 impl<'a> ResourceScope<'a> {
     fn new() -> Self {
         Self {
-            fonts: HashMap::new(),
+            fonts: BTreeMap::new(),
             xobjects: HashMap::new(),
             properties: HashMap::new(),
         }
@@ -1455,7 +1570,11 @@ impl<'a> ResourceScope<'a> {
 
 /// Collect inheritable `/Resources` (`/Font` and `/XObject`) by walking the `/Pages` `/Parent`
 /// chain so ancestor resources are inherited and child page entries override parent entries.
-fn collect_page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> ResourceScope<'a> {
+fn collect_page_resources<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    font_cache: &mut HashMap<ObjectId, Arc<PdfFontMeta>>,
+) -> ResourceScope<'a> {
     let mut resource_dicts: Vec<&'a Dictionary> = Vec::new();
     let mut current_id = Some(page_id);
     let mut visited: HashSet<ObjectId> = HashSet::new();
@@ -1484,7 +1603,7 @@ fn collect_page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> ResourceS
     let mut scope = ResourceScope::new();
     // Apply from root ancestor down to the page so child entries override parent entries.
     for res_dict in resource_dicts.into_iter().rev() {
-        merge_resources_dict(doc, res_dict, &mut scope);
+        merge_resources_dict(doc, res_dict, &mut scope, font_cache);
     }
     scope
 }
@@ -1493,6 +1612,7 @@ fn merge_resources_dict<'a>(
     doc: &'a Document,
     res_dict: &'a Dictionary,
     scope: &mut ResourceScope<'a>,
+    font_cache: &mut HashMap<ObjectId, Arc<PdfFontMeta>>,
 ) {
     if let Some(prop_dict) = res_dict
         .get(b"Properties")
@@ -1530,13 +1650,22 @@ fn merge_resources_dict<'a>(
 
     for (name_bytes, val) in font_dict.iter() {
         let resource_name = String::from_utf8_lossy(name_bytes).to_string();
+        if let Ok(obj_id) = val.as_reference()
+            && let Some(cached) = font_cache.get(&obj_id)
+        {
+            scope.fonts.insert(resource_name, Arc::clone(cached));
+            continue;
+        }
         let Some(fobj) = deref_obj(doc, val) else {
             continue;
         };
         let Ok(fdict) = fobj.as_dict() else {
             continue;
         };
-        let meta = parse_font_meta(doc, &resource_name, fdict);
+        let meta = Arc::new(parse_font_meta(doc, &resource_name, fdict));
+        if let Ok(obj_id) = val.as_reference() {
+            font_cache.insert(obj_id, Arc::clone(&meta));
+        }
         scope.fonts.insert(resource_name, meta);
     }
 }
@@ -1699,6 +1828,12 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         has_simple_metrics
     };
 
+    let cid_lut = if is_type0_cid {
+        PagedCidTable::from_map(&to_unicode_map)
+    } else {
+        None
+    };
+
     let mut meta = PdfFontMeta {
         raw_base_font: base_font,
         fingerprint,
@@ -1709,6 +1844,7 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
         encoding_differences,
         has_to_unicode,
         to_unicode_map,
+        cid_lut,
         has_width_metrics,
         first_char: first_char_u8,
         simple_widths,
@@ -1973,13 +2109,15 @@ fn prune_emitted_actual_text(stack: &mut Vec<Option<ActualTextEntry>>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_lopdf_page_spans<'a>(
     doc: &'a Document,
     page_id: ObjectId,
     page_number: usize,
     page_geom: &PageGeometry,
     page_resources: &ResourceScope<'a>,
-    all_page_fonts: &mut Vec<PdfFontMeta>,
+    font_cache: &mut HashMap<ObjectId, Arc<PdfFontMeta>>,
+    all_page_fonts: &mut Vec<Arc<PdfFontMeta>>,
     cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
 ) -> Vec<(RawSpan, SpanGapHint)> {
     let Ok(content_bytes) = doc.get_page_content(page_id) else {
@@ -1995,6 +2133,7 @@ fn extract_lopdf_page_spans<'a>(
         page_number,
         page_geom,
         page_resources,
+        font_cache,
         initial_gs,
         0,
         &mut visited_xobjects,
@@ -2013,11 +2152,12 @@ fn extract_content_stream_spans<'a>(
     page_number: usize,
     page_geom: &PageGeometry,
     scope: &ResourceScope<'a>,
+    font_cache: &mut HashMap<ObjectId, Arc<PdfFontMeta>>,
     mut gs: StreamGraphicsState,
     depth: usize,
     visited_xobjects: &mut Vec<ObjectId>,
     actual_text_stack: &mut Vec<Option<ActualTextEntry>>,
-    all_page_fonts: &mut Vec<PdfFontMeta>,
+    all_page_fonts: &mut Vec<Arc<PdfFontMeta>>,
     cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
     spans: &mut Vec<(RawSpan, SpanGapHint)>,
 ) {
@@ -2192,9 +2332,9 @@ fn extract_content_stream_spans<'a>(
                 {
                     let mut child_scope = scope.clone();
                     let mut local_only = ResourceScope::new();
-                    merge_resources_dict(doc, form_res_dict, &mut local_only);
+                    merge_resources_dict(doc, form_res_dict, &mut local_only, font_cache);
                     for (k, v) in local_only.fonts {
-                        all_page_fonts.push(v.clone());
+                        all_page_fonts.push(Arc::clone(&v));
                         child_scope.fonts.insert(k, v);
                     }
                     for (k, v) in local_only.xobjects {
@@ -2209,6 +2349,7 @@ fn extract_content_stream_spans<'a>(
                         page_number,
                         page_geom,
                         &child_scope,
+                        font_cache,
                         child_gs,
                         depth + 1,
                         visited_xobjects,
@@ -2224,6 +2365,7 @@ fn extract_content_stream_spans<'a>(
                         page_number,
                         page_geom,
                         scope,
+                        font_cache,
                         child_gs,
                         depth + 1,
                         visited_xobjects,
@@ -2446,7 +2588,7 @@ fn extract_content_stream_spans<'a>(
                     let mut recovered = 0usize;
                     let mut unresolved = 0usize;
                     let raw =
-                        decode_with_font_tracked(bytes, fmeta, &mut recovered, &mut unresolved);
+                        decode_with_font_tracked(bytes, fmeta.map(Arc::as_ref), &mut recovered, &mut unresolved);
                     if let Some(f) = fmeta
                         && (recovered > 0 || unresolved > 0)
                     {
@@ -2500,7 +2642,7 @@ fn extract_content_stream_spans<'a>(
             }
             "TJ" => {
                 if let Some(Object::Array(items)) = op.operands.first() {
-                    let fmeta = scope.fonts.get(&gs.cur_font_key);
+                    let fmeta = scope.fonts.get(&gs.cur_font_key).map(Arc::as_ref);
                     let tj_thresh = fmeta.map_or(-160.0, PdfFontMeta::tj_space_threshold);
 
                     // Compute leading numeric adjustments before the first string so `tm` sits
@@ -2846,7 +2988,7 @@ fn push_span(
     ctm: [f32; 6],
     font_size: f32,
     font_key: &str,
-    font_table: &HashMap<String, PdfFontMeta>,
+    font_table: &BTreeMap<String, Arc<PdfFontMeta>>,
     raw_text: String,
     is_faux_bold: bool,
     exact_advance_text_space: Option<f32>,
@@ -2935,11 +3077,18 @@ fn decode_with_font_tracked(
         }
         if !f.to_unicode_map.is_empty() {
             if f.is_type0_cid && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
-                let mut out = String::new();
-                for chunk in bytes.as_chunks::<2>().0 {
-                    let code = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    if let Some(mapped) = f.to_unicode_map.get(&code) {
-                        out.push_str(mapped);
+                let mut out = String::with_capacity(bytes.len());
+                if let Some(ref lut) = f.cid_lut {
+                    for chunk in bytes.as_chunks::<2>().0 {
+                        let code = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        lut.push_decoded(code, &mut out);
+                    }
+                } else {
+                    for chunk in bytes.as_chunks::<2>().0 {
+                        let code = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        if let Some(mapped) = f.to_unicode_map.get(&code) {
+                            out.push_str(mapped);
+                        }
                     }
                 }
                 if !out.is_empty() {

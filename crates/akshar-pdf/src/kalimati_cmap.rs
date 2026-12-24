@@ -1365,6 +1365,26 @@ pub fn normalize_kalimati_devanagari(input: &str) -> String {
         return String::new();
     }
 
+    // Fast-path: avoid 5 Vec<char> allocations + 6 `.replace()` scans on already-clean Unicode.
+    let mut needs_work = false;
+    let mut prev = '\0';
+    for c in input.chars() {
+        if c == PRE_I_MARK
+            || c == REPH_MARK
+            || c == '\u{093F}'
+            || (c == '\u{094D}' && (prev == '\u{094D}' || prev == '\u{0930}'))
+            || (prev == '\u{090F}' && c == '\u{0947}')
+            || (prev == '\u{0905}' && matches!(c, '\u{093E}' | '\u{094B}' | '\u{094C}'))
+        {
+            needs_work = true;
+            break;
+        }
+        prev = c;
+    }
+    if !needs_work {
+        return input.to_owned();
+    }
+
     let mut chars: Vec<char> = input.chars().collect();
 
     // Pass 1: Collapse duplicate halants (`््+` -> `्`) before cluster scanning.
