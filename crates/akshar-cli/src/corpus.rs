@@ -2,7 +2,51 @@ use akshar_types::CorpusManifest;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// RAII cleanup guard ensuring temporary `.part` corpus downloads are removed on error or abort.
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_verified_pdf_atomic(dest: &Path, bytes: &[u8], expected_sha: Option<&str>) -> Result<String> {
+    if !bytes.starts_with(b"%PDF-") {
+        bail!("downloaded payload does not start with %PDF- header");
+    }
+    let actual_sha = hex::encode(Sha256::digest(bytes));
+    if let Some(expected) = expected_sha
+        && actual_sha != expected
+    {
+        bail!("SHA-256 mismatch: expected {expected}, got {actual_sha}");
+    }
+    let part_path = dest.with_extension("pdf.part");
+    let mut guard = PartFileGuard::new(part_path.clone());
+    fs::write(&part_path, bytes)
+        .with_context(|| format!("failed to write temporary file {}", part_path.display()))?;
+    fs::rename(&part_path, dest)
+        .with_context(|| format!("failed to move {} into {}", part_path.display(), dest.display()))?;
+    guard.disarm();
+    Ok(actual_sha)
+}
 
 pub async fn fetch_corpus(manifest_path: &Path, out_dir: &Path) -> Result<()> {
     let raw = fs::read_to_string(manifest_path)
@@ -53,18 +97,8 @@ pub async fn fetch_corpus(manifest_path: &Path, out_dir: &Path) -> Result<()> {
                     skipped_or_failed += 1;
                     continue;
                 }
-                let actual_sha = hex::encode(Sha256::digest(&bytes));
-                if let Some(ref expected) = entry.sha256
-                    && &actual_sha != expected
-                {
-                    bail!(
-                        "SHA-256 mismatch for {}: expected {}, got {}",
-                        entry.id,
-                        expected,
-                        actual_sha
-                    );
-                }
-                fs::write(&dest, &bytes)?;
+                let actual_sha = write_verified_pdf_atomic(&dest, &bytes, entry.sha256.as_deref())
+                    .with_context(|| format!("failed saving corpus entry {}", entry.id))?;
                 println!("  [ok] saved {} ({} bytes, sha256={})", dest.display(), bytes.len(), actual_sha);
                 fetched += 1;
             }
@@ -86,4 +120,31 @@ pub async fn fetch_corpus(manifest_path: &Path, out_dir: &Path) -> Result<()> {
         skipped_or_failed
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_corpus_write_verifies_sha_and_cleans_part_file() {
+        let dir = std::env::temp_dir().join(format!("akshar-corpus-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("sample.pdf");
+        let part = dest.with_extension("pdf.part");
+
+        let err = write_verified_pdf_atomic(&dest, b"%PDF-1.4\nhello", Some("deadbeef"));
+        assert!(err.is_err());
+        assert!(!dest.exists());
+        assert!(!part.exists());
+
+        let bytes = b"%PDF-1.4\nhello";
+        let expected_sha = hex::encode(Sha256::digest(bytes));
+        let got_sha = write_verified_pdf_atomic(&dest, bytes, Some(&expected_sha)).unwrap();
+        assert_eq!(got_sha, expected_sha);
+        assert!(dest.exists());
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

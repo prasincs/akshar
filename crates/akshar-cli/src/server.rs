@@ -39,6 +39,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(data_dir: PathBuf, public_corpus: bool, admin_token: Option<String>) -> anyhow::Result<Self> {
+        if !public_corpus && admin_token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            eprintln!(
+                "[warn] AKSHAR_ADMIN_TOKEN is set while --public-corpus is false; bearer token checks are ignored in private mode."
+            );
+        }
         std::fs::create_dir_all(data_dir.join("pdfs"))?;
         std::fs::create_dir_all(data_dir.join("cache"))?;
         let db = Database::open(&data_dir.join("akshar.sqlite"))?;
