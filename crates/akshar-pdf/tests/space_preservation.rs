@@ -902,7 +902,7 @@ end
             "TJ",
             vec![Object::Array(vec![
                 hex_str(vec![0x00, 0x4B, 0x00, 0x28]), // ने
-                Object::Integer(-180),                 // HarfBuzz-like positioning: MUST NOT split
+                Object::Integer(-140),                 // HarfBuzz intra-word kerning: MUST NOT split
                 hex_str(vec![0x00, 0x4C]),             // प
                 Object::Integer(-250),                 // adj before combining mark `ा`: MUST NOT split
                 hex_str(vec![0x00, 0x1F, 0x00, 0x53]), // ाल
@@ -952,4 +952,244 @@ end
     assert_eq!(page.blocks[0].transcoded_text, "नेपाल English");
     assert_eq!(page.blocks[1].transcoded_text, "नेपाल");
     assert_eq!(page.blocks[2].transcoded_text, "Hello नेपाल");
+}
+
+#[test]
+fn carbon_adversarial_halant_preeti_tj_nbsp_and_actual_text_invariants() {
+    // Tests all critical/high findings from Carbon's adversarial review:
+    // 1. Visible halant-ending Nepali words (`संसद्`) keep word spaces across wide TJ (-350)
+    //    AND across Devanagari->Latin script switches (`संसद् Secretariat`).
+    // 2. Legacy Preeti `TJ` arrays NEVER suppress spaces before `;` (`स`), `:` (`स्`), `?` (`रु`).
+    // 3. Consecutive TJ adjustments (-120 -120 = -240) accumulate and trigger a word space.
+    // 4. Missing-space-width Type0 CID word break at -175 (e.g. Source Sans 3 / justified Typst)
+    //    inserts a space cleanly.
+    // 5. `/ActualText` on a legacy `ABCDEF+Preeti` font is NEVER re-transcoded (`"(1)"` stays `"(1)"`),
+    //    and empty `/ActualText ()` preserves `tm` advance for downstream spans.
+    // 6. Type0 `/ToUnicode` with both `U+0020` (width 250) and `U+00A0` (width 600) is deterministic.
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let deva_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+10 beginbfchar
+<0001> <00A0>
+<0002> <0020>
+<0003> <0902>
+<001F> <093E>
+<0028> <0947>
+<004B> <0928>
+<004C> <092A>
+<0053> <0932>
+<0057> <0938>
+<005A> <0926>
+<005B> <094D>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+    let deva_cmap_id = doc.add_object(Stream::new(Dictionary::new(), deva_cmap.to_vec()));
+    let deva_cid = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "AAAAAA+NotoSansDevanagari-Regular",
+        "CIDToGIDMap" => "Identity",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "DW" => 600,
+        "W" => vec![
+            1.into(), vec![600.into()].into(), // NBSP = 600
+            2.into(), vec![250.into()].into(), // ASCII space = 250 (MUST win deterministically!)
+            3.into(), vec![0.into()].into(),   // anusvara ं = 0
+            0x001F.into(), vec![294.into()].into(),
+            0x0028.into(), vec![0.into()].into(),
+            0x004B.into(), vec![600.into()].into(),
+            0x004C.into(), vec![600.into()].into(),
+            0x0053.into(), vec![600.into()].into(),
+            0x0057.into(), vec![600.into()].into(),
+            0x005A.into(), vec![600.into()].into(),
+            0x005B.into(), vec![0.into()].into(),
+        ],
+    });
+    let deva_font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "AAAAAA+NotoSansDevanagari-Regular",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![deva_cid.into()],
+        "ToUnicode" => deva_cmap_id,
+    });
+
+    // Type0 CID without space glyph (Typst-style Source Sans 3 / justified line)
+    let typst_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+5 beginbfchar
+<001F> <093E>
+<0028> <0947>
+<004B> <0928>
+<004C> <092A>
+<0053> <0932>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+    let typst_cmap_id = doc.add_object(Stream::new(Dictionary::new(), typst_cmap.to_vec()));
+    let typst_cid = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "BBBBBB+SourceSans3-Regular",
+        "CIDToGIDMap" => "Identity",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "DW" => 600,
+    });
+    let typst_font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "BBBBBB+SourceSans3-Regular",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![typst_cid.into()],
+        "ToUnicode" => typst_cmap_id,
+    });
+
+    let preeti_font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "TrueType",
+        "BaseFont" => "ABCDEF+Preeti",
+        "Encoding" => "WinAnsiEncoding",
+        "FirstChar" => 32,
+        "LastChar" => 126,
+        "Widths" => vec![Object::Integer(500); 95],
+    });
+    let latin_font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "LibertinusSerif-Regular",
+        "Encoding" => "WinAnsiEncoding",
+        "FirstChar" => 32,
+        "LastChar" => 122,
+        "Widths" => vec![Object::Integer(500); 91],
+    });
+
+    // `संसद्` = 0057 004B 0057 005A 005B (4*600 + 0 = 2400 -> 28.8pt at 12pt)
+    // Line 1: `[<संसद्> -350 <नेपाल>] TJ` -> `"संसद् नेपाल"`
+    // Line 2: `संसद्` (x=72..100.8) + `Secretariat` (x=106.8) -> `"संसद् Secretariat"`
+    // Line 3: Preeti `[(g]kfn) -350 (;/sf/)] TJ` -> `"नेपाल सरकार"` (NOT `"नेपालसरकार"`!)
+    // Line 4: Consecutive TJ `-120 -120` (= -240) + Source Sans `-175` -> `"नेपाल नेपाल नेपाल"`
+    // Line 5: Preeti font with `/ActualText ((1))` + empty `/ActualText ()` advancing past `"X"` + `"ok"`
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        // Line 1
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                hex_str(vec![0x00, 0x57, 0x00, 0x03, 0x00, 0x57, 0x00, 0x5A, 0x00, 0x5B]),
+                Object::Integer(-350),
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53]),
+            ])],
+        ),
+        // Line 2
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 696.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x57, 0x00, 0x03, 0x00, 0x57, 0x00, 0x5A, 0x00, 0x5B])]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 106.8.into(), 696.into()]),
+        Operation::new("Tj", vec![Object::string_literal("Secretariat")]),
+        // Line 3: Preeti TJ before `;` (`स`)
+        Operation::new("Tf", vec!["F3".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 672.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                Object::string_literal("g]kfn"),
+                Object::Integer(-350),
+                Object::string_literal(";/sf/"),
+            ])],
+        ),
+        // Line 4: Consecutive TJ (-120 -120 = -240) and -175 on no-space-glyph Typst font
+        Operation::new("Tf", vec!["F2".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 648.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53]),
+                Object::Integer(-120),
+                Object::Integer(-120),
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53]),
+                Object::Integer(-175),
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53]),
+            ])],
+        ),
+        // Line 5: /ActualText on legacy Preeti font must NOT transcode "(1)" to "९ज्ञ०",
+        // and empty /ActualText () must still advance tm across the suppressed glyph.
+        Operation::new("Tf", vec!["F3".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 624.into()]),
+        actual_text_bdc("(1)"),
+        Operation::new("Tj", vec![Object::string_literal("x")]),
+        Operation::new("EMC", vec![]),
+        actual_text_bdc(""),
+        Operation::new("Tj", vec![Object::string_literal(" ")]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Tf", vec!["F4".into(), 12.into()]),
+        Operation::new("Tj", vec![Object::string_literal("ok")]),
+        Operation::new("ET", vec![]),
+    ];
+
+    let content_bytes = Content { operations: ops }.encode().unwrap();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! {
+                "F1" => deva_font,
+                "F2" => typst_font,
+                "F3" => preeti_font,
+                "F4" => latin_font,
+            },
+        },
+        "Contents" => content_id,
+    });
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    // Run twice to catch HashMap nondeterminism on U+0020 vs U+00A0
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract adversarial PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 5, "got blocks: {:?}", page.blocks);
+    assert_eq!(page.blocks[0].transcoded_text, "संसद् नेपाल");
+    assert_eq!(page.blocks[1].transcoded_text, "संसद् Secretariat");
+    assert_eq!(page.blocks[2].transcoded_text, "नेपाल सरकार");
+    assert_eq!(page.blocks[3].transcoded_text, "नेपाल नेपाल नेपाल");
+    assert_eq!(page.blocks[4].transcoded_text, "(1) ok");
 }

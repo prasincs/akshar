@@ -4,7 +4,7 @@ use crate::kalimati_cmap::{
 };
 use akshar_transcode::{
     compute_font_fingerprint, contains_devanagari, is_devanagari, lint_unicode_confidence,
-    strip_subset_prefix, transcode_span,
+    resolve_font, strip_subset_prefix, transcode_span,
 };
 use akshar_types::{
     BBox, BlockStyle, BsDateMention, CmapHealth, ConfidenceReport, FontAuditEntry,
@@ -177,9 +177,10 @@ impl PdfFontMeta {
     fn tj_space_threshold(&self) -> f32 {
         match self.space_width_1000 {
             Some(sw) if sw > 0.0 => -(sw * 0.60).clamp(140.0, 220.0),
-            // Type0 CID fonts with /ToUnicode (e.g. Typst/HarfBuzz) often emit micro-positioning
-            // adjustments between -160 and -195 inside words when no explicit space glyph exists.
-            _ if self.is_type0_cid && self.has_to_unicode => -200.0,
+            // Typst/LaTeX Type0 CID fonts omit space glyphs and can shrink justified word spaces
+            // to ~167-200 units (`Source Sans 3` natural space is ~200), so use -165.0 instead of
+            // -200.0 while relying on `tj_split_blocked` to protect intra-cluster adjustments.
+            _ if self.is_type0_cid && self.has_to_unicode => -165.0,
             _ => -160.0,
         }
     }
@@ -203,6 +204,9 @@ struct SpanGapHint {
     exact_width: bool,
     /// Minimum horizontal gap (in page points) denoting a word break when `exact_width` is true.
     space_gap_pt: f32,
+    /// True when the span's text came from ISO 32000-1 `/ActualText` (always Unicode, never
+    /// legacy font-encoded bytes like Preeti/Kantipur).
+    is_actual_text: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -548,16 +552,33 @@ pub fn extract_document_from_bytes(
             Vec::with_capacity(span_entries.len());
 
         for (span, hint) in &span_entries {
-            let (unicode, res, _) = transcode_span(
-                &span.raw_text,
-                &span.raw_font_name,
-                if span.font_fingerprint.is_empty() {
-                    None
-                } else {
-                    Some(span.font_fingerprint.as_str())
-                },
-                extra_fingerprints,
-            );
+            let (unicode, res, _) = if hint.is_actual_text {
+                let res = akshar_transcode::FontResolution {
+                    font: if contains_devanagari(&span.raw_text) {
+                        LegacyFont::Unicode
+                    } else {
+                        LegacyFont::Latin
+                    },
+                    tier: if contains_devanagari(&span.raw_text) {
+                        FontResolutionTier::AlreadyUnicode
+                    } else {
+                        FontResolutionTier::PreservedLatin
+                    },
+                };
+                let report = lint_unicode_confidence(&span.raw_text);
+                (span.raw_text.clone(), res, report)
+            } else {
+                transcode_span(
+                    &span.raw_text,
+                    &span.raw_font_name,
+                    if span.font_fingerprint.is_empty() {
+                        None
+                    } else {
+                        Some(span.font_fingerprint.as_str())
+                    },
+                    extra_fingerprints,
+                )
+            };
 
             let key = (span.raw_font_name.clone(), span.font_fingerprint.clone());
             let (recovered_cid_count, unresolved_cid_count) =
@@ -749,24 +770,80 @@ fn is_devanagari_post_combining_mark_only(text: &str) -> bool {
 }
 
 fn is_script_boundary(prev_text: &str, next_text: &str) -> bool {
-    let Some(prev_ch) = prev_text.trim_end().chars().last() else {
+    let Some(prev_ch) = prev_text.trim_end().chars().next_back() else {
         return false;
     };
     let Some(next_ch) = next_text.trim_start().chars().next() else {
         return false;
     };
-    (is_devanagari(prev_ch) && next_ch.is_ascii_alphanumeric())
-        || (prev_ch.is_ascii_alphanumeric() && is_devanagari(next_ch))
+    let prev_dev = is_devanagari(prev_ch) || prev_ch == PRE_I_MARK || prev_ch == REPH_MARK;
+    let next_dev = is_devanagari(next_ch) || next_ch == PRE_I_MARK || next_ch == REPH_MARK;
+    (prev_dev && next_ch.is_ascii_alphanumeric()) || (prev_ch.is_ascii_alphanumeric() && next_dev)
 }
 
-fn blocks_synthetic_space(prev_text: &str, next_text: &str) -> bool {
-    let prev_last = prev_text.chars().last();
+/// Returns `true` when `prev_text` ends in an unattached visual pre-base short-i (`U+093F`)
+/// (at start of span or preceded by whitespace), which must never split from its host consonant.
+fn ends_with_unattached_pre_i(prev_text: &str) -> bool {
+    let mut chars = prev_text.chars().rev();
+    match (chars.next(), chars.next()) {
+        (Some(PRE_I_MARK), _) => true,
+        (Some('\u{093F}'), None) => true,
+        (Some('\u{093F}'), Some(before)) => before.is_whitespace(),
+        _ => false,
+    }
+}
+
+/// Blocks synthetic intra-cluster spaces in **already-Unicode** spans.
+/// Visible halant (`\u{094D}`) ends many real Nepali words (`विद्युत्`, `संसद्`, `श्रीमान्`, `छन्`),
+/// so callers pass `allow_halant_break = true` across real word gaps (wide `gap_pt` or large
+/// negative `TJ` adjustment).
+fn blocks_synthetic_space(prev_text: &str, next_text: &str, allow_halant_break: bool) -> bool {
+    let prev_last = prev_text.chars().next_back();
     let next_first = next_text.trim_start().chars().next();
-    matches!(
-        prev_last,
-        Some('\u{094D}' | PRE_I_MARK | '\u{200C}' | '\u{200D}')
-    ) || next_first
-        .is_some_and(|c| is_devanagari_post_combining_char(c) || is_attaching_closing_punct(c))
+    let blocked_after_prev = if allow_halant_break {
+        matches!(prev_last, Some('\u{200C}' | '\u{200D}')) || ends_with_unattached_pre_i(prev_text)
+    } else {
+        matches!(prev_last, Some('\u{094D}' | '\u{200C}' | '\u{200D}'))
+            || ends_with_unattached_pre_i(prev_text)
+    };
+    blocked_after_prev
+        || next_first
+            .is_some_and(|c| is_devanagari_post_combining_char(c) || is_attaching_closing_punct(c))
+}
+
+/// For raw `TJ` arrays inside `extract_content_stream_spans` (before `transcode_span` runs),
+/// never treat ASCII punctuation (`;`, `:`, `?`, `!`, `)`) as attaching closing punctuation on
+/// legacy Nepali fonts where those bytes encode consonants/digits (`स`, `स्`, `रु`, `१`, `०`).
+fn blocks_tj_split(
+    prev_decoded: &str,
+    next_decoded: &str,
+    adj_f: f32,
+    fmeta: Option<&PdfFontMeta>,
+) -> bool {
+    let is_legacy_font = fmeta.is_some_and(|f| {
+        !f.has_to_unicode
+            && !f.is_type0_cid
+            && resolve_font(&f.raw_base_font, Some(&f.fingerprint), prev_decoded, None)
+                .font
+                .is_legacy_nepali()
+    });
+    if is_legacy_font {
+        return false;
+    }
+    let has_dev = contains_devanagari(prev_decoded)
+        || contains_devanagari(next_decoded)
+        || prev_decoded.contains(PRE_I_MARK)
+        || prev_decoded.contains(REPH_MARK);
+    let next_first = next_decoded.trim_start().chars().next();
+    // Allow real word spaces after visible halant (`विद्युत् प्राधिकरण`, `संसद् Secretariat`,
+    // `छन् र`) when the TJ offset is clearly word-sized (`<= -220`).
+    let allow_halant_break = adj_f <= -220.0;
+    if has_dev {
+        blocks_synthetic_space(prev_decoded, next_decoded, allow_halant_break)
+    } else {
+        // Pure Latin/ToUnicode: only protect genuine closing punctuation.
+        next_first.is_some_and(is_attaching_closing_punct)
+    }
 }
 
 /// Merge standalone Devanagari post-base combining-mark spans (e.g. MS Word GPOS-positioned `े`,
@@ -788,8 +865,8 @@ fn attach_devanagari_combining_mark_spans(
         let (sp, uni, _font, _tier, _hint) = entry;
         if is_devanagari_post_combining_mark_only(uni)
             && let Some((prev_sp, prev_uni, _prev_font, _prev_tier, _prev_hint)) = merged.last_mut()
-            && !prev_sp.raw_text.ends_with(' ')
-            && !prev_uni.ends_with(' ')
+            && !prev_sp.raw_text.ends_with(char::is_whitespace)
+            && !prev_uni.ends_with(char::is_whitespace)
             && prev_uni
                 .chars()
                 .last()
@@ -1001,15 +1078,18 @@ fn group_spans_into_blocks(
                 let gap_pt = gap * page_width;
                 let eff_fs = prev_sp.font_size.max(sp.font_size).max(6.0);
                 let prev_uni = spans[prev_idx].1.as_str();
-                let split_blocked = blocks_synthetic_space(prev_uni, uni);
+                // Allow real word spaces after visible halant (`संसद् Secretariat`, `विद्युत् प्राधिकरण`)
+                // whenever there is a genuine visual gap (> 0.14 em); keep tight contacts fused.
+                let allow_halant_break = gap_pt > (eff_fs * 0.14).max(1.2);
+                let split_blocked = blocks_synthetic_space(prev_uni, uni, allow_halant_break);
                 let geometric_space = if split_blocked {
                     false
                 } else if prev_hint.exact_width && prev_hint.space_gap_pt > 0.0 {
                     gap_pt > prev_hint.space_gap_pt
                 } else {
-                    // Fallback when font `/Widths` are unavailable: scale with font size
-                    // (~0.22 em) instead of a fixed 0.015 page-width threshold (~9.2 pt).
-                    gap_pt > (eff_fs * 0.22).max(1.8)
+                    // Fallback when font `/Widths` are unavailable: avoid splitting wide Latin
+                    // capitals (`W`/`M`) while still detecting real spaces (~0.28 em).
+                    gap_pt > (eff_fs * 0.28).max(2.4)
                 };
                 // Gate font-switch and script-boundary spacing on a positive visual gap and never
                 // insert a fake space before attaching punctuation, combining marks, or across
@@ -1055,10 +1135,10 @@ fn group_spans_into_blocks(
             prev_x1 = Some(prev_x1.map_or(sp.bbox.x1, |px| px.max(sp.bbox.x1)));
         }
 
-        let primary = &spans[primary_idx];
+        let any_unicode_span = group.iter().any(|&i| spans[i].2 == LegacyFont::Unicode);
         let needs_dev_finalize = transcoded_text.contains(PRE_I_MARK)
             || transcoded_text.contains(REPH_MARK)
-            || (primary.2 == LegacyFont::Unicode && contains_devanagari(&transcoded_text));
+            || (any_unicode_span && contains_devanagari(&transcoded_text));
         if needs_dev_finalize {
             transcoded_text = finalize_decoded_cid_text(&transcoded_text, true);
         }
@@ -1066,6 +1146,7 @@ fn group_spans_into_blocks(
             raw_text = finalize_decoded_cid_text(&raw_text, true);
         }
 
+        let primary = &spans[primary_idx];
         let confidence = lint_unicode_confidence(&transcoded_text);
         block_faux_bold.push(total_chars > 0 && bold_chars * 2 >= total_chars);
 
@@ -1359,7 +1440,7 @@ fn extract_rect_corners(
 struct ResourceScope<'a> {
     fonts: HashMap<String, PdfFontMeta>,
     xobjects: HashMap<String, &'a Object>,
-    properties: HashMap<String, &'a Dictionary>,
+    properties: HashMap<Vec<u8>, &'a Dictionary>,
 }
 
 impl<'a> ResourceScope<'a> {
@@ -1420,9 +1501,8 @@ fn merge_resources_dict<'a>(
         .and_then(|o| o.as_dict().ok())
     {
         for (name_bytes, val) in prop_dict.iter() {
-            let prop_name = String::from_utf8_lossy(name_bytes).to_string();
             if let Some(dict) = deref_obj(doc, val).and_then(|o| o.as_dict().ok()) {
-                scope.properties.insert(prop_name, dict);
+                scope.properties.insert(name_bytes.clone(), dict);
             }
         }
     }
@@ -1652,14 +1732,24 @@ fn parse_font_meta(doc: &Document, resource_name: &str, fdict: &Dictionary) -> P
                 let w = meta.cid_width(space_cid);
                 (w > 0.0).then_some(w)
             } else {
-                meta.to_unicode_map.iter().find_map(|(&cid, s)| {
-                    if s == " " || s == "\u{00A0}" {
+                // Deterministically prefer U+0020 over U+00A0 (lowest CID breaks ties) so
+                // HashMap iteration order never affects `space_width_1000` across runs.
+                let mut best_space: Option<(u16, f32)> = None;
+                let mut best_nbsp: Option<(u16, f32)> = None;
+                for (&cid, s) in &meta.to_unicode_map {
+                    if s == " " {
                         let w = meta.cid_width(cid);
-                        (w > 0.0).then_some(w)
-                    } else {
-                        None
+                        if w > 0.0 && best_space.is_none_or(|(bc, _)| cid < bc) {
+                            best_space = Some((cid, w));
+                        }
+                    } else if s == "\u{00A0}" {
+                        let w = meta.cid_width(cid);
+                        if w > 0.0 && best_nbsp.is_none_or(|(bc, _)| cid < bc) {
+                            best_nbsp = Some((cid, w));
+                        }
                     }
-                })
+                }
+                best_space.or(best_nbsp).map(|(_, w)| w)
             }
         } else {
             let space_code = meta
@@ -1940,10 +2030,7 @@ fn extract_content_stream_spans<'a>(
             "BDC" => {
                 let prop_dict = op.operands.get(1).and_then(|o| match o {
                     Object::Dictionary(d) => Some(d),
-                    Object::Name(name) => {
-                        let key = String::from_utf8_lossy(name);
-                        scope.properties.get(key.as_ref()).copied()
-                    }
+                    Object::Name(name) => scope.properties.get(name.as_slice()).copied(),
                     _ => None,
                 });
                 let actual = prop_dict.and_then(|d| {
@@ -1963,7 +2050,36 @@ fn extract_content_stream_spans<'a>(
                 actual_text_stack.push(None);
             }
             "EMC" => {
-                actual_text_stack.pop();
+                if let Some(Some(entry)) = actual_text_stack.pop()
+                    && !entry.emitted
+                    && !entry.text.trim().is_empty()
+                {
+                    let text = apply_pending_space(
+                        entry.text,
+                        &mut pending_space,
+                        spans,
+                        page_geom,
+                        tm,
+                        gs.ctm,
+                        gs.cur_font_size,
+                    );
+                    let (idx, advance) = push_span(
+                        spans,
+                        page_number,
+                        page_geom,
+                        tm,
+                        gs.ctm,
+                        gs.cur_font_size,
+                        &gs.cur_font_key,
+                        &scope.fonts,
+                        text,
+                        gs.cur_tr == 2,
+                        None,
+                    );
+                    spans[idx].1.is_actual_text = true;
+                    line_has_span = true;
+                    advance_tm(&mut tm, advance);
+                }
             }
             "q" => gs_stack.push(gs.clone()),
             "Q" => {
@@ -2241,6 +2357,7 @@ fn extract_content_stream_spans<'a>(
                                 gs.cur_tr == 2,
                                 exact_advance,
                             );
+                            spans[idx].1.is_actual_text = true;
                             entry.span_idx = Some(idx);
                             line_has_span = true;
                             advance_tm(&mut tm, advance);
@@ -2258,6 +2375,10 @@ fn extract_content_stream_spans<'a>(
                                 adv,
                             );
                             advance_tm(&mut tm, adv);
+                        } else if let Some(dx) = exact_advance {
+                            // Empty `/ActualText ()` suppresses the glyph text (e.g. soft hyphen
+                            // or artifact) while preserving horizontal `tm` advance.
+                            advance_tm(&mut tm, dx);
                         }
                     } else {
                         // Subsequent glyph(s) belonging to the same /ActualText span: keep bbox
@@ -2357,16 +2478,37 @@ fn extract_content_stream_spans<'a>(
                     let mut recovered = 0usize;
                     let mut unresolved = 0usize;
 
-                    for (idx, item) in items.iter().enumerate() {
+                    let has_active_actual_text =
+                        actual_text_stack.iter().any(|x| x.is_some());
+                    let mut pending_tj_adj = 0.0f32;
+                    for item in items {
                         match item {
                             Object::String(bytes, _) => {
                                 seen_string = true;
-                                combined.push_str(&decode_with_font_tracked(
-                                    bytes,
-                                    fmeta,
-                                    &mut recovered,
-                                    &mut unresolved,
-                                ));
+                                if !has_active_actual_text {
+                                    let piece = decode_with_font_tracked(
+                                        bytes,
+                                        fmeta,
+                                        &mut recovered,
+                                        &mut unresolved,
+                                    );
+                                    if !piece.is_empty() {
+                                        if pending_tj_adj < tj_thresh
+                                            && !combined.is_empty()
+                                            && !combined.ends_with(char::is_whitespace)
+                                            && !blocks_tj_split(
+                                                &combined,
+                                                &piece,
+                                                pending_tj_adj,
+                                                fmeta,
+                                            )
+                                        {
+                                            combined.push(' ');
+                                        }
+                                        combined.push_str(&piece);
+                                        pending_tj_adj = 0.0;
+                                    }
+                                }
                                 if let Some(acc) = body_exact_advance.as_mut() {
                                     if let Some(adv) = fmeta.and_then(|f| {
                                         f.string_advance_text_space(
@@ -2392,13 +2534,9 @@ fn extract_content_stream_spans<'a>(
                                     if let Some(acc) = body_exact_advance.as_mut() {
                                         *acc += delta;
                                     }
-                                    if adj_f < tj_thresh
-                                        && !combined.is_empty()
-                                        && !combined.ends_with(char::is_whitespace)
-                                        && !tj_split_blocked(&combined, &items[idx + 1..], fmeta)
-                                    {
-                                        combined.push(' ');
-                                    }
+                                    // Accumulate consecutive TJ adjustments (e.g. -120 -120 = -240)
+                                    // and evaluate once against the next decoded string (O(N)).
+                                    pending_tj_adj += adj_f;
                                 }
                             }
                             Object::Real(adj) => {
@@ -2410,13 +2548,7 @@ fn extract_content_stream_spans<'a>(
                                     if let Some(acc) = body_exact_advance.as_mut() {
                                         *acc += delta;
                                     }
-                                    if adj_f < tj_thresh
-                                        && !combined.is_empty()
-                                        && !combined.ends_with(char::is_whitespace)
-                                        && !tj_split_blocked(&combined, &items[idx + 1..], fmeta)
-                                    {
-                                        combined.push(' ');
-                                    }
+                                    pending_tj_adj += adj_f;
                                 }
                             }
                             _ => {}
@@ -2458,6 +2590,7 @@ fn extract_content_stream_spans<'a>(
                                     gs.cur_tr == 2,
                                     exact_advance,
                                 );
+                                spans[idx].1.is_actual_text = true;
                                 entry.span_idx = Some(idx);
                                 line_has_span = true;
                                 advance_tm(&mut tm, advance);
@@ -2475,6 +2608,8 @@ fn extract_content_stream_spans<'a>(
                                     adv,
                                 );
                                 advance_tm(&mut tm, adv);
+                            } else if let Some(dx) = exact_advance {
+                                advance_tm(&mut tm, dx);
                             }
                         } else if let Some(dx) = exact_advance {
                             if let Some(idx) = entry.span_idx {
@@ -2561,26 +2696,6 @@ fn extract_content_stream_spans<'a>(
     }
 }
 
-fn tj_split_blocked(
-    prev_decoded: &str,
-    rest_items: &[Object],
-    fmeta: Option<&PdfFontMeta>,
-) -> bool {
-    let next_str = rest_items.iter().find_map(|item| match item {
-        Object::String(bytes, _) => {
-            let mut r = 0usize;
-            let mut u = 0usize;
-            let s = decode_with_font_tracked(bytes, fmeta, &mut r, &mut u);
-            (!s.is_empty()).then_some(s)
-        }
-        _ => None,
-    });
-    match next_str {
-        Some(next) => blocks_synthetic_space(prev_decoded, &next),
-        None => blocks_synthetic_space(prev_decoded, ""),
-    }
-}
-
 fn visual_bbox_and_fs(
     page_geom: &PageGeometry,
     tm: [f32; 6],
@@ -2611,7 +2726,7 @@ fn record_pending_space(
     let Some((last_span, _)) = spans.last() else {
         return;
     };
-    if last_span.raw_text.ends_with(' ') {
+    if last_span.raw_text.ends_with(char::is_whitespace) {
         return;
     }
     let (space_bbox, eff_fs) = visual_bbox_and_fs(page_geom, tm, ctm, font_size, adv_text);
@@ -2643,8 +2758,10 @@ fn apply_pending_space(
     font_size: f32,
 ) -> String {
     if let Some(ps) = pending_space.take() {
-        let prev_ends_ws = spans.last().is_some_and(|(s, _)| s.raw_text.ends_with(' '));
-        if !prev_ends_ws && !text.starts_with(' ') {
+        let prev_ends_ws = spans
+            .last()
+            .is_some_and(|(s, _)| s.raw_text.ends_with(char::is_whitespace));
+        if !prev_ends_ws && !text.starts_with(char::is_whitespace) {
             let (new_bbox, eff_fs) = visual_bbox_and_fs(page_geom, tm, ctm, font_size, 0.0);
             let max_fs = eff_fs.max(ps.eff_fs).max(6.0);
             let y_tol = ((max_fs * 0.55) / page_geom.vis_height.max(1.0)).clamp(0.006, 0.014);
@@ -2734,6 +2851,7 @@ fn push_span(
             space_gap_pt: fmeta
                 .map(|m| m.geometric_space_gap_pt(eff_fs))
                 .unwrap_or(eff_fs * 0.20),
+            is_actual_text: false,
         }
     } else {
         SpanGapHint::default()

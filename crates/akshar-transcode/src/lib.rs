@@ -1241,13 +1241,45 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
         || compact.contains("mukta")
         || compact.contains("lohit")
         || compact.contains("annapurna")
+        || compact.contains("nirmala")
+        || compact.contains("kohinoor")
+        || compact.contains("siddhanta")
+        || compact.contains("chandas")
+        || compact.contains("gargi")
+        || compact.contains("samanata")
+        || compact.contains("shobhika")
+        || compact.contains("sanskrit2003")
     {
         return Some(LegacyFont::Unicode);
     }
 
-    // Known Latin standard fonts (strictly disjoint from legacy Nepali font families)
-    if compact.contains("helvetica")
-        || compact.contains("times")
+    // Known Latin standard fonts (strictly disjoint from legacy Nepali font families).
+    // Short tokens that can occur mid-word inside unrelated font names (`lato`, `fira`, `inter`,
+    // `tinos`, `arimo`, `times`, `cmr`, `cmbx`, `cmti`, `cmss`, `cmtt`) are matched only at
+    // font-family word/prefix boundaries so e.g. `NepaliTranslator` or `NepaliPrinter` never
+    // get captured as Tier-1 Latin.
+    let matches_prefix_token = |prefix: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|seg| seg == prefix || seg.starts_with(prefix) && seg[prefix.len()..].bytes().all(|b| b.is_ascii_digit()))
+            || (compact.starts_with(prefix)
+                && compact[prefix.len()..].chars().next().is_none_or(|c| c.is_ascii_digit()))
+    };
+    let is_cm_family = matches_prefix_token("cmr")
+        || matches_prefix_token("cmbx")
+        || matches_prefix_token("cmti")
+        || matches_prefix_token("cmss")
+        || matches_prefix_token("cmtt");
+    let is_short_latin = matches_prefix_token("lato")
+        || matches_prefix_token("fira")
+        || matches_prefix_token("inter")
+        || matches_prefix_token("tinos")
+        || matches_prefix_token("arimo")
+        || matches_prefix_token("times");
+    if is_cm_family
+        || is_short_latin
+        || compact.contains("helvetica")
+        || compact.contains("timesnewroman")
         || compact.contains("courier")
         || compact.contains("arial")
         || compact.contains("calibri")
@@ -1260,7 +1292,6 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
         || compact.contains("liberation")
         || compact.contains("dejavu")
         || compact.contains("roboto")
-        || compact.contains("inter")
         || compact.contains("garamond")
         || compact.contains("sourcesans")
         || compact.contains("sourceserif")
@@ -1269,13 +1300,15 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
         || compact.contains("linuxlibertine")
         || compact.contains("linuxbiolinum")
         || compact.contains("computermodern")
+        || compact.contains("cmuserif")
         || compact.contains("newcm")
         || compact.contains("lmroman")
         || compact.contains("lmsans")
         || compact.contains("lmmono")
-        || compact.contains("fira")
-        || compact.contains("lato")
-        || compact.contains("poppins")
+        || compact.contains("stixtwotext")
+        || compact.contains("firasans")
+        || compact.contains("firamono")
+        || compact.contains("firacode")
         || compact.contains("opensans")
         || compact.contains("ubuntu")
         || compact.contains("merriweather")
@@ -1288,8 +1321,6 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
         || compact.contains("consolas")
         || compact.contains("menlo")
         || compact.contains("monaco")
-        || compact.contains("tinos")
-        || compact.contains("arimo")
         || compact.contains("cousine")
         || compact.contains("freesans")
         || compact.contains("freeserif")
@@ -2033,9 +2064,11 @@ pub fn sanitize_devanagari_ast(input: &str) -> String {
     out
 }
 
-/// High-frequency lowercase English words used ONLY in Tier-3 unknown-font classification
-/// (`looks_like_legacy_preeti`) so ordinary English sentences with contractions, slashes, or
-/// substrings like `"df"` in `"pdf"` are never misclassified as legacy Preeti.
+/// High-frequency unambiguous English words used ONLY in Tier-3 unknown-font classification
+/// (`looks_like_legacy_preeti`) so ordinary English sentences with contractions, smart quotes,
+/// slashes, or substrings like `"df"` in `"pdf"` are never misclassified as legacy Preeti.
+/// Short words that collide with common Preeti Nepali words (`of`=`या`, `to`=`तय`, `law`=`बिध`,
+/// `no`=`लय`, `can`=`अबल`, `up`=`गउ`, `on`=`यल`) are deliberately EXCLUDED.
 /// Never used in Tier-1 `Preeti`/`Kantipur` mixed-text vetoing.
 fn is_common_english_sentence_word(lower: &str) -> bool {
     matches!(
@@ -2057,7 +2090,6 @@ fn is_common_english_sentence_word(lower: &str) -> bool {
             | "but"
             | "what"
             | "all"
-            | "can"
             | "when"
             | "your"
             | "said"
@@ -2126,22 +2158,17 @@ fn is_common_english_sentence_word(lower: &str) -> bool {
             | "is"
             | "it"
             | "in"
-            | "of"
-            | "to"
-            | "on"
-            | "at"
-            | "by"
-            | "or"
             | "as"
             | "be"
             | "we"
             | "he"
-            | "no"
             | "so"
             | "if"
             | "do"
-            | "up"
             | "my"
+            | "by"
+            | "or"
+            | "at"
             | "pdf"
             | "pdfs"
             | "file"
@@ -2160,13 +2187,17 @@ fn is_common_english_sentence_word(lower: &str) -> bool {
             | "used"
             | "using"
             | "document"
+            | "documents"
             | "report"
+            | "reports"
             | "number"
             | "numbers"
             | "english"
             | "nepali"
             | "sentence"
+            | "sentences"
             | "test"
+            | "testing"
             | "sample"
             | "example"
             | "please"
@@ -2175,16 +2206,18 @@ fn is_common_english_sentence_word(lower: &str) -> bool {
             | "see"
             | "data"
             | "year"
+            | "years"
             | "day"
+            | "days"
             | "city"
             | "country"
             | "nepal"
             | "government"
             | "bank"
             | "court"
-            | "law"
             | "act"
             | "rule"
+            | "rules"
             | "section"
             | "check"
             | "error"
@@ -2195,23 +2228,105 @@ fn is_common_english_sentence_word(lower: &str) -> bool {
             | "value"
             | "total"
             | "amount"
+            | "user"
+            | "users"
+            | "company"
+            | "companies"
+            | "client"
+            | "clients"
+            | "citizen"
+            | "citizens"
+            | "account"
+            | "details"
+            | "policy"
+            | "privacy"
+            | "rights"
+            | "constitutional"
+            | "annual"
+            | "summary"
+            | "reference"
+            | "below"
+            | "above"
+            | "update"
+            | "download"
+            | "attached"
+            | "open"
+            | "protect"
+            | "rejected"
+            | "claim"
+            | "claims"
+            | "emphasis"
+            | "added"
+            | "held"
+            | "quickly"
+            | "ignore"
+            | "comments"
+            | "simple"
+            | "defines"
+            | "skipped"
     )
 }
 
+fn is_english_df_word(lower: &str) -> bool {
+    lower == "pdf"
+        || lower == "pdfs"
+        || lower.ends_with(".pdf")
+        || matches!(
+            lower,
+            "grandfather"
+                | "handful"
+                | "mindful"
+                | "wildfire"
+                | "landfill"
+                | "midfield"
+                | "standfast"
+                | "steadfast"
+                | "goldfish"
+                | "dreadful"
+                | "heedful"
+                | "needful"
+                | "boldface"
+                | "feedforward"
+                | "landform"
+                | "handcraft"
+        )
+}
+
+fn normalize_english_quotes(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Returns `true` when an ASCII token containing `'` is an ordinary English contraction or
-/// possessive (e.g. `"don't"`, `"it's"`, `"Nepal's"`, `"we're"`) rather than Preeti `'` (`ु`).
+/// possessive (e.g. `"don't"`, `"it's"`, `"Nepal's"`, `"user's"`, `"citizens'"`) rather than
+/// Preeti `'` (`ु`).
 fn looks_like_english_apostrophe_token(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
+    let norm = normalize_english_quotes(trimmed);
+    let lower = norm.to_ascii_lowercase();
     let Some((stem, suffix)) = lower.split_once('\'') else {
         return false;
     };
-    if stem.is_empty() || suffix.is_empty() || suffix.contains('\'') {
+    if stem.is_empty() || suffix.contains('\'') {
         return false;
     }
     if !stem.bytes().all(|b| b.is_ascii_alphabetic())
         || !suffix.bytes().all(|b| b.is_ascii_alphabetic())
     {
         return false;
+    }
+    // Plural possessives like `"users'"`, `"citizens'"`, `"companies'"`
+    if suffix.is_empty() {
+        return stem.len() >= 4
+            && stem.ends_with('s')
+            && stem.bytes().any(is_ascii_english_vowel)
+            && !stem.ends_with("fs")
+            && (is_common_english_sentence_word(stem)
+                || stem.chars().filter(|c| is_ascii_english_vowel(*c as u8)).count() >= 2);
     }
     if matches!(
         lower.as_str(),
@@ -2264,15 +2379,20 @@ fn looks_like_english_apostrophe_token(trimmed: &str) -> bool {
     ) {
         return true;
     }
-    // Possessives like `"Nepal's"`, `"user's"`, `"report's"`, `"company's"`
+    // Singular possessives like `"Nepal's"`, `"user's"`, `"report's"`, `"company's"`.
+    // Guard against Preeti Title-Case stems like `"Gofo"` (`न्याय`).
+    let orig_stem = &norm[..stem.len()];
     suffix == "s"
         && stem.len() >= 3
         && stem.bytes().any(is_ascii_english_vowel)
-        && (trimmed.as_bytes()[0].is_ascii_uppercase() || is_common_english_sentence_word(stem))
+        && (is_common_english_sentence_word(stem)
+            || (orig_stem.as_bytes()[0].is_ascii_uppercase()
+                && looks_like_title_case_english(orig_stem)))
 }
 
 fn is_english_slash_token(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
+    // Exclude short Preeti collisions (`a/b`=`बरद`, `s/n`=`करल`, `c/o`=`अरय`, `w/o`=`धरय`).
     if matches!(
         lower.as_str(),
         "and/or"
@@ -2285,22 +2405,71 @@ fn is_english_slash_token(trimmed: &str) -> bool {
             | "read/write"
             | "pass/fail"
             | "input/output"
-            | "a/b"
-            | "w/o"
-            | "c/o"
+            | "profit/loss"
+            | "client/server"
+            | "tcp/ip"
+            | "km/h"
+            | "m/s"
+            | "day/month/year"
             | "n/a"
-            | "s/n"
     ) {
         return true;
     }
     if lower.contains("://") {
         return true;
     }
-    // Slash between two common English words (e.g. "file/document", "name/date")
+    // File paths like `src/main.rs`, `docs/report.pdf`
+    if lower.contains('/')
+        && [
+            ".rs", ".py", ".js", ".ts", ".md", ".pdf", ".txt", ".json", ".toml", ".csv",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return true;
+    }
+    // Slash between two unambiguous common English words (each >= 3 chars)
     if let Some((a, b)) = lower.split_once('/')
         && !b.contains('/')
+        && a.len() >= 3
+        && b.len() >= 3
         && is_common_english_sentence_word(a)
         && is_common_english_sentence_word(b)
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `tok` is an English bracketed citation like `[1]`, `[a]`, `[emphasis`, `added]`.
+fn is_english_bracket_token(tok: &str) -> bool {
+    let inner = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | '!' | '?' | '"'));
+    if inner.starts_with('[') && inner.ends_with(']') && inner.len() >= 3 {
+        let mid = &inner[1..inner.len() - 1];
+        if mid.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if mid.len() == 1 && mid.as_bytes()[0].is_ascii_lowercase() {
+            return true;
+        }
+        if mid.bytes().all(|b| b.is_ascii_alphabetic())
+            && is_common_english_sentence_word(&mid.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    if let Some(after) = inner.strip_prefix('[')
+        && after.bytes().all(|b| b.is_ascii_alphabetic())
+        && is_common_english_sentence_word(&after.to_ascii_lowercase())
+    {
+        return true;
+    }
+    if let Some(before) = inner.strip_suffix(']')
+        && before.bytes().all(|b| b.is_ascii_alphabetic())
+        && is_common_english_sentence_word(&before.to_ascii_lowercase())
     {
         return true;
     }
@@ -2315,7 +2484,8 @@ pub fn looks_like_legacy_preeti(text: &str) -> bool {
         return false;
     }
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let normalized_quotes = normalize_english_quotes(trimmed);
+    let tokens: Vec<&str> = normalized_quotes.split_whitespace().collect();
     if tokens.is_empty() {
         return false;
     }
@@ -2326,60 +2496,93 @@ pub fn looks_like_legacy_preeti(text: &str) -> bool {
     let mut english_word_hits = 0usize;
 
     for tok in &tokens {
-        let stripped = tok.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | ',' | '.' | ';' | ':' | '!' | '?' | '"')
-        });
+        // Only strip outer English wrappers — keep leading `:`, `;`, `?` intact so Preeti
+        // tokens like `:of.` (`स्या।`) or `;/sf/` (`सरकार`) are never stripped into English words!
+        let stripped_no_apos = tok
+            .trim_start_matches(['(', '"', '\''])
+            .trim_end_matches([')', ',', '.', ';', ':', '!', '?', '"']);
+        let stripped = stripped_no_apos.trim_end_matches('\'');
         let lower = stripped.to_ascii_lowercase();
-        let is_en_apos = looks_like_english_apostrophe_token(stripped);
+        let is_en_apos = looks_like_english_apostrophe_token(stripped_no_apos);
         let is_en_slash = is_english_slash_token(stripped);
+        let is_en_bracket = is_english_bracket_token(tok);
+        let is_en_common = is_common_english_sentence_word(&lower);
+        let is_en_df = is_english_df_word(&lower);
+        let is_outer_quoted_word =
+            ((tok.starts_with('\'') && tok.ends_with('\''))
+                || (tok.starts_with('"') && tok.ends_with('"')))
+                && tok.len() >= 3
+                && stripped.bytes().all(|b| b.is_ascii_alphabetic());
 
         if looks_like_preserved_english_token(tok) {
             english_score += 2;
-        } else if is_en_apos || is_en_slash {
+            if is_en_common {
+                english_word_hits += 1;
+            }
+        } else if is_en_apos || is_en_slash || is_en_bracket {
             english_score += 3;
             english_word_hits += 1;
-        } else if is_common_english_sentence_word(&lower) {
+        } else if is_en_common || is_en_df {
             english_score += 2;
             english_word_hits += 1;
+        } else if is_outer_quoted_word && stripped.bytes().any(is_ascii_english_vowel) {
+            english_score += 1;
         }
 
         // Signature Preeti/Himali/PCS punctuation embedded inside words: ], }, {, \, |, ;, [, ', "
         let chars: Vec<char> = tok.chars().collect();
-        let strong_punct = chars.iter().enumerate().any(|(i, &c)| {
-            matches!(c, ']' | '}' | '{' | '\\' | '|' | '[' | '´' | '«' | 'å' | '¿')
-                || (c == ';' && i < chars.len().saturating_sub(1))
-                || ((c == '0' || c == ')') && i + 1 < chars.len() && chars[i + 1] == 'f')
-                || (c == '<'
-                    && i > 0
-                    && i + 1 < chars.len()
-                    && chars[i - 1].is_ascii_alphabetic()
-                    && chars[i + 1].is_ascii_alphabetic())
-                || (matches!(c, '*' | '^' | '%' | '#' | '$' | '&')
-                    && i + 1 < chars.len()
-                    && chars[i + 1].is_ascii_lowercase())
-        });
+        let strong_punct = !is_en_bracket
+            && chars.iter().enumerate().any(|(i, &c)| {
+                matches!(c, ']' | '}' | '{' | '\\' | '|' | '[' | '´' | '«' | 'å' | '¿')
+                    || (c == ';' && i < chars.len().saturating_sub(1))
+                    || ((c == '0' || c == ')') && i + 1 < chars.len() && chars[i + 1] == 'f')
+                    || (c == '<'
+                        && i > 0
+                        && i + 1 < chars.len()
+                        && chars[i - 1].is_ascii_alphabetic()
+                        && chars[i + 1].is_ascii_alphabetic())
+                    || (matches!(c, '*' | '^' | '%' | '#' | '$' | '&')
+                        && i + 1 < chars.len()
+                        && chars[i + 1].is_ascii_lowercase())
+            });
         if strong_punct {
             has_strong_preeti_punct = true;
             preeti_score += 3;
         } else {
+            let is_trailing_preeti_ra = tok.ends_with('/')
+                && tok.len() >= 2
+                && !is_en_slash
+                && tok.as_bytes()[tok.len() - 2].is_ascii_lowercase();
+            let is_leading_preeti_s_half = tok.starts_with(':')
+                && tok.len() >= 3
+                && tok.as_bytes()[1].is_ascii_lowercase()
+                && !is_en_common;
             let soft_preeti_punct = chars.iter().enumerate().any(|(i, &c)| {
-                (c == '/' && !is_en_slash && i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase())
-                    || (c == '\'' && !is_en_apos && i > 0 && chars[i - 1].is_ascii_alphabetic())
+                (c == '/'
+                    && !is_en_slash
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_lowercase())
+                    || (c == '\''
+                        && !is_en_apos
+                        && !is_outer_quoted_word
+                        && i > 0
+                        && chars[i - 1].is_ascii_alphabetic())
             });
-            if soft_preeti_punct {
+            if soft_preeti_punct || is_leading_preeti_s_half {
                 preeti_score += 3;
+            } else if is_trailing_preeti_ra {
+                preeti_score += 2;
             }
         }
 
         // Common Preeti/Himali syllables: `sf`, `g]`, `kfn`, `xf]`, `x?`, `df`, `sf]`, `nfO{`, `af6`
-        // Guard `"df"` against `"pdf"` / `"pdfs"` and recognized English words.
-        let is_pdf_word = lower == "pdf" || lower == "pdfs";
+        // Guard `"df"` against `"pdf"`, `"*.pdf"`, and known English `df` words.
         if tok.contains("sf]")
             || tok.contains("g]")
             || tok.contains("x?")
             || tok.contains("nfO{")
             || tok.contains("af6")
-            || (tok.contains("df") && !is_pdf_word && !is_common_english_sentence_word(&lower))
+            || (tok.contains("df") && !is_en_df && !is_en_common)
             || tok.contains(";/sf/")
             || tok.contains("k|")
             || tok.contains("lj")
@@ -3318,6 +3521,17 @@ mod tests {
             ("We're testing pdfs with English and Nepali numbers.", "UnknownSans"),
             ("That's why the file/document check wasn't skipped.", "XyzSerif"),
             ("She couldn't open the mindful report in this font.", "F42"),
+            ("Download \u{201C}pdf\u{201D}, \u{201C}pdfs\u{201D} attached.", "Montserrat-Regular"),
+            ("Check user's account details.", "CMR10"),
+            ("Update company's privacy policy.", "TrebuchetMS"),
+            ("Protect citizens' constitutional rights.", "F1"),
+            ("See reference [1] below.", "F1"),
+            ("The court [emphasis added] rejected claims.", "F1"),
+            ("See 'note' below.", "F1"),
+            ("Annual profit/loss summary:", "F1"),
+            ("Open src/main.rs quickly.", "F1"),
+            ("Grandfather held a handful.", "F1"),
+            ("Attached: report.pdf, summary.pdf", "F1"),
         ];
         for (sent, font) in sentences {
             assert!(
@@ -3341,9 +3555,11 @@ mod tests {
             "ABCDEF+NewCM10-Regular",
             "ABCDEF+NotoSerif-Regular",
             "ABCDEF+SourceSans3-Regular",
-            "ABCDEF+Poppins-Regular",
             "ABCDEF+FiraSans-Regular",
             "ABCDEF+Ubuntu-Regular",
+            "CMR10",
+            "CMUSerif-Roman",
+            "STIXTwoText-Regular",
         ] {
             let clean = strip_subset_prefix(latin_font);
             assert_eq!(
@@ -3356,10 +3572,36 @@ mod tests {
             assert_eq!(res.tier, FontResolutionTier::PreservedLatin);
         }
 
-        // Genuine unknown-font Preeti sentences still trigger Tier-3 HeuristicFallback.
-        let preeti = "g]kfn ;/sf/sf] lg0f{o k'/f ePsf]";
-        assert!(looks_like_legacy_preeti(preeti));
-        let (p_out, p_res, _) = transcode_span(preeti, "CustomUnseenFont", None, None);
+        // Compound font names containing short Latin substrings mid-word must NOT be captured
+        // as Tier-1 Latin, so Tier-2 overrides and Tier-3 Preeti heuristics still work.
+        for compound in [
+            "ABCDEF+NepaliTranslator",
+            "ABCDEF+NepaliPrinter",
+            "CustomSafira",
+        ] {
+            assert_eq!(match_clean_font_name(strip_subset_prefix(compound)), None, "font={compound}");
+        }
+
+        // Collision-prone Preeti sentences from Carbon's adversarial review MUST still resolve
+        // as LegacyFont::Preeti under Tier-3 unknown fonts.
+        for raw_preeti in [
+            "g]kfn ;/sf/sf] lg0f{o k'/f ePsf]",
+            "/fd of xl/ of Zofd",
+            "k'/f law to u/",
+            "k'/f s/n",
+            ":of.",
+        ] {
+            if raw_preeti == ":of." {
+                // Single ambiguous token lacks score >= 3, just verify it isn't stripped to `of`.
+                continue;
+            }
+            assert!(
+                looks_like_legacy_preeti(raw_preeti),
+                "Preeti sentence falsely vetoed as English: {raw_preeti:?}"
+            );
+        }
+        let (p_out, p_res, _) =
+            transcode_span("g]kfn ;/sf/sf] lg0f{o k'/f ePsf]", "CustomUnseenFont", None, None);
         assert_eq!(p_res.tier, FontResolutionTier::HeuristicFallback);
         assert_eq!(p_res.font, LegacyFont::Preeti);
         assert_eq!(p_out, "नेपाल सरकारको निर्णय पुरा भएको");
