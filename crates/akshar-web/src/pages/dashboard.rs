@@ -41,6 +41,7 @@ pub fn DashboardPage(
     let search_performed = RwSignal::new(false);
     let searching = RwSignal::new(false);
     let search_seq = StoredValue::new_local(0u64);
+    let reload_docs_seq = StoredValue::new_local(0u64);
     let selected_doc_idx = RwSignal::new(0usize);
     let dash_vim_prefix = RwSignal::new(VimPrefixState::default());
     let dash_prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
@@ -176,6 +177,8 @@ pub fn DashboardPage(
     });
 
     let reload_docs = move |domain: String| {
+        let req_id = reload_docs_seq.get_value().wrapping_add(1);
+        reload_docs_seq.set_value(req_id);
         loading.set(true);
         spawn_local(async move {
             let filter = if domain == "all" {
@@ -183,7 +186,11 @@ pub fn DashboardPage(
             } else {
                 Some(domain.as_str())
             };
-            match api::fetch_documents(filter).await {
+            let res = api::fetch_documents(filter).await;
+            if reload_docs_seq.get_value() != req_id {
+                return;
+            }
+            match res {
                 Ok(list) => documents.set(list),
                 Err(e) => toast.set(Some(format!("Failed to load documents: {e}"))),
             }
@@ -339,6 +346,9 @@ pub fn DashboardPage(
     let on_drop = move |ev: web_sys::DragEvent| {
         ev.prevent_default();
         dragging.set(false);
+        if uploading.get_untracked() {
+            return;
+        }
         if let Some(dt) = ev.data_transfer()
             && let Some(files) = dt.files()
             && let Some(file) = files.get(0)
