@@ -2805,10 +2805,12 @@ pub fn WorkbenchPage(
                                                 key=|id| id.clone()
                                                 children=move |bid| {
                                                     let bid_sv = StoredValue::new(bid.clone());
+                                                    let pnum = current_page.get_untracked();
                                                     let block_info = detail.with_untracked(|d| {
-                                                        d.as_ref().and_then(|doc| {
-                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).map(|b| (b.bbox, b.block_order))
-                                                        })
+                                                        d.as_ref()
+                                                            .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                                                            .and_then(|p| p.blocks.iter().find(|b| b.id == bid))
+                                                            .map(|b| (b.bbox, b.block_order))
                                                     });
                                                     let Some((bbox, block_order)) = block_info else {
                                                         return view! { <g /> }.into_any();
@@ -3097,10 +3099,12 @@ pub fn WorkbenchPage(
                                                 each=move || page_block_ids.get()
                                                 key=|id| id.clone()
                                                 children=move |bid| {
+                                                    let pnum = current_page.get_untracked();
                                                     let initial_block = detail.with_untracked(|d| {
-                                                        d.as_ref().and_then(|doc| {
-                                                            doc.pages.iter().flat_map(|p| &p.blocks).find(|b| b.id == bid).cloned()
-                                                        })
+                                                        d.as_ref()
+                                                            .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+                                                            .and_then(|p| p.blocks.iter().find(|b| b.id == bid))
+                                                            .cloned()
                                                     });
                                                     match initial_block {
                                                         Some(block) => view! {

@@ -753,16 +753,39 @@ pub async fn fetch_app_config() -> Result<AppConfigDto, String> {
     })
 }
 
+#[derive(serde::Deserialize)]
+struct StoredDocumentHeader {
+    document: DocumentSummary,
+}
+
 pub async fn fetch_documents(domain: Option<&str>) -> Result<Vec<DocumentSummary>, String> {
-    let mut docs: Vec<DocumentSummary> = load_all_document_details()
-        .await?
-        .into_iter()
-        .map(|d| d.document)
-        .filter(|d| match domain {
-            Some(f) if !f.is_empty() && f != "all" => d.domain_tag.as_str() == f,
+    let vals = idb_get_all_values(STORE_DOCUMENTS).await?;
+    let mut docs = Vec::with_capacity(vals.len());
+    for v in vals {
+        let Some(json_str) = v.as_string() else {
+            continue;
+        };
+        let Ok(header) = serde_json::from_str::<StoredDocumentHeader>(&json_str) else {
+            continue;
+        };
+        let summary = if header.document.font_provenance.is_empty() && !header.document.fonts.is_empty() {
+            // Legacy record written before `font_provenance` existed: hydrate once from full detail.
+            let Ok(mut detail) = serde_json::from_str::<DocumentDetail>(&json_str) else {
+                continue;
+            };
+            ensure_font_provenance(&mut detail);
+            detail.document
+        } else {
+            header.document
+        };
+        let matches = match domain {
+            Some(f) if !f.is_empty() && f != "all" => summary.domain_tag.as_str() == f,
             _ => true,
-        })
-        .collect();
+        };
+        if matches {
+            docs.push(summary);
+        }
+    }
     docs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(docs)
 }

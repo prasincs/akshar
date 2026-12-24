@@ -61,6 +61,8 @@ impl Database {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -153,6 +155,7 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_pages_doc ON pages(document_id, page_number);
             CREATE INDEX IF NOT EXISTS idx_blocks_page ON blocks(page_id, block_order);
+            CREATE INDEX IF NOT EXISTS idx_blocks_page_ver ON blocks(page_id, verification_state);
             CREATE INDEX IF NOT EXISTS idx_blocks_state ON blocks(verification_state, confidence_score);
             CREATE INDEX IF NOT EXISTS idx_votes_block ON crowd_votes(block_id);
             "#,
