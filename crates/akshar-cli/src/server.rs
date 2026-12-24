@@ -182,6 +182,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/arena/stats", get(arena_stats))
         .route("/assets/fonts/{*path}", get(serve_embedded_font))
         .fallback(serve_spa_asset)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REMOTE_PDF_BYTES))
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -881,6 +882,15 @@ async fn patch_page(
     Ok(Json(updated))
 }
 
+fn write_cache_file_atomic(cache_path: &std::path::Path, bytes: &[u8]) {
+    let tmp = cache_path.with_extension(format!("{}.part", Uuid::new_v4()));
+    if std::fs::write(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, cache_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 async fn get_page_image(
     State(state): State<Arc<AppState>>,
     AxumPath((id, page_num)): AxumPath<(String, usize)>,
@@ -912,7 +922,7 @@ async fn get_page_image(
         .map_err(internal_err)?
         .map_err(internal_err)?;
 
-    let _ = std::fs::write(&cache_path, &png);
+    write_cache_file_atomic(&cache_path, &png);
     Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }
 
@@ -949,7 +959,7 @@ async fn get_block_crop(
     .map_err(internal_err)?
     .map_err(internal_err)?;
 
-    let _ = std::fs::write(&cache_path, &png);
+    write_cache_file_atomic(&cache_path, &png);
     Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }
 

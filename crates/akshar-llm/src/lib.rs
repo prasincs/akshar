@@ -328,9 +328,9 @@ impl AksharLlmClient {
             });
         }
         let model = self.resolve_vision_model()?;
-        let b64 = BASE64.encode(png_bytes);
         let text = match self.config.api_format {
             ApiFormat::AnthropicMessages => {
+                let b64 = BASE64.encode(png_bytes);
                 let payload = build_anthropic_vision_payload(
                     &model,
                     VISION_SYSTEM_PROMPT,
@@ -340,7 +340,11 @@ impl AksharLlmClient {
                 self.call_anthropic(payload).await?
             }
             ApiFormat::OpenAiCompatible => {
-                let data_url = format!("data:image/png;base64,{b64}");
+                const PREFIX: &str = "data:image/png;base64,";
+                let mut data_url =
+                    String::with_capacity(PREFIX.len() + png_bytes.len().div_ceil(3) * 4);
+                data_url.push_str(PREFIX);
+                BASE64.encode_string(png_bytes, &mut data_url);
                 let payload = json!({
                     "model": model,
                     "temperature": 0.0,
@@ -485,7 +489,7 @@ impl AksharLlmClient {
     async fn call_openai_compat(&self, payload: Value) -> Result<String> {
         let client = self.build_openai_client();
         let chat = client.chat();
-        let req_fut = chat.create_byot::<Value, OpenAiChatResponse>(payload.clone());
+        let req_fut = chat.create_byot::<&Value, OpenAiChatResponse>(&payload);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), req_fut)
             .await
             .map_err(|_| anyhow::anyhow!("OpenAI-compatible /v1/chat/completions request timed out after 120s"))?;

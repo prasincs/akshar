@@ -567,6 +567,11 @@ pub fn suppress_stamps_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<u8>
 
 /// Fast $O(W \cdot H)$ integral-image **Sauvola adaptive binarization** for aged/stained
 /// parchment scans (preserves thin Devanagari matras under uneven lighting).
+#[inline]
+fn checked_rgba_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height).and_then(|px| px.checked_mul(4))
+}
+
 pub fn sauvola_binarize_rgba(
     rgba: &[u8],
     width: usize,
@@ -574,54 +579,67 @@ pub fn sauvola_binarize_rgba(
     window_radius: usize,
     k: f32,
 ) -> Vec<u8> {
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+    let Some(rgba_len) = checked_rgba_len(width, height) else {
+        return rgba.to_vec();
+    };
+    if width == 0 || height == 0 || rgba.len() < rgba_len {
         return rgba.to_vec();
     }
-    let stride = width + 1;
-    let mut sum = vec![0.0f64; stride * (height + 1)];
-    let mut sum_sq = vec![0.0f64; stride * (height + 1)];
-    let mut gray = vec![0u8; width * height];
-
-    for y in 0..height {
-        let mut row_s = 0.0f64;
-        let mut row_sq = 0.0f64;
-        for x in 0..width {
-            let i = (y * width + x) * 4;
-            let l = rgb_lum(rgba[i], rgba[i + 1], rgba[i + 2]);
-            gray[y * width + x] = l.round().clamp(0.0, 255.0) as u8;
-            let lf = l as f64;
-            row_s += lf;
-            row_sq += lf * lf;
-            sum[(y + 1) * stride + (x + 1)] = sum[y * stride + (x + 1)] + row_s;
-            sum_sq[(y + 1) * stride + (x + 1)] = sum_sq[y * stride + (x + 1)] + row_sq;
-        }
-    }
-
     let rad = window_radius.max(3);
-    let mut out = vec![255u8; width * height * 4];
+    let stride = width + 1;
+    // Keep only `(2 * rad + 2)` integral rows in a ring buffer (`< 2 MB` even on 12MP scans)
+    // instead of two full-image `f64` integral buffers (~192 MB permanent Wasm growth).
+    let ring_rows = (2 * rad + 2).min(height + 1);
+    let mut sum_ring = vec![0u64; stride * ring_rows];
+    let mut sum_sq_ring = vec![0u64; stride * ring_rows];
+    let mut next_int_y = 1usize;
+
+    let mut out = vec![255u8; rgba_len];
     for y in 0..height {
         let y0 = y.saturating_sub(rad);
         let y1 = (y + rad + 1).min(height);
+        while next_int_y <= y1 {
+            let src_y = next_int_y - 1;
+            let prev_off = ((next_int_y - 1) % ring_rows) * stride;
+            let cur_off = (next_int_y % ring_rows) * stride;
+            sum_ring[cur_off] = 0;
+            sum_sq_ring[cur_off] = 0;
+            let mut row_s = 0u64;
+            let mut row_sq = 0u64;
+            let row_px = src_y * width * 4;
+            for x in 0..width {
+                let i = row_px + x * 4;
+                let l = rgb_lum(rgba[i], rgba[i + 1], rgba[i + 2])
+                    .round()
+                    .clamp(0.0, 255.0) as u64;
+                row_s += l;
+                row_sq += l * l;
+                sum_ring[cur_off + x + 1] = sum_ring[prev_off + x + 1] + row_s;
+                sum_sq_ring[cur_off + x + 1] = sum_sq_ring[prev_off + x + 1] + row_sq;
+            }
+            next_int_y += 1;
+        }
+
+        let r0 = (y0 % ring_rows) * stride;
+        let r1 = (y1 % ring_rows) * stride;
+        let dy = (y1 - y0) as f64;
+        let out_row = y * width * 4;
         for x in 0..width {
             let x0 = x.saturating_sub(rad);
             let x1 = (x + rad + 1).min(width);
-            let area = ((x1 - x0) * (y1 - y0)) as f64;
-            let s = sum[y1 * stride + x1] - sum[y0 * stride + x1] - sum[y1 * stride + x0]
-                + sum[y0 * stride + x0];
-            let sq = sum_sq[y1 * stride + x1]
-                - sum_sq[y0 * stride + x1]
-                - sum_sq[y1 * stride + x0]
-                + sum_sq[y0 * stride + x0];
+            let area = (x1 - x0) as f64 * dy;
+            let s = (sum_ring[r1 + x1] + sum_ring[r0 + x0] - sum_ring[r0 + x1] - sum_ring[r1 + x0])
+                as f64;
+            let sq = (sum_sq_ring[r1 + x1] + sum_sq_ring[r0 + x0]
+                - sum_sq_ring[r0 + x1]
+                - sum_sq_ring[r1 + x0]) as f64;
             let mean = s / area;
             let var = (sq / area - mean * mean).max(0.0);
             let std = var.sqrt();
             let thresh = mean * (1.0 + k as f64 * (std / 128.0 - 1.0));
-            let val = if (gray[y * width + x] as f64) < thresh {
-                0u8
-            } else {
-                255u8
-            };
-            let i = (y * width + x) * 4;
+            let i = out_row + x * 4;
+            let lum = rgb_lum(rgba[i], rgba[i + 1], rgba[i + 2]).round().clamp(0.0, 255.0) as f64;
+            let val = if lum < thresh { 0u8 } else { 255u8 };
             out[i] = val;
             out[i + 1] = val;
             out[i + 2] = val;
@@ -634,7 +652,10 @@ pub fn sauvola_binarize_rgba(
 /// Segment horizontal text-line bounding boxes from an RGBA document crop using
 /// horizontal ink projection profiles (groups Devanagari *shirorekha* + descenders).
 pub fn detect_text_line_bboxes_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<CropRect> {
-    if width < 16 || height < 16 || rgba.len() < width * height * 4 {
+    let Some(rgba_len) = checked_rgba_len(width, height) else {
+        return Vec::new();
+    };
+    if width < 16 || height < 16 || rgba.len() < rgba_len {
         return Vec::new();
     }
     let (pr, pg, pb) = estimate_paper_rgb(rgba, width, height);

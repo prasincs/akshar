@@ -135,7 +135,10 @@ pub fn detect_document_crop_rgba(
     height: usize,
     mode: AutoCropMode,
 ) -> CropRect {
-    if mode == AutoCropMode::Full || width < 8 || height < 8 || rgba.len() < width * height * 4 {
+    let Some(expected_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+        return CropRect::FULL;
+    };
+    if mode == AutoCropMode::Full || width < 8 || height < 8 || rgba.len() < expected_len {
         return CropRect::FULL;
     }
 
