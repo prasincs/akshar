@@ -102,6 +102,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "varnavinyas-parikshak",
 ]
 
 [[package]]
@@ -1391,6 +1392,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fst"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "futures"
@@ -4732,6 +4739,106 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "varnavinyas-akshar"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "rustc-hash",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "varnavinyas-kosha"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "fst",
+ "rustc-hash",
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+ "varnavinyas-types",
+]
+
+[[package]]
+name = "varnavinyas-lekhya"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+]
+
+[[package]]
+name = "varnavinyas-parikshak"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "rustc-hash",
+ "serde",
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+ "varnavinyas-kosha",
+ "varnavinyas-lekhya",
+ "varnavinyas-prakriya",
+ "varnavinyas-shabda",
+ "varnavinyas-types",
+ "varnavinyas-vyakaran",
+]
+
+[[package]]
+name = "varnavinyas-prakriya"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+ "varnavinyas-kosha",
+ "varnavinyas-sandhi",
+ "varnavinyas-shabda",
+ "varnavinyas-types",
+]
+
+[[package]]
+name = "varnavinyas-sandhi"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+ "varnavinyas-kosha",
+]
+
+[[package]]
+name = "varnavinyas-shabda"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "varnavinyas-akshar",
+ "varnavinyas-kosha",
+ "varnavinyas-types",
+]
+
+[[package]]
+name = "varnavinyas-types"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+
+[[package]]
+name = "varnavinyas-vyakaran"
+version = "0.1.0"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
+dependencies = [
+ "thiserror 2.0.21",
+ "varnavinyas-kosha",
+ "varnavinyas-types",
+]
 
 [[package]]
 name = "vcpkg"
