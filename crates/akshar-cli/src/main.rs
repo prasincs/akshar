@@ -18,8 +18,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     name = "akshar",
-    version,
-    about = "100% Pure-Rust Nepali PDF-to-Unicode Workbench, Wasm UI, CLI & Crowd-RLHF Engine"
+    version = akshar_types::BUILD_VERSION,
+    long_version = akshar_types::BUILD_LONG_VERSION,
+    about = "100% Pure-Rust Nepali PDF & Image Converter, Wasm UI, CLI & Crowd-RLHF Engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +40,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         public_corpus: bool,
     },
-    /// Headless batch PDF-to-Unicode converter for pipelines and CI
+    /// Headless batch PDF & image converter for pipelines and CI
     Convert {
         /// Input PDF file path
         input: PathBuf,
@@ -138,7 +139,8 @@ async fn main() -> Result<()> {
                 "PRIVATE WORKBENCH"
             };
             tracing::info!(
-                "akshar listening on http://{addr} [{mode}] (data_dir={})",
+                "akshar {} listening on http://{addr} [{mode}] (data_dir={})",
+                akshar_types::BUILD_DISPLAY,
                 data_dir.display()
             );
             axum::serve(listener, app).await?;

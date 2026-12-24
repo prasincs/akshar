@@ -13,6 +13,32 @@ use nepdate::NepaliDate;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Full build version string embedded at compile time via `build.rs`
+/// (matches `scripts/auto-version.sh` when full git history is present).
+pub const BUILD_VERSION: &str = env!("AKSHAR_BUILD_VERSION");
+/// Short display version (e.g. `v0.61.0` or `v0.1.0`).
+pub const BUILD_SHORT_VERSION: &str = env!("AKSHAR_BUILD_SHORT_VERSION");
+/// Git short commit hash (with `-dirty` when built with tracked edits), or `"unknown"`.
+pub const BUILD_GIT_SHA: &str = env!("AKSHAR_GIT_SHA");
+/// Concise UI/CLI display label combining short version and commit hash (e.g. `v0.61.0 (3a529a6)`).
+pub const BUILD_DISPLAY: &str = env!("AKSHAR_BUILD_DISPLAY");
+/// Cargo build profile (`debug` or `release`).
+pub const BUILD_PROFILE: &str = env!("AKSHAR_BUILD_PROFILE");
+/// Compile target triple (e.g. `aarch64-apple-darwin` or `wasm32-unknown-unknown`).
+pub const BUILD_TARGET: &str = env!("AKSHAR_BUILD_TARGET");
+/// Detailed version string including target triple and profile.
+pub const BUILD_LONG_VERSION: &str = env!("AKSHAR_BUILD_LONG_VERSION");
+
+/// GitHub commit URL for the embedded build SHA when it is a clean hex commit hash.
+pub fn build_commit_url() -> Option<String> {
+    let sha = BUILD_GIT_SHA;
+    if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("https://github.com/prasincs/akshar/commit/{sha}"))
+    } else {
+        None
+    }
+}
+
 /// Encoding provenance of a PDF font — whether its glyphs were stored as native Unicode,
 /// remapped via a legacy ASCII/non-Unicode Nepali TTF encoding, or plain Latin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1938,5 +1964,22 @@ mod tests {
                 base_url: "https://api.anthropic.com",
             }
         );
+    }
+
+    #[test]
+    fn build_metadata_is_populated() {
+        assert!(!BUILD_VERSION.is_empty());
+        assert!(BUILD_SHORT_VERSION.starts_with('v'));
+        assert!(!BUILD_GIT_SHA.is_empty());
+        assert!(BUILD_DISPLAY.starts_with(BUILD_SHORT_VERSION));
+        assert!(!BUILD_PROFILE.is_empty());
+        assert!(!BUILD_TARGET.is_empty());
+        assert!(BUILD_LONG_VERSION.contains(BUILD_VERSION));
+        assert!(BUILD_LONG_VERSION.contains(BUILD_TARGET));
+        if BUILD_GIT_SHA.bytes().all(|b| b.is_ascii_hexdigit()) && BUILD_GIT_SHA.len() >= 7 {
+            assert!(build_commit_url().is_some());
+        } else {
+            assert!(build_commit_url().is_none());
+        }
     }
 }

@@ -3,11 +3,11 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo/akshar-logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/logo/akshar-logo.svg" />
-  <img alt="akshar (अक्षर) — Pure-Rust Nepali PDF → Unicode Workbench" src="assets/logo/akshar-logo.svg" width="560" />
+  <img alt="akshar (अक्षर) — Pure-Rust Nepali PDF &amp; Image Converter" src="assets/logo/akshar-logo.svg" width="560" />
 </picture>
 
 <p>
-  <strong>100% Pure-Rust &amp; WebAssembly workbench for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) with layout fidelity.</strong>
+  <strong>100% Pure-Rust &amp; WebAssembly PDF and image converter for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) and archival JPG/PNG scans with layout fidelity.</strong>
 </p>
 
 <p>
@@ -59,7 +59,7 @@
 ![akshar split-pane workbench animated walkthrough](docs/media/workbench-demo.gif)
 
 *Walkthrough captured on a synthetic public-domain Nepal Rajpatra (*नेपाल राजपत्र*) PDF running in zero-backend `Local Browser Wasm` mode:*
-1. **Library Dashboard (`Local Browser Wasm`)** — drop/upload a Nepali PDF for instant in-browser parsing, font auditing, Bikram Sambat (`BS → AD`) date detection, and fuzzy Romanized search (`rajpatra` → `राजपत्र`).
+1. **Library Dashboard (`Local Browser Wasm`)** — drop/upload a Nepali PDF or archival JPG/PNG scan for instant in-browser parsing, auto-cropping, font auditing, Bikram Sambat (`BS → AD`) date detection, and fuzzy Romanized search (`rajpatra` → `राजपत्र`).
 2. **Split-Pane Workbench** — crisp pure-Rust `hayro` PDF rendering on the left synchronized block-for-block with bold-formatted Unicode Devanagari on the right.
 3. **Highlight-and-Edit with Romanized IME** — highlight a typo (`कायालय`), type `kaaryaalaya` with live HarfBuzz preview (`Preview → कार्यालय`), and save inline.
 4. **Live Emerald Modified-Block Tracking** — edited blocks immediately light up on the PDF with an emerald outline, left-margin `✎` pin, and `✎ 1 Modified` page navigator strip.
@@ -76,9 +76,17 @@
 
 ### Library Dashboard & Fuzzy Romanized Search
 
-![Document Library dashboard with Local Browser Wasm badge and fuzzy Romanized search results](docs/media/dashboard.png)
+![Document Library dashboard with Nepali PDF & Image Converter header, Local Browser Wasm badge, upload dropzone, and footer build badge](docs/media/dashboard.png)
 
-*Cross-document phonetic/fuzzy search (`rajpatra` → `राजपत्र`), domain classification (`rajpatra`, `nrb_directive`, `supreme_court_nkp`, `civil_code`, `malpot_template`), and automatic `BS → AD` date pills.*
+*Updated **PDF & Image Converter** landing screen with `Choose PDF / Image` intake, public URL `#pdf=` sharing, exact/regex/fuzzy search controls, and embedded `build.rs` version badge.*
+
+### Archival Image Scan Parsing & Pure-Rust CV
+
+| Auto-Sheet Crop (Excludes Ruler & Color Card) | OCR Preview (Deskew + Stamp Mute + Sauvola B&W) |
+| :---: | :---: |
+| ![Archival Nepali broadsheet auto-cropped in browser Wasm excluding the archival ruler and Kodak color target](docs/media/archival-crop.png) | ![Pure-Rust CV OCR preview showing +0.8 degree deskew, muted stamp, Sauvola B&W binarization, and original-preserved notice](docs/media/archival-crop-sauvola.png) |
+
+*Historical archival scan parsing running 100% locally in WebAssembly (`--features static-wasm,image-preprocess`): automatically isolates the document sheet (`975 × 975 px`) from scanner rulers and color targets, with opt-in **OCR-copy-only** deskew (`+0.8°`), stamp muting, and Sauvola adaptive binarization (**55× less peak RAM** via `(2r+2)`-row `u64` ring buffer) — keeping the imported archival original intact.*
 
 ### Offline Wasm Scratchpad & UTF-8 Byte Debugger
 

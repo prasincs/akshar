@@ -409,13 +409,13 @@ pub fn DashboardPage(
                 <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 1rem;">
                     <div style="flex: 1; min-width: 260px;">
                         <h1 style="margin: 0; font-size: 1.4rem;">
-                            "अक्षर akshar — Nepali PDF-to-Unicode Workbench"
+                            "अक्षर akshar — Nepali PDF & Image Converter"
                         </h1>
                         <p style="margin: 0.35rem 0 0; color: var(--ink-muted); font-size: 0.9rem; line-height: 1.55;">
                             {if api::IS_STATIC_WASM {
-                                "Convert legacy non-Unicode Nepali TTF PDFs (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) into searchable, editable Unicode Devanagari — with layout-preserving Original-TTF & Unicode PDF exports, Romanized Highlight-and-Edit, Vim shortcuts, and fuzzy search. Everything runs 100% locally in your browser via WebAssembly + IndexedDB; your PDFs never leave your device."
+                                "Convert legacy non-Unicode Nepali TTF PDFs (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) and archival JPG/PNG scans into searchable, editable Unicode Devanagari — with auto-crop & stamp muting, layout-preserving PDF exports, Romanized Highlight-and-Edit, Vim shortcuts, and fuzzy search. Everything runs 100% locally in your browser via WebAssembly + IndexedDB; your files never leave your device."
                             } else {
-                                "Pure-Rust Nepali legacy TTF (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) to Unicode Devanagari workbench with layout-preserving PDF export, FTS5 + fuzzy search, inline editing & BS↔AD date resolution."
+                                "Pure-Rust Nepali PDF and image converter (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan TTF PDFs & archival JPG/PNG scans → Unicode Devanagari) with auto-crop, layout-preserving PDF export, FTS5 + fuzzy search, inline editing & BS↔AD date resolution."
                             }}
                         </p>
                     </div>
@@ -667,7 +667,7 @@ pub fn DashboardPage(
                                 class=move || if dragging.get() { "dropzone intake-dropzone dragging" } else { "dropzone intake-dropzone" }
                                 role="button"
                                 tabindex="0"
-                                aria-label="Upload a Nepali PDF or .akshar.json state file"
+                                aria-label="Upload a Nepali PDF, JPG/PNG image scan, or .akshar.json state file"
                                 data-testid="landing-file-dropzone"
                                 on:dragover=move |ev: web_sys::DragEvent| {
                                     ev.prevent_default();
@@ -711,7 +711,7 @@ pub fn DashboardPage(
                             >
                                 <div role="status" aria-live="polite" style="font-weight: 700; font-size: 0.98rem; margin-bottom: 0.25rem;">
                                     {move || if uploading.get() {
-                                        "Parsing PDF spans, fingerprinting fonts & transcoding Devanagari..."
+                                        "Parsing PDF or image scan, fingerprinting fonts & transcoding Devanagari..."
                                     } else {
                                         "📄 Drop a PDF, JPG/PNG Scan, or .akshar.json"
                                     }}
@@ -720,7 +720,7 @@ pub fn DashboardPage(
                                     {if api::IS_STATIC_WASM {
                                         "Processed 100% locally in WebAssembly — your file never leaves your browser."
                                     } else {
-                                        "Upload a Nepali legacy-TTF PDF or restore an exported .akshar.json edit snapshot."
+                                        "Upload a Nepali legacy-TTF PDF, archival JPG/PNG scan, or restore an exported .akshar.json edit snapshot."
                                     }}
                                 </div>
                                 <div class="row" style="justify-content: center; gap: 0.45rem;">
@@ -916,9 +916,9 @@ pub fn DashboardPage(
                         fallback=|| view! {
                             <p style="color: var(--ink-muted); padding: 1rem 0;">
                                 {if api::IS_STATIC_WASM {
-                                    "No documents in local browser storage yet. Drop or choose a Nepali PDF above — everything stays 100% on your device."
+                                    "No documents in local browser storage yet. Drop or choose a Nepali PDF or archival JPG/PNG scan above — everything stays 100% on your device."
                                 } else {
-                                    "No documents yet. Upload a Nepali PDF above (or run `akshar fetch-corpus`) to get started."
+                                    "No documents yet. Upload a Nepali PDF or archival JPG/PNG scan above (or run `akshar fetch-corpus`) to get started."
                                 }}
                             </p>
                         }
