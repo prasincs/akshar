@@ -1,0 +1,27 @@
+# Optional containerized Tesseract OCR sidecar for benchmarking against
+# akshar's pure-Rust preprocessing pipeline. Keeps akshar itself 100% pure Rust
+# with zero C++ dependencies in Cargo.
+#
+# Build with Apple container (macOS):
+#   container build -t akshar-tesseract:local -f containers/tesseract-ocr/Containerfile containers/tesseract-ocr
+#
+# Run on a local image:
+#   container run --rm -v /abs/path/to/dir:/work:ro akshar-tesseract:local /work/page.png stdout -l nep+eng --psm 6
+
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    OMP_THREAD_LIMIT=1 \
+    TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        tesseract-ocr \
+        tesseract-ocr-nep \
+        tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/* \
+    && tesseract --version \
+    && tesseract --list-langs
+
+WORKDIR /work
+ENTRYPOINT ["tesseract"]
