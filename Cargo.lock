@@ -4731,7 +4731,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "varnavinyas-akshar"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "rustc-hash",
  "thiserror 2.0.21",
@@ -4742,7 +4742,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-kosha"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "fst",
  "rustc-hash",
@@ -4754,7 +4754,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-lekhya"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "thiserror 2.0.21",
  "varnavinyas-akshar",
@@ -4763,7 +4763,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-parikshak"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -4780,7 +4780,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-prakriya"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4794,7 +4794,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-sandhi"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "thiserror 2.0.21",
  "varnavinyas-akshar",
@@ -4804,7 +4804,7 @@ dependencies = [
 [[package]]
 name = "varnavinyas-shabda"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4816,12 +4816,12 @@ dependencies = [
 [[package]]
 name = "varnavinyas-types"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 
 [[package]]
 name = "varnavinyas-vyakaran"
 version = "0.1.0"
-source = "git+https://github.com/prasincs/varnavinyas.git?rev=0f27bfeaec43f0d169b1d135567232b29836a542#0f27bfeaec43f0d169b1d135567232b29836a542"
+source = "git+https://github.com/prasincs/varnavinyas.git?rev=3362263c2ca7868044a5197559c4a72dd0dea4ac#3362263c2ca7868044a5197559c4a72dd0dea4ac"
 dependencies = [
  "thiserror 2.0.21",
  "varnavinyas-kosha",
