@@ -1041,6 +1041,28 @@ pub fn parse_openai_sse_or_json(body: &str) -> Result<String> {
     Ok(acc.trim().to_string())
 }
 
+/// Build a user prompt for post-OCR Devanagari repair, optionally prepending retrieved
+/// `(corrupt_text, verified_text)` few-shot examples (e.g. from `CharBM25`).
+pub fn build_ocr_repair_prompt_with_examples(
+    noisy_text: &str,
+    few_shot_examples: &[(String, String)],
+) -> String {
+    if few_shot_examples.is_empty() {
+        return noisy_text.to_string();
+    }
+    let mut out =
+        String::from("Verified correction examples (preserve digits and archaic spellings verbatim):\n");
+    for (idx, (corrupt, verified)) in few_shot_examples.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. Noisy: {corrupt}\n   Corrected: {verified}\n",
+            idx + 1
+        ));
+    }
+    out.push_str("\nRepair the following OCR text:\n");
+    out.push_str(noisy_text);
+    out
+}
+
 pub fn build_anthropic_vision_payload(
     model: &str,
     system_prompt: &str,
@@ -1163,5 +1185,22 @@ mod tests {
         assert!(!is_streaming_required_error(
             "error sending request: http2 stream closed unexpectedly"
         ));
+    }
+
+    #[test]
+    fn builds_ocr_repair_prompt_with_and_without_few_shot_examples() {
+        assert_eq!(
+            build_ocr_repair_prompt_with_examples("कायालय", &[]),
+            "कायालय"
+        );
+
+        let examples = vec![
+            ("विक्रि".to_string(), "बिक्री".to_string()),
+            ("मिति २०८१".to_string(), "मिति २०८१".to_string()),
+        ];
+        let prompt = build_ocr_repair_prompt_with_examples("कायालय २०८२", &examples);
+        assert!(prompt.contains("1. Noisy: विक्रि\n   Corrected: बिक्री\n"));
+        assert!(prompt.contains("2. Noisy: मिति २०८१\n   Corrected: मिति २०८१\n"));
+        assert!(prompt.ends_with("Repair the following OCR text:\nकायालय २०८२"));
     }
 }
