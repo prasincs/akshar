@@ -10,22 +10,33 @@
 ///   the caller splits script runs first (call this on Devanagari runs).
 pub fn unicode_to_preeti(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input
-        .chars()
-        .filter_map(|c| match c {
-            // Preeti has no nukta glyph: strip combining nukta and normalize precomposed forms.
-            '\u{093C}' => None,
-            '\u{0958}' => Some('क'),
-            '\u{0959}' => Some('ख'),
-            '\u{095A}' => Some('ग'),
-            '\u{095B}' => Some('ज'),
-            '\u{095C}' => Some('ड'),
-            '\u{095D}' => Some('ढ'),
-            '\u{095E}' => Some('फ'),
-            '\u{095F}' => Some('य'),
-            other => Some(other),
-        })
-        .collect();
+    // Fast-path: keep plain `chars().collect()` when input contains no nukta/precomposed UTF-8 sequences
+    // (`U+093C` = `E0 A4 BC`, `U+0958..=U+095F` = `E0 A5 98..=9F`).
+    let has_nukta = input.as_bytes().windows(3).any(|w| {
+        w[0] == 0xE0
+            && ((w[1] == 0xA4 && w[2] == 0xBC)
+                || (w[1] == 0xA5 && (0x98..=0x9F).contains(&w[2])))
+    });
+    let chars: Vec<char> = if has_nukta {
+        input
+            .chars()
+            .filter_map(|c| match c {
+                // Preeti has no nukta glyph: strip combining nukta and normalize precomposed forms.
+                '\u{093C}' => None,
+                '\u{0958}' => Some('क'),
+                '\u{0959}' => Some('ख'),
+                '\u{095A}' => Some('ग'),
+                '\u{095B}' => Some('ज'),
+                '\u{095C}' => Some('ड'),
+                '\u{095D}' => Some('ढ'),
+                '\u{095E}' => Some('फ'),
+                '\u{095F}' => Some('य'),
+                other => Some(other),
+            })
+            .collect()
+    } else {
+        input.chars().collect()
+    };
     let len = chars.len();
     let mut i = 0usize;
 
