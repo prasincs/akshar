@@ -1967,6 +1967,12 @@ impl Default for StreamGraphicsState {
     }
 }
 
+fn prune_emitted_actual_text(stack: &mut Vec<Option<ActualTextEntry>>) {
+    while matches!(stack.last(), Some(Some(e)) if e.emitted) {
+        stack.pop();
+    }
+}
+
 fn extract_lopdf_page_spans<'a>(
     doc: &'a Document,
     page_id: ObjectId,
@@ -1981,6 +1987,8 @@ fn extract_lopdf_page_spans<'a>(
     };
     let mut spans: Vec<(RawSpan, SpanGapHint)> = Vec::new();
     let initial_gs = StreamGraphicsState::default();
+    let mut visited_xobjects = Vec::new();
+    let mut actual_text_stack = Vec::new();
     extract_content_stream_spans(
         doc,
         &content_bytes,
@@ -1989,6 +1997,8 @@ fn extract_lopdf_page_spans<'a>(
         page_resources,
         initial_gs,
         0,
+        &mut visited_xobjects,
+        &mut actual_text_stack,
         all_page_fonts,
         cmap_stats,
         &mut spans,
@@ -2005,6 +2015,8 @@ fn extract_content_stream_spans<'a>(
     scope: &ResourceScope<'a>,
     mut gs: StreamGraphicsState,
     depth: usize,
+    visited_xobjects: &mut Vec<ObjectId>,
+    actual_text_stack: &mut Vec<Option<ActualTextEntry>>,
     all_page_fonts: &mut Vec<PdfFontMeta>,
     cmap_stats: &mut HashMap<(String, String), (usize, usize)>,
     spans: &mut Vec<(RawSpan, SpanGapHint)>,
@@ -2017,8 +2029,6 @@ fn extract_content_stream_spans<'a>(
     let mut tm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut line_tm = tm;
     let mut gs_stack: Vec<StreamGraphicsState> = Vec::new();
-    // Marked-content /ActualText stack (used by Chromium/Skia, krilla, & modern PDF writers)
-    let mut actual_text_stack: Vec<Option<ActualTextEntry>> = Vec::new();
     // Tracks standalone whitespace `Tj`/`TJ` operators (e.g. Chromium/Skia `<0003> Tj`, including
     // separate `BT..ET` Type3 space runs in mixed Latin+Devanagari font stacks) so explicit word
     // spaces are preserved onto the next non-empty span on the same visual line.
@@ -2131,6 +2141,12 @@ fn extract_content_stream_spans<'a>(
                 let Some(&xobj_ref) = scope.xobjects.get(&xobj_name) else {
                     continue;
                 };
+                let xobj_id = xobj_ref.as_reference().ok();
+                if let Some(id) = xobj_id
+                    && visited_xobjects.contains(&id)
+                {
+                    continue;
+                }
                 let Some(Object::Stream(stream)) = deref_obj(doc, xobj_ref) else {
                     continue;
                 };
@@ -2162,6 +2178,11 @@ fn extract_content_stream_spans<'a>(
                     .decompressed_content()
                     .unwrap_or_else(|_| stream.content.clone());
 
+                if let Some(id) = xobj_id {
+                    visited_xobjects.push(id);
+                }
+                let saved_actual_len = actual_text_stack.len();
+
                 if let Some(form_res_dict) = stream
                     .dict
                     .get(b"Resources")
@@ -2190,6 +2211,8 @@ fn extract_content_stream_spans<'a>(
                         &child_scope,
                         child_gs,
                         depth + 1,
+                        visited_xobjects,
+                        actual_text_stack,
                         all_page_fonts,
                         cmap_stats,
                         spans,
@@ -2203,10 +2226,16 @@ fn extract_content_stream_spans<'a>(
                         scope,
                         child_gs,
                         depth + 1,
+                        visited_xobjects,
+                        actual_text_stack,
                         all_page_fonts,
                         cmap_stats,
                         spans,
                     );
+                }
+                actual_text_stack.truncate(saved_actual_len);
+                if xobj_id.is_some() {
+                    visited_xobjects.pop();
                 }
             }
             "BT" => {
@@ -2222,6 +2251,7 @@ fn extract_content_stream_spans<'a>(
                     ps.same_bt = false;
                 }
                 line_has_span = false;
+                prune_emitted_actual_text(actual_text_stack);
             }
             "Tf" => {
                 if op.operands.len() >= 2 {
@@ -2261,6 +2291,7 @@ fn extract_content_stream_spans<'a>(
                     }
                     if vertical_move {
                         line_has_span = false;
+                        prune_emitted_actual_text(actual_text_stack);
                     }
                     tm = m;
                     line_tm = m;
@@ -2283,6 +2314,7 @@ fn extract_content_stream_spans<'a>(
                     }
                     if vertical_move {
                         line_has_span = false;
+                        prune_emitted_actual_text(actual_text_stack);
                     }
                     let t = [1.0, 0.0, 0.0, 1.0, tx, ty];
                     line_tm = mul_matrix(t, line_tm);
@@ -2292,6 +2324,7 @@ fn extract_content_stream_spans<'a>(
             "T*" => {
                 pending_space = None;
                 line_has_span = false;
+                prune_emitted_actual_text(actual_text_stack);
                 let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                 line_tm = mul_matrix(t, line_tm);
                 tm = line_tm;
@@ -2308,6 +2341,7 @@ fn extract_content_stream_spans<'a>(
                 if op.operator == "'" || op.operator == "\"" {
                     pending_space = None;
                     line_has_span = false;
+                    prune_emitted_actual_text(actual_text_stack);
                     let t = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                     line_tm = mul_matrix(t, line_tm);
                     tm = line_tm;
@@ -3444,6 +3478,23 @@ fn tokenize_cmap_stream(bytes: &[u8]) -> Vec<CmapToken> {
     tokens
 }
 
+fn is_cmap_section_boundary(word: &str) -> bool {
+    matches!(
+        word,
+        "beginbfchar"
+            | "endbfchar"
+            | "beginbfrange"
+            | "endbfrange"
+            | "beginnotdefchar"
+            | "endnotdefchar"
+            | "beginnotdefrange"
+            | "endnotdefrange"
+            | "begincodespacerange"
+            | "endcodespacerange"
+            | "endcmap"
+    )
+}
+
 /// Token-stream parser for PDF `/ToUnicode` CMap `beginbfchar` and `beginbfrange` sections.
 /// Supports multi-line `beginbfrange` `[ ... ]` destination arrays, multi-scalar UTF-16BE
 /// ligatures (e.g. `<092A094D0930>` = `प्र`), and UTF-16BE surrogate pairs.
@@ -3457,9 +3508,14 @@ fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
             CmapToken::Word(w) if w == "beginbfchar" => {
                 i += 1;
                 while i < tokens.len() {
-                    if matches!(&tokens[i], CmapToken::Word(w) if w == "endbfchar") {
-                        i += 1;
-                        break;
+                    if let CmapToken::Word(w) = &tokens[i] {
+                        if w == "endbfchar" {
+                            i += 1;
+                            break;
+                        }
+                        if is_cmap_section_boundary(w) {
+                            break;
+                        }
                     }
                     if let (Some(CmapToken::Hex(src)), Some(CmapToken::Hex(dst))) =
                         (tokens.get(i), tokens.get(i + 1))
@@ -3478,9 +3534,14 @@ fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
             CmapToken::Word(w) if w == "beginbfrange" => {
                 i += 1;
                 while i < tokens.len() {
-                    if matches!(&tokens[i], CmapToken::Word(w) if w == "endbfrange") {
-                        i += 1;
-                        break;
+                    if let CmapToken::Word(w) = &tokens[i] {
+                        if w == "endbfrange" {
+                            i += 1;
+                            break;
+                        }
+                        if is_cmap_section_boundary(w) {
+                            break;
+                        }
                     }
                     let (Some(CmapToken::Hex(start_hex)), Some(CmapToken::Hex(end_hex))) =
                         (tokens.get(i), tokens.get(i + 1))
@@ -3506,7 +3567,7 @@ fn parse_to_unicode_cmap(bytes: &[u8]) -> HashMap<u16, String> {
                                         i += 1;
                                         break;
                                     }
-                                    CmapToken::Word(w) if w == "endbfrange" => {
+                                    CmapToken::Word(w) if is_cmap_section_boundary(w) => {
                                         break;
                                     }
                                     CmapToken::Hex(dst) => {
@@ -3677,4 +3738,235 @@ fn mul_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
         a[4] * b[0] + a[5] * b[2] + b[4],
         a[4] * b[1] + a[5] * b[3] + b[5],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::content::Operation;
+    use lopdf::{Stream, dictionary};
+
+    fn make_simple_pdf(ops: Vec<Operation>, extra_xobjects: Vec<(&[u8], Stream)>) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let mut xobj_dict = Dictionary::new();
+        let mut xobj_ids = Vec::new();
+        for (name, stream) in extra_xobjects {
+            let id = doc.add_object(stream);
+            xobj_dict.set(name, id);
+            xobj_ids.push(id);
+        }
+
+        let content_bytes = Content { operations: ops }.encode().unwrap();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources = dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => xobj_dict,
+        };
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn issue39_unbalanced_bdc_does_not_swallow_subsequent_text() {
+        let ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(12)]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()]),
+            Operation::new(
+                "BDC",
+                vec![
+                    Object::Name(b"Span".to_vec()),
+                    Object::Dictionary(dictionary! {
+                        "ActualText" => Object::string_literal("First"),
+                    }),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::string_literal("First")]),
+            // Intentionally omit EMC before next line & next BT..ET block!
+            Operation::new("Td", vec![0.into(), (-20).into()]),
+            Operation::new("Tj", vec![Object::string_literal("Second")]),
+            Operation::new("ET", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(12)]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 660.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Third")]),
+            Operation::new("ET", vec![]),
+        ];
+        let pdf_bytes = make_simple_pdf(ops, vec![]);
+        let extracted = extract_document_from_bytes(&pdf_bytes, None).unwrap();
+        let joined: String = extracted.pages[0]
+            .blocks
+            .iter()
+            .map(|b| b.transcoded_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("First"), "missing First in {joined:?}");
+        assert!(joined.contains("Second"), "unbalanced BDC swallowed Second: {joined:?}");
+        assert!(joined.contains("Third"), "unbalanced BDC swallowed Third: {joined:?}");
+    }
+
+    #[test]
+    fn issue39_cyclic_do_xobject_stops_at_cycle_and_preserves_outer_actual_text() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let x1_id = doc.new_object_id();
+        let x1_ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(12)]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 700.into()]),
+            Operation::new("Tj", vec![Object::string_literal("LOOP")]),
+            Operation::new("ET", vec![]),
+            Operation::new("Do", vec![Object::Name(b"X1".to_vec())]),
+        ];
+        doc.objects.insert(
+            x1_id,
+            Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Resources" => dictionary! {
+                        "Font" => dictionary! { "F1" => font_id },
+                        "XObject" => dictionary! { "X1" => x1_id },
+                    },
+                },
+                Content { operations: x1_ops }.encode().unwrap(),
+            )),
+        );
+
+        let x2_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                },
+            },
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(12)]),
+                    Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 640.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("raw")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+
+        let page_ops = vec![
+            Operation::new("Do", vec![Object::Name(b"X1".to_vec())]),
+            Operation::new(
+                "BDC",
+                vec![
+                    Object::Name(b"Span".to_vec()),
+                    Object::Dictionary(dictionary! {
+                        "ActualText" => Object::string_literal("OUTER"),
+                    }),
+                ],
+            ),
+            Operation::new("Do", vec![Object::Name(b"X2".to_vec())]),
+            Operation::new("EMC", vec![]),
+        ];
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: page_ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! {
+                    "X1" => x1_id,
+                    "X2" => x2_id,
+                },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let extracted = extract_document_from_bytes(&pdf_bytes, None).unwrap();
+        let joined: String = extracted.pages[0]
+            .blocks
+            .iter()
+            .map(|b| b.transcoded_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined.matches("LOOP").count(), 1, "cyclic /Do duplicated LOOP: {joined:?}");
+        assert_eq!(joined.matches("OUTER").count(), 1, "outer /ActualText lost or duplicated: {joined:?}");
+        assert!(!joined.contains("raw"), "outer /ActualText should suppress raw child glyph text: {joined:?}");
+    }
+
+    #[test]
+    fn issue39_cmap_missing_endbfchar_does_not_swallow_beginbfrange() {
+        let cmap = br#"
+/CIDInit /ProcSet findresource begin
+1 begincodespacerange
+<0001> <00FF>
+endcodespacerange
+1 beginbfchar
+<0001> <0041>
+1 beginbfrange
+<0002> <0004> <0042>
+endbfrange
+endcmap
+"#;
+        let map = parse_to_unicode_cmap(cmap);
+        assert_eq!(map.get(&0x0001).map(String::as_str), Some("A"));
+        assert_eq!(map.get(&0x0002).map(String::as_str), Some("B"));
+        assert_eq!(map.get(&0x0003).map(String::as_str), Some("C"));
+        assert_eq!(map.get(&0x0004).map(String::as_str), Some("D"));
+    }
 }
