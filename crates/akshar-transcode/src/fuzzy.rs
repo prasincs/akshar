@@ -662,17 +662,26 @@ impl CompiledFuzzyQuery {
             });
         }
 
-        // Deferred per-block transforms: computed lazily only when exact checks fail.
-        let mut nep_folded: Option<String> = None;
-        let mut en_folded: Option<String> = None;
-        let mut nep_skel: Option<String> = None;
-        let mut en_skel: Option<String> = None;
+        // Deferred per-block transforms: computed lazily into reusable thread-local scratch
+        // buffers to avoid ~4 heap String allocations per non-exact block in 8k+ block scans.
+        FUZZY_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let FuzzyScratch {
+                nep_folded,
+                en_folded,
+                nep_skel,
+                en_skel,
+            } = &mut *sc;
+            let mut nep_folded_ready = false;
+            let mut en_folded_ready = false;
+            let mut nep_skel_ready = false;
+            let mut en_skel_ready = false;
 
-        let mut total_score = 0.0f32;
-        let mut worst_kind = FuzzyMatchKind::Exact;
+            let mut total_score = 0.0f32;
+            let mut worst_kind = FuzzyMatchKind::Exact;
 
-        let single_token = self.tokens.len() == 1;
-        for qtok in &self.tokens {
+            let single_token = self.tokens.len() == 1;
+            for qtok in &self.tokens {
             // 1. Exact token substring (skip when single-token since Step 0 already checked `full`)
             if !single_token
                 && (contains_literal(
@@ -697,12 +706,20 @@ impl CompiledFuzzyQuery {
                 continue;
             }
 
-            // Lazily materialize orthographic fold for steps 2 & 3
-            let nf = nep_folded.get_or_insert_with(|| nepali_orthographic_fold(nepali));
+            // Lazily materialize orthographic fold for steps 2 & 3 into reusable scratch buffers
+            if !nep_folded_ready {
+                nep_folded.clear();
+                push_nepali_orthographic_fold(nepali, nep_folded);
+                nep_folded_ready = true;
+            }
+            let nf = nep_folded.as_str();
             let ef = en.map(|e| {
-                en_folded
-                    .get_or_insert_with(|| nepali_orthographic_fold(e))
-                    .as_str()
+                if !en_folded_ready {
+                    en_folded.clear();
+                    push_nepali_orthographic_fold(e, en_folded);
+                    en_folded_ready = true;
+                }
+                en_folded.as_str()
             });
 
             // 2. Nepali orthographic fold substring (`बिक्री` <-> `विक्रि`, `२०८१` <-> `2081`)
@@ -742,9 +759,21 @@ impl CompiledFuzzyQuery {
                 }
             }
 
-            // Lazily materialize phonetic skeleton for steps 4 & 5
-            let ns = nep_skel.get_or_insert_with(|| phonetic_skeleton(nepali));
-            let es = en.map(|e| en_skel.get_or_insert_with(|| phonetic_skeleton(e)).as_str());
+            // Lazily materialize phonetic skeleton for steps 4 & 5 into reusable scratch buffers
+            if !nep_skel_ready {
+                nep_skel.clear();
+                push_phonetic_skeleton_inner::<true>(nepali, nep_skel);
+                nep_skel_ready = true;
+            }
+            let ns = nep_skel.as_str();
+            let es = en.map(|e| {
+                if !en_skel_ready {
+                    en_skel.clear();
+                    push_phonetic_skeleton_inner::<true>(e, en_skel);
+                    en_skel_ready = true;
+                }
+                en_skel.as_str()
+            });
 
             // 4. Shared phonetic skeleton substring (`samjhauta` <-> `सम्झौता`, `karyalaya` <-> `कार्यालय`)
             // `skel` is guaranteed pure ASCII so byte length == char length.
@@ -812,10 +841,11 @@ impl CompiledFuzzyQuery {
             return None;
         }
 
-        let avg = total_score / self.tokens.len().max(1) as f32;
-        Some(FuzzyMatch {
-            score: avg,
-            kind: worst_kind,
+            let avg = total_score / self.tokens.len().max(1) as f32;
+            Some(FuzzyMatch {
+                score: avg,
+                kind: worst_kind,
+            })
         })
     }
 }
@@ -907,8 +937,14 @@ fn check_skel_fuzzy(
 /// Fold Devanagari orthographic variants & numerals so `बिक्री`/`विक्रि`, `शर्त`/`सर्त`,
 /// `२०८१`/`2081`, and case variants compare identically.
 pub fn nepali_orthographic_fold(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
+    push_nepali_orthographic_fold(input, &mut out);
+    out
+}
+
+fn push_nepali_orthographic_fold(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    out.reserve(input.len());
     let mut copy_start = 0usize;
     let mut i = 0usize;
 
@@ -973,7 +1009,6 @@ pub fn nepali_orthographic_fold(input: &str) -> String {
     if copy_start < bytes.len() {
         out.push_str(&input[copy_start..]);
     }
-    out
 }
 
 /// Project BOTH Devanagari and Romanized Nepali / English text into a shared phonetic ASCII
@@ -1314,8 +1349,31 @@ fn bounded_levenshtein_slice_with_rows<'a, T: Eq + Copy>(
 
 /// Score a multi-word Devanagari, Romanized Nepali, or English query against a block's text.
 /// Returns `None` if any query token fails to match, or `Some(FuzzyMatch)` with relevance `0.0..=1.0`.
+/// Caches the most recently compiled query per thread so repeated calls avoid recompiling.
 pub fn fuzzy_match_block(query: &str, text: &str) -> Option<FuzzyMatch> {
-    CompiledFuzzyQuery::new(query)?.match_block(text, None)
+    LAST_FUZZY_QUERY.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_compile = slot.as_ref().is_none_or(|(q, _)| q != query);
+        if needs_compile {
+            *slot = CompiledFuzzyQuery::new(query).map(|compiled| (query.to_string(), compiled));
+        }
+        slot.as_ref()?.1.match_block(text, None)
+    })
+}
+
+#[derive(Default)]
+struct FuzzyScratch {
+    nep_folded: String,
+    en_folded: String,
+    nep_skel: String,
+    en_skel: String,
+}
+
+thread_local! {
+    static FUZZY_SCRATCH: std::cell::RefCell<FuzzyScratch> =
+        std::cell::RefCell::new(FuzzyScratch::default());
+    static LAST_FUZZY_QUERY: std::cell::RefCell<Option<(String, CompiledFuzzyQuery)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn worse_kind(a: FuzzyMatchKind, b: FuzzyMatchKind) -> FuzzyMatchKind {

@@ -39,6 +39,10 @@ pub fn unicode_to_preeti(input: &str) -> String {
     };
     let len = chars.len();
     let mut i = 0usize;
+    // Reuse syllable scratch buffers across the entire document to eliminate ~3 heap allocs/syllable.
+    let mut cluster_preeti = String::with_capacity(16);
+    let mut trailing_matras = String::with_capacity(8);
+    let mut trailing_modifiers = String::with_capacity(8);
 
     while i < len {
         let ch = chars[i];
@@ -142,10 +146,10 @@ pub fn unicode_to_preeti(input: &str) -> String {
         // If at a consonant, parse a complete Devanagari syllable:
         //   (C + ्)* C [matras/modifiers]*
         if i < len && is_dev_consonant(chars[i]) {
-            let mut cluster_preeti = String::new();
+            cluster_preeti.clear();
             let mut has_short_i = false;
-            let mut trailing_matras = String::new();
-            let mut trailing_modifiers = String::new();
+            trailing_matras.clear();
+            trailing_modifiers.clear();
 
             // Consume consonant cluster
             loop {
