@@ -1,5 +1,5 @@
 use crate::kalimati_cmap::{
-    PRE_I_MARK, REPH_MARK, Type0CmapRepair, finalize_decoded_cid_text,
+    PRE_I_MARK, REPH_MARK, Type0CmapRepair, finalize_decoded_cid_text_with_options,
     push_with_devanagari_digits, ttf_ascii_digits_are_devanagari,
 };
 use akshar_transcode::{
@@ -302,6 +302,20 @@ struct SpanGapHint {
     /// True when the span's text came from ISO 32000-1 `/ActualText` (always Unicode, never
     /// legacy font-encoded bytes like Preeti/Kantipur).
     is_actual_text: bool,
+    /// True when rendered with ISO 32000-1 invisible text rendering mode (`3 Tr` or `7 Tr`).
+    is_invisible: bool,
+    /// True when the span's font required Type0 CMap recovery/repair.
+    cmap_repaired: bool,
+}
+
+#[inline]
+fn is_faux_bold_tr(tr: i64) -> bool {
+    matches!(tr, 2 | 6)
+}
+
+#[inline]
+fn is_invisible_tr(tr: i64) -> bool {
+    matches!(tr, 3 | 7)
 }
 
 #[derive(Debug, Clone)]
@@ -630,7 +644,8 @@ pub fn extract_document_from_bytes(
             .map(|(s, _)| {
                 let mut clean = s.clone();
                 if clean.raw_text.contains(PRE_I_MARK) || clean.raw_text.contains(REPH_MARK) {
-                    clean.raw_text = finalize_decoded_cid_text(&clean.raw_text, true);
+                    clean.raw_text =
+                        finalize_decoded_cid_text_with_options(&clean.raw_text, true, false);
                 }
                 clean
             })
@@ -711,7 +726,14 @@ pub fn extract_document_from_bytes(
                     unresolved_cid_count,
                 });
 
-            transcoded_spans.push((span.clone(), unicode, res.font, res.tier, *hint));
+            let mut span_hint = *hint;
+            if recovered_cid_count > 0
+                || unresolved_cid_count > 0
+                || cmap_health != CmapHealth::Ok
+            {
+                span_hint.cmap_repaired = true;
+            }
+            transcoded_spans.push((span.clone(), unicode, res.font, res.tier, span_hint));
         }
 
         let blocks = group_spans_into_blocks(&transcoded_spans, width_pt, height_pt);
@@ -830,19 +852,57 @@ fn deduplicate_overprint_spans(
 
         if let Some(k_idx) = matched_idx {
             let (ref mut surviving, ref mut surviving_hint) = kept[k_idx];
-            surviving.is_faux_bold = true;
+            if surviving_hint.is_invisible == hint.is_invisible {
+                surviving.is_faux_bold = true;
+            }
+            if surviving_hint.is_invisible && !hint.is_invisible {
+                surviving_hint.is_invisible = false;
+            }
             surviving.bbox.x0 = surviving.bbox.x0.min(span.bbox.x0);
             surviving.bbox.y0 = surviving.bbox.y0.min(span.bbox.y0);
             surviving.bbox.x1 = surviving.bbox.x1.max(span.bbox.x1);
             surviving.bbox.y1 = surviving.bbox.y1.max(span.bbox.y1);
             if !surviving_hint.exact_width && hint.exact_width {
+                let was_invisible = surviving_hint.is_invisible;
                 *surviving_hint = hint;
+                surviving_hint.is_invisible = was_invisible;
             }
         } else {
             let new_idx = kept.len();
             kept.push((span, hint));
             y_buckets.entry(yb).or_default().push(new_idx);
         }
+    }
+
+    // Drop invisible (`3 Tr`/`7 Tr`) OCR overlay spans ONLY when they overlap a visible span on
+    // the same page (hybrid vector+OCR PDFs), preserving pure scanned+OCR PDFs whose only text
+    // layer uses `3 Tr`.
+    let has_visible = kept.iter().any(|(_, h)| !h.is_invisible);
+    let has_invisible = kept.iter().any(|(_, h)| h.is_invisible);
+    if has_visible && has_invisible {
+        let visible_boxes: Vec<BBox> = kept
+            .iter()
+            .filter(|(_, h)| !h.is_invisible)
+            .map(|(s, _)| s.bbox)
+            .collect();
+        kept.retain(|(s, h)| {
+            if !h.is_invisible {
+                return true;
+            }
+            let b = s.bbox;
+            let b_area = ((b.x1 - b.x0).max(0.0) * (b.y1 - b.y0).max(0.0)).max(1e-9);
+            !visible_boxes.iter().any(|v| {
+                let ix0 = b.x0.max(v.x0);
+                let iy0 = b.y0.max(v.y0);
+                let ix1 = b.x1.min(v.x1);
+                let iy1 = b.y1.min(v.y1);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return false;
+                }
+                let inter = (ix1 - ix0) * (iy1 - iy0);
+                inter / b_area >= 0.35
+            })
+        });
     }
 
     *entries = kept;
@@ -1250,15 +1310,17 @@ fn group_spans_into_blocks(
             prev_x1 = Some(prev_x1.map_or(sp.bbox.x1, |px| px.max(sp.bbox.x1)));
         }
 
+        let any_repaired = group.iter().any(|&i| spans[i].4.cmap_repaired);
         let any_unicode_span = group.iter().any(|&i| spans[i].2 == LegacyFont::Unicode);
         let needs_dev_finalize = transcoded_text.contains(PRE_I_MARK)
             || transcoded_text.contains(REPH_MARK)
             || (any_unicode_span && contains_devanagari(&transcoded_text));
         if needs_dev_finalize {
-            transcoded_text = finalize_decoded_cid_text(&transcoded_text, true);
+            transcoded_text =
+                finalize_decoded_cid_text_with_options(&transcoded_text, true, any_repaired);
         }
         if raw_text.contains(PRE_I_MARK) || raw_text.contains(REPH_MARK) {
-            raw_text = finalize_decoded_cid_text(&raw_text, true);
+            raw_text = finalize_decoded_cid_text_with_options(&raw_text, true, any_repaired);
         }
 
         let primary = &spans[primary_idx];
@@ -2223,10 +2285,11 @@ fn extract_content_stream_spans<'a>(
                         &gs.cur_font_key,
                         &scope.fonts,
                         text,
-                        gs.cur_tr == 2,
+                        is_faux_bold_tr(gs.cur_tr),
                         None,
                     );
                     spans[idx].1.is_actual_text = true;
+                    spans[idx].1.is_invisible = is_invisible_tr(gs.cur_tr);
                     line_has_span = true;
                     advance_tm(&mut tm, advance);
                 }
@@ -2530,10 +2593,11 @@ fn extract_content_stream_spans<'a>(
                                 &gs.cur_font_key,
                                 &scope.fonts,
                                 text,
-                                gs.cur_tr == 2,
+                                is_faux_bold_tr(gs.cur_tr),
                                 exact_advance,
                             );
                             spans[idx].1.is_actual_text = true;
+                            spans[idx].1.is_invisible = is_invisible_tr(gs.cur_tr);
                             entry.span_idx = Some(idx);
                             line_has_span = true;
                             advance_tm(&mut tm, advance);
@@ -2608,7 +2672,7 @@ fn extract_content_stream_spans<'a>(
                             gs.ctm,
                             gs.cur_font_size,
                         );
-                        let (_idx, advance) = push_span(
+                        let (idx, advance) = push_span(
                             spans,
                             page_number,
                             page_geom,
@@ -2618,9 +2682,10 @@ fn extract_content_stream_spans<'a>(
                             &gs.cur_font_key,
                             &scope.fonts,
                             text,
-                            gs.cur_tr == 2,
+                            is_faux_bold_tr(gs.cur_tr),
                             exact_advance,
                         );
+                        spans[idx].1.is_invisible = is_invisible_tr(gs.cur_tr);
                         line_has_span = true;
                         advance_tm(&mut tm, advance);
                     } else if !raw.is_empty() && raw.chars().any(char::is_whitespace) {
@@ -2763,10 +2828,11 @@ fn extract_content_stream_spans<'a>(
                                     &gs.cur_font_key,
                                     &scope.fonts,
                                     text,
-                                    gs.cur_tr == 2,
+                                    is_faux_bold_tr(gs.cur_tr),
                                     exact_advance,
                                 );
                                 spans[idx].1.is_actual_text = true;
+                                spans[idx].1.is_invisible = is_invisible_tr(gs.cur_tr);
                                 entry.span_idx = Some(idx);
                                 line_has_span = true;
                                 advance_tm(&mut tm, advance);
@@ -2831,7 +2897,7 @@ fn extract_content_stream_spans<'a>(
                             gs.ctm,
                             gs.cur_font_size,
                         );
-                        let (_idx, advance) = push_span(
+                        let (idx, advance) = push_span(
                             spans,
                             page_number,
                             page_geom,
@@ -2841,9 +2907,10 @@ fn extract_content_stream_spans<'a>(
                             &gs.cur_font_key,
                             &scope.fonts,
                             text,
-                            gs.cur_tr == 2,
+                            is_faux_bold_tr(gs.cur_tr),
                             exact_advance,
                         );
+                        spans[idx].1.is_invisible = is_invisible_tr(gs.cur_tr);
                         line_has_span = true;
                         advance_tm(&mut tm, advance);
                     } else if !combined.is_empty() && combined.chars().any(char::is_whitespace) {
@@ -3027,7 +3094,7 @@ fn push_span(
             space_gap_pt: fmeta
                 .map(|m| m.geometric_space_gap_pt(eff_fs))
                 .unwrap_or(eff_fs * 0.20),
-            is_actual_text: false,
+            ..SpanGapHint::default()
         }
     } else {
         SpanGapHint::default()
@@ -3828,12 +3895,25 @@ fn decode_winansi_byte(b: u8) -> char {
 /// legacy Nepali fonts (`Preeti` uses CP1252 high bytes like `0x84` „, `0x85` …, `0x95` •,
 /// `0xAA` ª, `0xAB` «, `0xB4` ´, `0xBF` ¿, `0xE5` å, `0xF7` ÷).
 fn decode_pdf_string_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        // ISO 32000-2 §7.9.2.2: PDF 2.0 UTF-8 text string BOM
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let u16s: Vec<u16> = bytes[2..]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
@@ -4117,5 +4197,97 @@ endcmap
         assert_eq!(map.get(&0x0002).map(String::as_str), Some("B"));
         assert_eq!(map.get(&0x0003).map(String::as_str), Some("C"));
         assert_eq!(map.get(&0x0004).map(String::as_str), Some("D"));
+    }
+
+    #[test]
+    fn decode_pdf_string_bytes_supports_utf8_utf16be_and_utf16le_boms() {
+        // ISO 32000-2 §7.9.2.2 UTF-8 BOM
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice("नेपाल".as_bytes());
+        assert_eq!(decode_pdf_string_bytes(&utf8), "नेपाल");
+
+        // UTF-16BE BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for cu in "नेपाल".encode_utf16() {
+            utf16be.extend_from_slice(&cu.to_be_bytes());
+        }
+        assert_eq!(decode_pdf_string_bytes(&utf16be), "नेपाल");
+
+        // UTF-16LE BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for cu in "नेपाल".encode_utf16() {
+            utf16le.extend_from_slice(&cu.to_le_bytes());
+        }
+        assert_eq!(decode_pdf_string_bytes(&utf16le), "नेपाल");
+    }
+
+    #[test]
+    fn text_rendering_modes_handle_faux_bold_6tr_and_hybrid_3tr_overlay() {
+        assert!(is_faux_bold_tr(2));
+        assert!(is_faux_bold_tr(6));
+        assert!(!is_faux_bold_tr(0));
+        assert!(is_invisible_tr(3));
+        assert!(is_invisible_tr(7));
+        assert!(!is_invisible_tr(0));
+
+        // Helper to build a minimal single-page PDF with Helvetica and arbitrary content stream.
+        let build_pdf = |content: &[u8]| -> Vec<u8> {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let resources_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            });
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).expect("save synthetic PDF");
+            out
+        };
+
+        // 1. Pure scanned+OCR style page (only `3 Tr`): MUST keep text intact.
+        let ocr_only = build_pdf(b"BT /F1 12 Tf 3 Tr 72 700 Td (OCR_ONLY) Tj ET");
+        let ext_ocr = extract_document_from_bytes(&ocr_only, None).expect("extract 3 Tr PDF");
+        assert_eq!(ext_ocr.pages[0].blocks.len(), 1);
+        assert_eq!(ext_ocr.pages[0].blocks[0].transcoded_text, "OCR_ONLY");
+
+        // 2. Hybrid vector + overlapping `3 Tr` OCR layer: MUST drop duplicate invisible overlay
+        //    and NOT falsely flag `is_faux_bold`.
+        let hybrid = build_pdf(
+            b"BT /F1 12 Tf 0 Tr 72 700 Td (VISIBLE) Tj ET\n\
+              BT /F1 12 Tf 3 Tr 72 700 Td (VISIBLE_OCR) Tj ET",
+        );
+        let ext_hybrid = extract_document_from_bytes(&hybrid, None).expect("extract hybrid PDF");
+        assert_eq!(ext_hybrid.pages[0].blocks.len(), 1);
+        assert_eq!(ext_hybrid.pages[0].blocks[0].transcoded_text, "VISIBLE");
+
+        // 3. `6 Tr` (fill+stroke+clip) counts as faux-bold.
+        let bold6 = build_pdf(b"BT /F1 12 Tf 6 Tr 72 700 Td (BOLD6) Tj ET");
+        let ext_bold6 = extract_document_from_bytes(&bold6, None).expect("extract 6 Tr PDF");
+        assert_eq!(ext_bold6.pages[0].blocks.len(), 1);
+        assert!(ext_bold6.pages[0].blocks[0].style.bold);
     }
 }

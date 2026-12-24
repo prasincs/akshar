@@ -905,3 +905,31 @@ fn issue23_combining_mark_spans_attach_before_line_x_sorting() {
     assert_eq!(blocks[2].transcoded_text, "गरिनेछ");
 }
 
+#[test]
+fn safe_kalimati_normalization_preserves_valid_verbs_and_respects_zwnj() {
+    use akshar_pdf::normalize_kalimati_devanagari_safe;
+
+    // Clean-Unicode 2-consonant Nepali verbs/imperatives ending in `<top_matra> + र्`
+    // must NOT be mangled by heuristic Pass 5.
+    for valid in ["बेहोर्", "निचोर्", "चिथोर्", "नहेर्", "नफेर्"] {
+        assert_eq!(
+            normalize_kalimati_devanagari_safe(valid),
+            valid,
+            "clean Unicode Nepali word `{valid}` was corrupted"
+        );
+    }
+
+    // Visual-order `PRE_I_MARK` (`\u{E03F}`) and `REPH_MARK` (`\u{E052}`) must NOT cross
+    // explicit `ZWNJ` (`U+200C`).
+    assert_eq!(
+        normalize_kalimati_devanagari_safe("\u{E03F}क्\u{200C}त"),
+        "कि\u{094D}\u{200C}त",
+        "PRE_I_MARK must not cross ZWNJ"
+    );
+    assert_eq!(
+        normalize_kalimati_devanagari_safe("क्\u{200C}त\u{E052}"),
+        "क्\u{200C}र्त",
+        "REPH_MARK must not cross ZWNJ"
+    );
+}
+
