@@ -1276,17 +1276,7 @@ async fn block_translate(
         .map_err(internal_err)?;
 
     if res.used_llm && !res.text.is_empty() {
-        let _ = state.db.update_block(
-            &block_id,
-            &UpdateBlockRequest {
-                current_unicode_text: block.current_unicode_text,
-                english_text: Some(res.text.clone()),
-                font_override: None,
-                reason: Some("llm_translation".to_string()),
-                mark_verified: None,
-                style: None,
-            },
-        );
+        let _ = state.db.set_block_english_text(&block_id, &res.text);
     }
 
     Ok(Json(LlmActionResponse {
