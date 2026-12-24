@@ -347,6 +347,7 @@ pub fn is_devanagari_unicode_font_name(raw_font_name: &str) -> bool {
         || compact.contains("shobhika")
         || compact.contains("tirodevanagari")
         || compact.contains("sanskrit2003")
+        || compact.contains("poppins")
 }
 
 /// Returns `true` if a `/ToUnicode` value is valid and does not require embedded-TTF repair.

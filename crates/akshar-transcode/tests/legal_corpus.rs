@@ -216,4 +216,113 @@ proptest! {
             mixed_out
         );
     }
+
+    #[test]
+    fn prop_english_prose_with_smart_typography_preserved_in_unseen_fonts(
+        words in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "user's",
+                "company's",
+                "citizens'",
+                "users'",
+                "It\u{2019}s",
+                "don\u{2019}t",
+                "\u{201C}pdf\u{201D}",
+                "\u{201C}pdfs\u{201D}",
+                "'note'",
+                "[1]",
+                "report.pdf",
+                "src/main.rs",
+                "profit/loss",
+                "km/h",
+                "handful",
+                "mindful",
+                "grandfather",
+                "wildfire",
+                "landfill",
+                "The",
+                "Check",
+                "See",
+                "and",
+                "the",
+                "summary",
+                "account",
+                "details",
+                "policy",
+                "reference",
+            ]),
+            3..=8,
+        ),
+        font in proptest::sample::select(vec![
+            "F1",
+            "TT0",
+            "Montserrat-Regular",
+            "TrebuchetMS",
+            "UnknownSerif",
+        ]),
+    ) {
+        let sentence = words.join(" ");
+        let (out, res, _) = transcode_span(&sentence, font, None, None);
+        prop_assert_eq!(
+            res.font,
+            LegacyFont::Latin,
+            "English sentence misclassified for font={}: {:?}",
+            font,
+            sentence
+        );
+        prop_assert_eq!(out, sentence);
+    }
+
+    #[test]
+    fn prop_legacy_nepali_collision_vocab_never_vetoed_in_tier3(
+        anchor in proptest::sample::select(vec![
+            "g]kfn",
+            ";/sf/",
+            "k'/f",
+            "/fd",
+            ":yfgLo",
+            "lg0f{o",
+        ]),
+        fillers in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "of", "to", "xl/", "u/", "t/", "gu/", "Zofd", "s/n", "law",
+            ]),
+            1..=4,
+        ),
+        font in proptest::sample::select(vec!["F1", "TT0", "UnseenFont", "NepaliTranslator"]),
+    ) {
+        let mut parts = vec![anchor];
+        parts.extend(fillers);
+        let raw = parts.join(" ");
+        let (_, res, _) = transcode_span(&raw, font, None, None);
+        prop_assert!(
+            res.font.is_legacy_nepali(),
+            "Preeti phrase falsely vetoed as {:?} for font={}: {:?}",
+            res.font,
+            font,
+            raw
+        );
+    }
+
+    #[test]
+    fn prop_font_name_disjointness_and_compound_non_capture(
+        prefix in "[A-Z]{6}\\+",
+        mid_word in proptest::sample::select(vec![
+            "NepaliTranslator",
+            "CustomSafira",
+            "NepaliPrinter",
+            "ArchiveLatinos",
+            "FontVarimo",
+        ]),
+    ) {
+        let compound = format!("{prefix}{mid_word}");
+        let res = akshar_transcode::resolve_font(&compound, None, "g]kfn ;/sf/sf] lg0f{o", None);
+        prop_assert_eq!(
+            res.font,
+            LegacyFont::Preeti,
+            "Compound font {:?} was prematurely captured as {:?}",
+            compound,
+            res.font
+        );
+    }
 }
