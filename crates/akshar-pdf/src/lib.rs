@@ -18,7 +18,8 @@ pub use image_intake::{
 };
 pub use kalimati_cmap::{
     CidToGidMap, DecodedCidRun, Type0CmapRepair, build_gid_to_unicode_from_ttf,
-    is_devanagari_unicode_font_name, normalize_kalimati_devanagari, parse_devanagari_glyph_name,
+    is_devanagari_unicode_font_name, normalize_kalimati_devanagari,
+    normalize_kalimati_devanagari_safe, parse_devanagari_glyph_name,
 };
 pub use render::{
     VISION_OCR_MAX_PNG_BYTES, render_all_pages_png, render_block_crop, render_block_crop_bounded,

@@ -305,16 +305,29 @@ impl Type0CmapRepair {
 
 /// Finalize a decoded Type0 span (after assembling any multi-part `TJ` array): resolves visual
 /// `PRE_I_MARK`/`REPH_MARK` sentinels and repairs Kalimati visual-order Devanagari sequences.
-pub fn finalize_decoded_cid_text(raw: &str, is_devanagari_font: bool) -> String {
+///
+/// When `repair_word_final_reph` is `false`, Pass 5 (`repair_word_final_matra_reph`) is skipped
+/// so valid clean-Unicode 2-consonant Nepali verbs ending in `<top_matra> + र्` (`बेहोर्`, `निचोर्`,
+/// `चिथोर्`, `नहेर्`) are never rewritten.
+pub fn finalize_decoded_cid_text_with_options(
+    raw: &str,
+    is_devanagari_font: bool,
+    repair_word_final_reph: bool,
+) -> String {
     if is_devanagari_font
         || raw.contains(PRE_I_MARK)
         || raw.contains(REPH_MARK)
         || contains_devanagari(raw)
     {
-        normalize_kalimati_devanagari(raw)
+        normalize_kalimati_devanagari_with_options(raw, repair_word_final_reph)
     } else {
         raw.to_string()
     }
+}
+
+/// Finalize a decoded Type0 span with all Kalimati repair passes enabled (including Pass 5).
+pub fn finalize_decoded_cid_text(raw: &str, is_devanagari_font: bool) -> String {
+    finalize_decoded_cid_text_with_options(raw, is_devanagari_font, true)
 }
 
 /// Returns `true` when `raw_font_name` refers to a known Unicode Devanagari font family
@@ -1361,6 +1374,20 @@ fn parse_devanagari_name_token(
 ///    `पनेर्` -> `पर्ने`, `गनेर्` -> `गर्ने`, while preserving 1-consonant imperatives like `हेर्`).
 /// 5. Duplicate halants (`््+` -> `्`) and double subjoined ra (`्र्र` -> `्र`).
 pub fn normalize_kalimati_devanagari(input: &str) -> String {
+    normalize_kalimati_devanagari_with_options(input, true)
+}
+
+/// Safe variant of [`normalize_kalimati_devanagari`] for clean Unicode Devanagari fonts:
+/// skips heuristic Pass 5 (`repair_word_final_matra_reph`) so valid 2-consonant verbs/imperatives
+/// ending in `<top_matra> + र्` (`बेहोर्`, `निचोर्`, `चिथोर्`, `नहेर्`) are preserved verbatim.
+pub fn normalize_kalimati_devanagari_safe(input: &str) -> String {
+    normalize_kalimati_devanagari_with_options(input, false)
+}
+
+fn normalize_kalimati_devanagari_with_options(
+    input: &str,
+    repair_word_final_reph: bool,
+) -> String {
     if input.is_empty() {
         return String::new();
     }
@@ -1402,8 +1429,11 @@ pub fn normalize_kalimati_devanagari(input: &str) -> String {
     chars = repair_halant_before_matra_reph(&chars);
 
     // Pass 5: Repair word-final visual `<matra> + र्` (`पनेर्` -> `पर्ने`, `गनेर्` -> `गर्ने`)
-    // when preceded by >= 2 consonants (preserving 1-consonant words like `हेर्`, `फेर्`).
-    chars = repair_word_final_matra_reph(&chars);
+    // only for fonts with repaired/broken CMaps (preserving valid Unicode words like `बेहोर्`,
+    // `निचोर्`, `चिथोर्`, `नहेर्`).
+    if repair_word_final_reph {
+        chars = repair_word_final_matra_reph(&chars);
+    }
 
     // Pass 6: Final cleanup of duplicate halants, double subjoined ra (`्र्र` -> `्र`),
     // and OpenType `ccmp`-decomposed independent vowels (`एे` -> `ऐ`, `अाे` -> `ओ`,
@@ -1614,7 +1644,8 @@ fn repair_word_final_matra_reph(chars: &[char]) -> Vec<char> {
     out
 }
 
-/// Scan forward from `start` over a Devanagari consonant cluster `(C ़? (् (ZWJ|ZWNJ)? C ़?)*)`.
+/// Scan forward from `start` over a Devanagari consonant cluster `(C ़? (् ZWJ? C ़?)*)`.
+/// Stops at `ZWNJ` (`U+200C`), which explicitly breaks a conjunct boundary.
 /// Returns the exclusive end index if at least one consonant matched.
 fn scan_consonant_cluster_forward(chars: &[char], start: usize) -> Option<usize> {
     let mut p = start;
@@ -1629,7 +1660,7 @@ fn scan_consonant_cluster_forward(chars: &[char], start: usize) -> Option<usize>
         let saved = p;
         if p < chars.len() && chars[p] == '\u{094D}' {
             p += 1;
-            if p < chars.len() && matches!(chars[p], '\u{200C}' | '\u{200D}') {
+            if p < chars.len() && chars[p] == '\u{200D}' {
                 p += 1;
             }
             if p < chars.len() && is_devanagari_consonant(chars[p]) {
@@ -1647,7 +1678,8 @@ fn scan_consonant_cluster_forward(chars: &[char], start: usize) -> Option<usize>
 }
 
 /// Scan backward from the end of `buf` over attached post-signs/matras and the preceding
-/// Devanagari consonant cluster `(C ़? ्)* C ़?`, returning the index right before that cluster.
+/// Devanagari consonant cluster `(C ़? ् ZWJ?)* C ़?`, returning the index right before that
+/// cluster. Stops at `ZWNJ` (`U+200C`), which explicitly breaks a conjunct boundary.
 fn find_host_cluster_start(buf: &[char]) -> Option<usize> {
     let mut p = buf.len();
     // Skip trailing dependent signs / vowel matras / bindus / visarga
@@ -1664,10 +1696,10 @@ fn find_host_cluster_start(buf: &[char]) -> Option<usize> {
     }
     p -= 1;
 
-    // Walk backward across preceding half-consonants `(C ़? ्)` belonging to the same conjunct
+    // Walk backward across preceding half-consonants `(C ़? ् ZWJ?)` belonging to the same conjunct
     loop {
         let mut q = p;
-        if q > 0 && matches!(buf[q - 1], '\u{200C}' | '\u{200D}') {
+        if q > 0 && buf[q - 1] == '\u{200D}' {
             q -= 1;
         }
         if q > 0 && buf[q - 1] == '\u{094D}' {
