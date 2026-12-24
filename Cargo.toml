@@ -14,6 +14,7 @@ members = [
     "xtask",
 ]
 exclude = [
+    "crates/akshar-py",
     "crates/akshar-wasm",
 ]
 

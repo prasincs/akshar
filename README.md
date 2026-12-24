@@ -208,6 +208,7 @@ flowchart LR
 | **`akshar-llm`** | [`crates/akshar-llm`](crates/akshar-llm) | Protocol-driven BYOK AI client supporting OpenAI-compatible endpoints and native Anthropic Messages API, live model discovery, Vision OCR, typo cleanup, legal translation, and few-shot repair prompts. |
 | **`akshar-web`** | [`crates/akshar-web`](crates/akshar-web) | Leptos 0.8 CSR WebAssembly SPA & reusable Rust library (`akshar_web`: Dashboard with feature overview, Split-Pane Workbench, Wasm Scratchpad, Public Arena, `DemoTourModal`, `ImageCropModal`, `IssueReportModal`, CyberChef `#pdf=` links, count-prefixed Vim keymaps, WCAG 2.1 AA helpers, WebMCP bridge) supporting both server API and zero-backend `static-wasm` IndexedDB mode. |
 | **`@akshar/sdk`** | [`bindings/ts`](bindings/ts) | Zero-dependency ESM JavaScript & TypeScript SDK: **HTTP client** (`@akshar/sdk/client`), **direct in-process Wasm library** (`@akshar/sdk/direct` via [`crates/akshar-wasm`](crates/akshar-wasm)), WebMCP helpers, and 55 `ts-rs`-generated DTOs. See [`bindings/ts/README.md`](bindings/ts/README.md). |
+| **`akshar-sdk` (Python)** | [`bindings/python`](bindings/python) | Zero-dependency stdlib Python 3.11+ SDK: **HTTP client** (`AksharClient`), **direct in-process PyO3 library** (`akshar_sdk.direct` via [`crates/akshar-py`](crates/akshar-py), optional `--features pdf`), and 55 `TypedDict` / `Literal` DTOs generated from Rust via `schemars` + `datamodel-code-generator` (`py.typed` + `mypy --strict`). See [`bindings/python/README.md`](bindings/python/README.md). |
 | **`akshar-cli`** | [`crates/akshar-cli`](crates/akshar-cli) | Standalone binary embedding the compiled Wasm frontend (`rust-embed`) and Noto fonts, `axum` API server, bundled `rusqlite` FTS5 store, SQLite-WAL leased OCR job queue (`/api/jobs*`), local `llama-server` manager, batch `convert`, `check-grammar`, `verify-visual`, `fetch-corpus`, and `export-feedback`. |
 | **`akshar-feedback`** | [`crates/akshar-feedback`](crates/akshar-feedback) | Transactional human feedback consensus core & regression export models (Issue #42 hardening). |
 | **`akshar-eval`** | [`crates/akshar-eval`](crates/akshar-eval) | Zero-GT hybrid routing evaluation harness & Track A synthetic benchmark runner. |
@@ -234,6 +235,7 @@ flowchart LR
 | **`image-preprocess`** | `akshar-types`, `akshar-pdf`, `akshar-web`, `akshar-cli` | Archival scan auto-crop, deskew, Sauvola binarization, and OCR-copy-only stamp muting. |
 | **`varnavinyas`** | `akshar-cli` | Optional second-tier Nepal Academy spelling/grammar engine pinned to our optimized fork (`3362263`, **118×** faster, `56k lines/s`, Rust 1.85 compatible). |
 | **`ts-export`** | `akshar-types` | TypeScript DTO export via `ts-rs`. |
+| **`schema-export`** | `akshar-types` | Draft-07 JSON Schema export via `schemars` (single source of truth for `bindings/python`). |
 
 ---
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// Normalized crop rectangle (`0.0..=1.0`, top-left origin).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct CropRect {
     pub x0: f32,
@@ -79,6 +80,7 @@ impl CropRect {
 /// Strategy for automatic parseable-area detection on uploaded scan photos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum AutoCropMode {
