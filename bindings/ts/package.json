@@ -1,0 +1,35 @@
+{
+  "name": "@akshar/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency ESM JavaScript & TypeScript SDK + WebMCP bridge for akshar (types generated from Rust via ts-rs).",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT OR Apache-2.0",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    },
+    "./client": {
+      "types": "./src/client.d.ts",
+      "import": "./src/client.js",
+      "default": "./src/client.js"
+    },
+    "./webmcp": {
+      "types": "./src/webmcp.d.ts",
+      "import": "./src/webmcp.js",
+      "default": "./src/webmcp.js"
+    },
+    "./types": {
+      "types": "./generated/index.ts"
+    }
+  },
+  "files": [
+    "src",
+    "generated",
+    "README.md"
+  ]
+}
