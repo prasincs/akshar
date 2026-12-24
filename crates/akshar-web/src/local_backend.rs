@@ -55,9 +55,118 @@ struct CachedActivePdf {
 
 thread_local! {
     static DB_CACHE: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) };
+    static DB_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DOC_IMAGE_GENERATIONS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    static DELETED_DOC_IDS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static DOC_MUTATION_LOCKS: RefCell<HashMap<String, DocLockState>> = RefCell::new(HashMap::new());
     static PAGE_IMAGE_CACHE: RefCell<HashMap<(String, usize), String>> = RefCell::new(HashMap::new());
     static ACTIVE_PDF_CACHE: RefCell<Option<CachedActivePdf>> = const { RefCell::new(None) };
     static FONT_CACHE: RefCell<Option<EmbeddedFontBytes>> = const { RefCell::new(None) };
+}
+
+struct DocLockState {
+    held: bool,
+    waiters: std::collections::VecDeque<std::task::Waker>,
+}
+
+struct DocLockGuard {
+    doc_id: String,
+}
+
+impl Drop for DocLockGuard {
+    fn drop(&mut self) {
+        let next_waker = DOC_MUTATION_LOCKS.with(|map| {
+            let mut m = map.borrow_mut();
+            if let Some(st) = m.get_mut(&self.doc_id) {
+                st.held = false;
+                if let Some(w) = st.waiters.pop_front() {
+                    st.held = true;
+                    return Some(w);
+                }
+                m.remove(&self.doc_id);
+            }
+            None
+        });
+        if let Some(w) = next_waker {
+            w.wake();
+        }
+    }
+}
+
+/// Per-`doc_id` single-threaded async FIFO queue serializing IndexedDB document mutations.
+async fn lock_document_mutations(doc_id: &str) -> DocLockGuard {
+    struct AcquireDocLock {
+        doc_id: String,
+        queued: bool,
+    }
+    impl std::future::Future for AcquireDocLock {
+        type Output = DocLockGuard;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let acquired = DOC_MUTATION_LOCKS.with(|map| {
+                let mut m = map.borrow_mut();
+                let st = m.entry(self.doc_id.clone()).or_insert_with(|| DocLockState {
+                    held: false,
+                    waiters: std::collections::VecDeque::new(),
+                });
+                if self.queued && st.held {
+                    // Woken up directly with ownership transferred from Drop.
+                    return true;
+                }
+                if !st.held {
+                    st.held = true;
+                    return true;
+                }
+                st.waiters.push_back(cx.waker().clone());
+                false
+            });
+            if acquired {
+                std::task::Poll::Ready(DocLockGuard {
+                    doc_id: self.doc_id.clone(),
+                })
+            } else {
+                self.queued = true;
+                std::task::Poll::Pending
+            }
+        }
+    }
+    AcquireDocLock {
+        doc_id: doc_id.to_string(),
+        queued: false,
+    }
+    .await
+}
+
+fn current_doc_image_gen(doc_id: &str) -> u64 {
+    DOC_IMAGE_GENERATIONS.with(|m| m.borrow().get(doc_id).copied().unwrap_or(0))
+}
+
+fn bump_and_revoke_doc_images(doc_id: &str, mark_deleted: bool) {
+    DOC_IMAGE_GENERATIONS.with(|m| {
+        let mut map = m.borrow_mut();
+        let next = map.get(doc_id).copied().unwrap_or(0).saturating_add(1);
+        map.insert(doc_id.to_string(), next);
+    });
+    if mark_deleted {
+        DELETED_DOC_IDS.with(|s| {
+            s.borrow_mut().insert(doc_id.to_string());
+        });
+    }
+    PAGE_IMAGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let keys: Vec<(String, usize)> = map
+            .keys()
+            .filter(|(did, _)| did == doc_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(url) = map.remove(&k) {
+                let _ = Url::revoke_object_url(&url);
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -203,10 +312,11 @@ fn resolve_asset_url(rel_path: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn invalidate_db_cache() {
+    // Bump generation and drop the cached handle reference WITHOUT calling `db.close()` mid-flight
+    // so concurrent IndexedDB transactions finish cleanly instead of aborting.
+    DB_GENERATION.with(|g| g.set(g.get().saturating_add(1)));
     DB_CACHE.with(|c| {
-        if let Some(db) = c.borrow_mut().take() {
-            db.close();
-        }
+        let _ = c.borrow_mut().take();
     });
 }
 
@@ -214,6 +324,7 @@ async fn open_db() -> Result<IdbDatabase, String> {
     if let Some(db) = DB_CACHE.with(|c| c.borrow().clone()) {
         return Ok(db);
     }
+    let open_gen = DB_GENERATION.with(|g| g.get());
 
     let win = web_sys::window().ok_or_else(|| "Browser window unavailable".to_string())?;
     let factory = win
@@ -288,6 +399,9 @@ async fn open_db() -> Result<IdbDatabase, String> {
 
     let cached = DB_CACHE.with(|c| {
         let mut slot = c.borrow_mut();
+        if DB_GENERATION.with(|g| g.get()) != open_gen {
+            return db.clone();
+        }
         if let Some(existing) = slot.as_ref() {
             db.close();
             return existing.clone();
@@ -997,19 +1111,7 @@ async fn attach_pdf_bytes_to_document(
             *slot = None;
         }
     });
-    PAGE_IMAGE_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        let keys: Vec<(String, usize)> = map
-            .keys()
-            .filter(|(did, _)| did == doc_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(url) = map.remove(&k) {
-                let _ = Url::revoke_object_url(&url);
-            }
-        }
-    });
+    bump_and_revoke_doc_images(doc_id, false);
 
     Ok(detail.document)
 }
@@ -1315,20 +1417,8 @@ pub async fn delete_document(id: &str) -> Result<(), String> {
         }
     });
 
-    // Evict & revoke any cached page image blob URLs for this document
-    PAGE_IMAGE_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        let keys: Vec<(String, usize)> = map
-            .keys()
-            .filter(|(did, _)| did == id)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(url) = map.remove(&k) {
-                let _ = Url::revoke_object_url(&url);
-            }
-        }
-    });
+    // Evict & revoke any cached page image blob URLs for this document and mark deleted
+    bump_and_revoke_doc_images(id, true);
 
     Ok(())
 }
@@ -1394,6 +1484,7 @@ pub async fn update_block(
     let doc_id = find_doc_id_for_block(block_id)
         .await?
         .ok_or_else(|| "Block not found in browser IndexedDB".to_string())?;
+    let _guard = lock_document_mutations(&doc_id).await;
     let mut detail = fetch_document(&doc_id).await?;
 
     let mut prev_text = String::new();
@@ -1414,12 +1505,14 @@ pub async fn update_block(
             if let Some(ref st) = payload.style {
                 b.style = st.clone();
             }
-            if let Some(mark_v) = payload.mark_verified {
-                b.verification_state = if mark_v {
-                    VerificationState::VerifiedGold
-                } else {
-                    VerificationState::Unverified
-                };
+            match payload.resolved_verification_action() {
+                akshar_types::VerificationAction::MarkVerified => {
+                    b.verification_state = VerificationState::VerifiedGold;
+                }
+                akshar_types::VerificationAction::DemoteToUnverified => {
+                    b.verification_state = VerificationState::Unverified;
+                }
+                akshar_types::VerificationAction::Preserve => {}
             }
             updated_block = Some(b.clone());
             break;
@@ -1494,7 +1587,8 @@ pub async fn rollback_revision(block_id: &str, rev_id: &str) -> Result<BlockDto,
             english_text: None,
             font_override: None,
             reason: Some(format!("rollback:{rev_id}")),
-            mark_verified: Some(false),
+            mark_verified: None,
+            verification_action: Some(akshar_types::VerificationAction::DemoteToUnverified),
             style: None,
         },
     )
@@ -1550,9 +1644,13 @@ pub async fn load_page_image_src(doc_id: &str, page_num: usize) -> Result<String
         return Err("Page number must be >= 1".to_string());
     }
     let key = (doc_id.to_string(), page_num);
+    if DELETED_DOC_IDS.with(|s| s.borrow().contains(doc_id)) {
+        return Err("Document was deleted".to_string());
+    }
     if let Some(cached) = PAGE_IMAGE_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Ok(cached);
     }
+    let gen_before = current_doc_image_gen(doc_id);
 
     ensure_active_pdf_cached(doc_id).await?;
     let png = ACTIVE_PDF_CACHE.with(|cache| -> Result<Vec<u8>, String> {
@@ -1584,8 +1682,18 @@ pub async fn load_page_image_src(doc_id: &str, page_num: usize) -> Result<String
     })?;
 
     let blob_url = bytes_to_blob_url(&png, "image/png")?;
+    let still_valid = !DELETED_DOC_IDS.with(|s| s.borrow().contains(doc_id))
+        && current_doc_image_gen(doc_id) == gen_before;
+    if !still_valid {
+        let _ = Url::revoke_object_url(&blob_url);
+        return Err("Document changed or was deleted during page render".to_string());
+    }
     PAGE_IMAGE_CACHE.with(|c| {
-        c.borrow_mut().insert(key, blob_url.clone());
+        if let Some(displaced) = c.borrow_mut().insert(key, blob_url.clone())
+            && displaced != blob_url
+        {
+            let _ = Url::revoke_object_url(&displaced);
+        }
     });
     Ok(blob_url)
 }
@@ -1977,7 +2085,7 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
     let doc_id = find_doc_id_for_block(block_id)
         .await?
         .ok_or_else(|| "Block not found in browser IndexedDB".to_string())?;
-    let mut detail = fetch_document(&doc_id).await?;
+    let detail = fetch_document(&doc_id).await?;
     let (page_num, block) = detail
         .pages
         .iter()
@@ -2040,18 +2148,22 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
             )
             .await?;
             if !translated.is_empty() {
-                let _ = update_block(
-                    block_id,
-                    &UpdateBlockRequest {
-                        current_unicode_text: block.current_unicode_text,
-                        english_text: Some(translated.clone()),
-                        font_override: None,
-                        reason: Some("llm_translation".to_string()),
-                        mark_verified: None,
-                        style: None,
-                    },
-                )
-                .await;
+                // Re-read fresh document under per-doc lock so concurrent Nepali edits are preserved.
+                let _guard = lock_document_mutations(&doc_id).await;
+                if let Ok(mut fresh) = fetch_document(&doc_id).await {
+                    let mut changed = false;
+                    for p in &mut fresh.pages {
+                        if let Some(b) = p.blocks.iter_mut().find(|b| b.id == block_id) {
+                            b.english_text = Some(translated.clone());
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if changed {
+                        fresh.document.updated_at = now_iso();
+                        let _ = save_document_detail(&fresh).await;
+                    }
+                }
             }
             Ok(LlmActionResponse {
                 block_id: block_id.to_string(),
@@ -2074,12 +2186,23 @@ pub async fn run_llm_action(block_id: &str, action: &str) -> Result<LlmActionRes
             .map_err(|e| format!("Failed to render block crop for Vision OCR: {e}"))?;
             let text = vision_ocr_direct(&cfg, &model, &crop_png).await?;
             if !text.is_empty() {
-                for p in &mut detail.pages {
-                    if let Some(b) = p.blocks.iter_mut().find(|b| b.id == block_id) {
-                        b.vision_ocr_text = Some(text.clone());
+                // Re-read fresh document under per-doc lock AFTER async Vision OCR HTTP call so
+                // edits/verifications/approvals made during OCR are never overwritten.
+                let _guard = lock_document_mutations(&doc_id).await;
+                if let Ok(mut fresh) = fetch_document(&doc_id).await {
+                    let mut changed = false;
+                    for p in &mut fresh.pages {
+                        if let Some(b) = p.blocks.iter_mut().find(|b| b.id == block_id) {
+                            b.vision_ocr_text = Some(text.clone());
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if changed {
+                        fresh.document.updated_at = now_iso();
+                        let _ = save_document_detail(&fresh).await;
                     }
                 }
-                let _ = save_document_detail(&detail).await;
             }
             Ok(LlmActionResponse {
                 block_id: block_id.to_string(),

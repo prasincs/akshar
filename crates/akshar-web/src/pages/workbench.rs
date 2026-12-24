@@ -3367,7 +3367,12 @@ fn ProseBlockItem(
                     english_text: if en.trim().is_empty() { None } else { Some(en) },
                     font_override,
                     reason: Some("inline_highlight_edit".to_string()),
-                    mark_verified: Some(mark_verified),
+                    mark_verified: None,
+                    verification_action: Some(if mark_verified {
+                        akshar_types::VerificationAction::MarkVerified
+                    } else {
+                        akshar_types::VerificationAction::Preserve
+                    }),
                     style: Some(style_sig.get_untracked()),
                 };
                 match api::update_block(&id, &payload).await {

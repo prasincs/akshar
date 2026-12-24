@@ -984,6 +984,20 @@ pub struct RevisionDto {
     pub created_at: String,
 }
 
+/// Explicit verification state transition requested when updating a block.
+/// Keeps native SQLite and static-Wasm IndexedDB backends strictly consistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationAction {
+    /// Keep the block's existing `verification_state` unchanged (default for Save/formatting).
+    #[default]
+    Preserve,
+    /// Promote the block to `VerificationState::VerifiedGold`.
+    MarkVerified,
+    /// Demote the block back to `VerificationState::Unverified` (used by `rollback_revision`).
+    DemoteToUnverified,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateBlockRequest {
     pub current_unicode_text: String,
@@ -992,7 +1006,24 @@ pub struct UpdateBlockRequest {
     pub reason: Option<String>,
     pub mark_verified: Option<bool>,
     #[serde(default)]
+    pub verification_action: Option<VerificationAction>,
+    #[serde(default)]
     pub style: Option<BlockStyle>,
+}
+
+impl UpdateBlockRequest {
+    /// Resolve the effective `VerificationAction`, preserving backwards compatibility with
+    /// legacy `mark_verified`: `Some(true)` promotes to `VerifiedGold`; `Some(false)` or `None`
+    /// preserves the existing state so plain Save/formatting never silently un-verifies a block.
+    pub fn resolved_verification_action(&self) -> VerificationAction {
+        if let Some(action) = self.verification_action {
+            return action;
+        }
+        match self.mark_verified {
+            Some(true) => VerificationAction::MarkVerified,
+            Some(false) | None => VerificationAction::Preserve,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1633,5 +1664,40 @@ mod tests {
         assert_eq!(unresolved[0].provenance_tag(), "Unicode · Unresolved CIDs");
         assert_eq!(unresolved[0].unresolved_cid_count, 2);
         assert!(unresolved[0].tooltip().contains("2 unresolved"));
+    }
+
+    #[test]
+    fn update_block_verification_action_resolution_is_backwards_compatible() {
+        let base = UpdateBlockRequest {
+            current_unicode_text: "नेपाल".to_string(),
+            english_text: None,
+            font_override: None,
+            reason: None,
+            mark_verified: None,
+            verification_action: None,
+            style: None,
+        };
+        assert_eq!(base.resolved_verification_action(), VerificationAction::Preserve);
+
+        let mut legacy_false = base.clone();
+        legacy_false.mark_verified = Some(false);
+        assert_eq!(
+            legacy_false.resolved_verification_action(),
+            VerificationAction::Preserve
+        );
+
+        let mut legacy_true = base.clone();
+        legacy_true.mark_verified = Some(true);
+        assert_eq!(
+            legacy_true.resolved_verification_action(),
+            VerificationAction::MarkVerified
+        );
+
+        let mut explicit_demote = legacy_true.clone();
+        explicit_demote.verification_action = Some(VerificationAction::DemoteToUnverified);
+        assert_eq!(
+            explicit_demote.resolved_verification_action(),
+            VerificationAction::DemoteToUnverified
+        );
     }
 }

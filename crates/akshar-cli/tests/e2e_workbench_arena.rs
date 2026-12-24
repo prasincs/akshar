@@ -242,6 +242,7 @@ async fn e2e_private_workbench_edit_fts5_and_krilla_roundtrip() {
         font_override: None,
         reason: Some("e2e_inline_edit".to_string()),
         mark_verified: Some(true),
+        verification_action: None,
         style: Some(akshar_types::BlockStyle {
             font_size_pt: 12.0,
             bold: true,
@@ -988,6 +989,7 @@ async fn api_search_supports_standard_exact_regex_flags_and_opt_in_fuzzy() {
                 font_override: None,
                 reason: Some("search_test".to_string()),
                 mark_verified: None,
+                verification_action: None,
                 style: None,
             },
         )
@@ -1211,6 +1213,7 @@ async fn e2e_portable_state_json_export_overlay_reload_and_ssrf_guard() {
                         font_override: None,
                         reason: Some("reviewer_a_edit".to_string()),
                         mark_verified: Some(true),
+                        verification_action: None,
                         style: Some(custom_style.clone()),
                     })
                     .unwrap(),

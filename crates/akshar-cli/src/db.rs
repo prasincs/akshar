@@ -1036,13 +1036,12 @@ impl Database {
         .map_err(Into::into)
     }
 
-    pub fn update_block(
-        &self,
+    fn update_block_in_tx(
+        tx: &rusqlite::Transaction<'_>,
         block_id: &str,
         req: &UpdateBlockRequest,
     ) -> Result<Option<BlockDto>> {
-        let conn = self.conn.lock().unwrap();
-        let existing: Option<(String, Option<String>, String)> = conn
+        let existing: Option<(String, Option<String>, String)> = tx
             .query_row(
                 "SELECT current_unicode_text, english_text, verification_state FROM blocks WHERE id = ?1",
                 params![block_id],
@@ -1054,15 +1053,19 @@ impl Database {
         };
 
         let new_en = req.english_text.clone().or(prev_en);
-        let new_state = if req.mark_verified.unwrap_or(false) {
-            VerificationState::VerifiedGold.as_str().to_string()
-        } else {
-            prev_state
+        let new_state = match req.resolved_verification_action() {
+            akshar_types::VerificationAction::MarkVerified => {
+                VerificationState::VerifiedGold.as_str().to_string()
+            }
+            akshar_types::VerificationAction::DemoteToUnverified => {
+                VerificationState::Unverified.as_str().to_string()
+            }
+            akshar_types::VerificationAction::Preserve => prev_state,
         };
 
         let rev_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             "INSERT INTO revisions (id, block_id, previous_text, new_text, font_override, reason, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -1079,7 +1082,7 @@ impl Database {
         if let Some(ref font_ov) = req.font_override
             && !font_ov.trim().is_empty()
         {
-            conn.execute(
+            tx.execute(
                 "UPDATE blocks
                  SET current_unicode_text = ?2, english_text = ?3, verification_state = ?4, font_name = ?5
                  WHERE id = ?1",
@@ -1092,7 +1095,7 @@ impl Database {
                 ],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE blocks
                  SET current_unicode_text = ?2, english_text = ?3, verification_state = ?4
                  WHERE id = ?1",
@@ -1102,15 +1105,15 @@ impl Database {
 
         if let Some(ref style) = req.style {
             let style_json = serde_json::to_string(style)?;
-            conn.execute(
+            tx.execute(
                 "UPDATE blocks SET style_json = ?2 WHERE id = ?1",
                 params![block_id, style_json],
             )?;
         }
 
-        sync_fts(&conn, block_id, &req.current_unicode_text, new_en.as_deref())?;
+        sync_fts(tx, block_id, &req.current_unicode_text, new_en.as_deref())?;
 
-        conn.query_row(
+        tx.query_row(
             "SELECT id, page_id, block_order, bbox_json, raw_text, font_name, font_fingerprint,
                     transcoded_text, vision_ocr_text, current_unicode_text, english_text,
                     confidence_score, verification_state, is_honeypot, style_json
@@ -1120,6 +1123,56 @@ impl Database {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn update_block(
+        &self,
+        block_id: &str,
+        req: &UpdateBlockRequest,
+    ) -> Result<Option<BlockDto>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let out = Self::update_block_in_tx(&tx, block_id, req)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Atomically update only `english_text` (and FTS index using the latest stored Nepali text),
+    /// preventing async translation calls from overwriting concurrent Nepali edits.
+    pub fn set_block_english_text(
+        &self,
+        block_id: &str,
+        english_text: &str,
+    ) -> Result<Option<BlockDto>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT current_unicode_text FROM blocks WHERE id = ?1",
+                params![block_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current_unicode) = existing else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE blocks SET english_text = ?2 WHERE id = ?1",
+            params![block_id, english_text],
+        )?;
+        sync_fts(&tx, block_id, &current_unicode, Some(english_text))?;
+        let dto = tx
+            .query_row(
+                "SELECT id, page_id, block_order, bbox_json, raw_text, font_name, font_fingerprint,
+                        transcoded_text, vision_ocr_text, current_unicode_text, english_text,
+                        confidence_score, verification_state, is_honeypot, style_json
+                 FROM blocks WHERE id = ?1",
+                params![block_id],
+                row_to_block_dto,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(dto)
     }
 
     pub fn list_revisions(&self, block_id: &str) -> Result<Vec<RevisionDto>> {
@@ -1145,29 +1198,33 @@ impl Database {
     }
 
     pub fn rollback_revision(&self, block_id: &str, rev_id: &str) -> Result<Option<BlockDto>> {
-        let target_text: Option<String> = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target_text: Option<String> = tx
+            .query_row(
                 "SELECT previous_text FROM revisions WHERE id = ?1 AND block_id = ?2",
                 params![rev_id, block_id],
                 |r| r.get(0),
             )
-            .optional()?
-        };
+            .optional()?;
         let Some(prev) = target_text else {
             return Ok(None);
         };
-        self.update_block(
+        let out = Self::update_block_in_tx(
+            &tx,
             block_id,
             &UpdateBlockRequest {
                 current_unicode_text: prev,
                 english_text: None,
                 font_override: None,
                 reason: Some(format!("rollback:{rev_id}")),
-                mark_verified: Some(false),
+                mark_verified: None,
+                verification_action: Some(akshar_types::VerificationAction::DemoteToUnverified),
                 style: None,
             },
-        )
+        )?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn search_blocks(
@@ -2084,6 +2141,7 @@ mod tests {
                 font_override: None,
                 reason: Some("test".to_string()),
                 mark_verified: Some(true),
+                verification_action: None,
                 style: None,
             },
         )
@@ -2370,5 +2428,108 @@ mod tests {
         let summary: DocumentSummary = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(summary.fonts, vec!["Preeti", "Kalimati"]);
         assert!(summary.font_provenance.is_empty());
+    }
+
+    #[test]
+    fn issue37_verification_action_rollback_demotes_and_translate_preserves_nepali() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("issue37.sqlite")).unwrap();
+        let page = akshar_pdf::ExtractedPage {
+            page_number: 1,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            extraction_mode: "native".to_string(),
+            font_audit: vec![],
+            raw_spans: vec![],
+            blocks: vec![akshar_pdf::ExtractedBlock {
+                block_order: 0,
+                bbox: akshar_types::BBox::clamped(0.1, 0.1, 0.8, 0.2),
+                raw_text: "g]kfn".to_string(),
+                font_name: "Preeti".to_string(),
+                font_fingerprint: "fp1".to_string(),
+                resolved_font: akshar_types::LegacyFont::Preeti,
+                resolution_tier: akshar_types::FontResolutionTier::FontNameMatch,
+                transcoded_text: "नेपाल".to_string(),
+                confidence: akshar_types::ConfidenceReport::perfect(),
+                style: akshar_types::BlockStyle::default(),
+            }],
+        };
+        let extracted = akshar_pdf::ExtractedDocument {
+            page_count: 1,
+            pages: vec![page],
+            bs_dates: vec![],
+        };
+        let summary = db
+            .insert_extracted_document("test.pdf", "sha", DomainTag::Private, false, "", &extracted)
+            .unwrap();
+        let blk_id = db.get_document_detail(&summary.id).unwrap().unwrap().pages[0].blocks[0]
+            .id
+            .clone();
+
+        // 1. Mark verified -> VerifiedGold
+        let verified = db
+            .update_block(
+                &blk_id,
+                &UpdateBlockRequest {
+                    current_unicode_text: "नेपाल सरकार".to_string(),
+                    english_text: None,
+                    font_override: None,
+                    reason: Some("verify".to_string()),
+                    mark_verified: None,
+                    verification_action: Some(akshar_types::VerificationAction::MarkVerified),
+                    style: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.verification_state, VerificationState::VerifiedGold);
+
+        // 2. Formatting/Save with Preserve (and legacy mark_verified: Some(false)) keeps VerifiedGold
+        let styled = db
+            .update_block(
+                &blk_id,
+                &UpdateBlockRequest {
+                    current_unicode_text: "नेपाल सरकार".to_string(),
+                    english_text: None,
+                    font_override: None,
+                    reason: Some("format".to_string()),
+                    mark_verified: Some(false),
+                    verification_action: None,
+                    style: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(styled.verification_state, VerificationState::VerifiedGold);
+
+        // 3. set_block_english_text does NOT overwrite concurrent Nepali edit
+        db.update_block(
+            &blk_id,
+            &UpdateBlockRequest {
+                current_unicode_text: "नेपाल सरकार संशोधित".to_string(),
+                english_text: None,
+                font_override: None,
+                reason: Some("concurrent_edit".to_string()),
+                mark_verified: None,
+                verification_action: Some(akshar_types::VerificationAction::Preserve),
+                style: None,
+            },
+        )
+        .unwrap();
+        let translated = db
+            .set_block_english_text(&blk_id, "Government of Nepal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated.current_unicode_text, "नेपाल सरकार संशोधित");
+        assert_eq!(translated.english_text.as_deref(), Some("Government of Nepal"));
+        assert_eq!(translated.verification_state, VerificationState::VerifiedGold);
+
+        // 4. rollback_revision demotes VerifiedGold -> Unverified atomically
+        let revs = db.list_revisions(&blk_id).unwrap();
+        let rolled = db
+            .rollback_revision(&blk_id, &revs[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rolled.verification_state, VerificationState::Unverified);
     }
 }
