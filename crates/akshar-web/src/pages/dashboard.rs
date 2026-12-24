@@ -650,7 +650,7 @@ pub fn DashboardPage(
                                 <div>
                                     <strong>"Public Corpus Mode Active"</strong>
                                     <div style="font-size: 0.86rem; color: var(--ink-muted);">
-                                        "Arbitrary public PDF uploads are disabled to protect citizen privacy. Open any public-domain document to browse or submit inline typo fixes."
+                                        "Arbitrary public file uploads are disabled to protect citizen privacy. Open any public-domain document to browse or submit inline typo fixes."
                                     </div>
                                 </div>
                             </div>
@@ -726,7 +726,7 @@ pub fn DashboardPage(
                                 <div class="row" style="justify-content: center; gap: 0.45rem;">
                                     <select
                                         class="select"
-                                        aria-label="Document domain for uploaded PDF"
+                                        aria-label="Document domain for uploaded PDF or image"
                                         style="width: auto; font-size: 0.84rem; padding: 0.42rem 0.6rem;"
                                         prop:value=move || upload_domain.get()
                                         on:change=move |ev| upload_domain.set(api::event_target_value(&ev))

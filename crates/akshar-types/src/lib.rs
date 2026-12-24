@@ -29,14 +29,18 @@ pub const BUILD_TARGET: &str = env!("AKSHAR_BUILD_TARGET");
 /// Detailed version string including target triple and profile.
 pub const BUILD_LONG_VERSION: &str = env!("AKSHAR_BUILD_LONG_VERSION");
 
-/// GitHub commit URL for the embedded build SHA when it is a clean hex commit hash.
-pub fn build_commit_url() -> Option<String> {
-    let sha = BUILD_GIT_SHA;
-    if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// GitHub commit URL for a commit SHA when it is a clean hex hash (7–64 hex chars).
+pub fn commit_url_for_sha(sha: &str) -> Option<String> {
+    if (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(format!("https://github.com/prasincs/akshar/commit/{sha}"))
     } else {
         None
     }
+}
+
+/// GitHub commit URL for the embedded build SHA when it is a clean hex commit hash.
+pub fn build_commit_url() -> Option<String> {
+    commit_url_for_sha(BUILD_GIT_SHA)
 }
 
 /// Encoding provenance of a PDF font — whether its glyphs were stored as native Unicode,
@@ -1976,10 +1980,28 @@ mod tests {
         assert!(!BUILD_TARGET.is_empty());
         assert!(BUILD_LONG_VERSION.contains(BUILD_VERSION));
         assert!(BUILD_LONG_VERSION.contains(BUILD_TARGET));
-        if BUILD_GIT_SHA.bytes().all(|b| b.is_ascii_hexdigit()) && BUILD_GIT_SHA.len() >= 7 {
+        if (7..=64).contains(&BUILD_GIT_SHA.len())
+            && BUILD_GIT_SHA.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             assert!(build_commit_url().is_some());
         } else {
             assert!(build_commit_url().is_none());
         }
+
+        // Deterministic validation cases for commit_url_for_sha
+        assert_eq!(
+            commit_url_for_sha("3a529a6").as_deref(),
+            Some("https://github.com/prasincs/akshar/commit/3a529a6")
+        );
+        assert_eq!(
+            commit_url_for_sha("3a529a6275ab").as_deref(),
+            Some("https://github.com/prasincs/akshar/commit/3a529a6275ab")
+        );
+        assert!(commit_url_for_sha("3a529a6-dirty").is_none());
+        assert!(commit_url_for_sha("unknown").is_none());
+        assert!(commit_url_for_sha("3a529a").is_none());
+        assert!(commit_url_for_sha(&"a".repeat(65)).is_none());
+        assert!(commit_url_for_sha("javascript:alert(1)").is_none());
+        assert!(commit_url_for_sha("3a529a6/../../evil").is_none());
     }
 }

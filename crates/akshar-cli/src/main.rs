@@ -42,12 +42,12 @@ enum Commands {
     },
     /// Headless batch PDF & image converter for pipelines and CI
     Convert {
-        /// Input PDF file path
+        /// Input PDF or JPG/PNG image file path
         input: PathBuf,
         /// Output file path (prints to stdout for text formats if omitted)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
-        /// Output format: md, txt, json, pdf, bilingual-pdf
+        /// Output format: md, txt, json, pdf
         #[arg(long, value_enum, default_value_t = ConvertFormat::Md)]
         format: ConvertFormat,
     },
@@ -150,8 +150,38 @@ async fn main() -> Result<()> {
             output,
             format,
         } => {
-            let pdf_bytes = fs::read(&input)
+            let raw_bytes = fs::read(&input)
                 .with_context(|| format!("failed to read {}", input.display()))?;
+            let is_image_input = akshar_pdf::is_supported_image_bytes(&raw_bytes);
+            let pdf_bytes = if is_image_input {
+                let (wrapped, _crop) = akshar_pdf::image_to_single_page_pdf(
+                    &raw_bytes,
+                    Some(akshar_types::AutoCropMode::Sheet),
+                    None,
+                    0,
+                )
+                .with_context(|| format!("failed to auto-crop image {}", input.display()))?;
+                wrapped
+            } else {
+                raw_bytes
+            };
+
+            if is_image_input && matches!(format, ConvertFormat::Pdf) {
+                let Some(out_path) = output else {
+                    bail!("--output <path.pdf> is required when --format pdf");
+                };
+                fs::write(&out_path, &pdf_bytes)?;
+                println!("Wrote auto-cropped archival PDF to {}", out_path.display());
+                return Ok(());
+            }
+
+            if is_image_input {
+                eprintln!(
+                    "[note] {} is a raster image without an embedded text layer; OCR is not bundled in `akshar convert`. Use `--format pdf` for archival PDF wrapping, or run OCR via `containers/tesseract-ocr` / Vision OCR.",
+                    input.display()
+                );
+            }
+
             let extracted = extract_document_from_bytes(&pdf_bytes, None)?;
             let title = input
                 .file_name()

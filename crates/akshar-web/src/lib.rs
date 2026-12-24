@@ -110,7 +110,7 @@ pub fn App() -> impl IntoView {
     webmcp::init_bridge();
     webmcp::register_sync_tool(
         "akshar_get_app_state",
-        "Inspect current akshar UI route, server config, settings modal visibility, and toast state.",
+        "Inspect current akshar UI route, build/server version metadata, server config, settings modal visibility, and toast state.",
         json!({ "type": "object", "properties": {} }),
         move |_| {
             let cfg = app_config.get_untracked();
@@ -660,14 +660,26 @@ pub fn App() -> impl IntoView {
 
             <footer class="app-footer" data-testid="app-footer">
                 <div class="container app-footer-inner">
-                    <span>
+                    <span class="footer-copy">
                         <strong>"अक्षर akshar"</strong>
                         " — 100% Pure-Rust Nepali PDF and image converter (Preeti, Kantipur, Himali, Sagarmatha, Kanchan TTF PDFs & archival JPG/PNG scans → Unicode Devanagari). Runs privately in your browser via WebAssembly."
                     </span>
                     <div class="footer-meta">
                         {move || {
                             let server_ver = app_config.get().version;
-                            let tooltip = if !api::IS_STATIC_WASM && server_ver != akshar_types::BUILD_VERSION {
+                            let has_skew = !api::IS_STATIC_WASM
+                                && server_ver != akshar_types::BUILD_VERSION;
+                            let server_short = server_ver
+                                .split('+')
+                                .next()
+                                .unwrap_or(server_ver.as_str())
+                                .trim_start_matches('v');
+                            let visible_label = if has_skew {
+                                format!("{} · server v{server_short}", akshar_types::BUILD_DISPLAY)
+                            } else {
+                                akshar_types::BUILD_DISPLAY.to_string()
+                            };
+                            let tooltip = if has_skew {
                                 format!(
                                     "UI build: {} · Server: {server_ver}",
                                     akshar_types::BUILD_LONG_VERSION
@@ -676,6 +688,7 @@ pub fn App() -> impl IntoView {
                                 format!("Build: {}", akshar_types::BUILD_LONG_VERSION)
                             };
                             if let Some(url) = akshar_types::build_commit_url() {
+                                let aria = format!("{visible_label} — view commit on GitHub");
                                 view! {
                                     <a
                                         href=url
@@ -683,9 +696,10 @@ pub fn App() -> impl IntoView {
                                         rel="noopener noreferrer"
                                         class="footer-build-badge"
                                         data-testid="app-build-version"
+                                        aria-label=aria
                                         title=tooltip
                                     >
-                                        {akshar_types::BUILD_DISPLAY}
+                                        {visible_label}
                                     </a>
                                 }.into_any()
                             } else {
@@ -695,7 +709,7 @@ pub fn App() -> impl IntoView {
                                         data-testid="app-build-version"
                                         title=tooltip
                                     >
-                                        {akshar_types::BUILD_DISPLAY}
+                                        {visible_label}
                                     </span>
                                 }.into_any()
                             }

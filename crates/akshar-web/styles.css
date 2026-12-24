@@ -1502,10 +1502,16 @@ table.doc-table th {
   padding-bottom: 1.1rem;
 }
 
+.footer-copy {
+  flex: 1 1 520px;
+  min-width: 260px;
+}
+
 .footer-meta {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 0.65rem;
 }
 
@@ -1521,7 +1527,8 @@ table.doc-table th {
   white-space: nowrap;
 }
 
-a.footer-build-badge:hover {
+a.footer-build-badge:hover,
+a.footer-build-badge:focus-visible {
   color: var(--ink);
   border-color: var(--border-strong);
   text-decoration: none;
