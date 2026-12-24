@@ -586,3 +586,267 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(boundary_tax.dominant_kind, Some(AksharaErrorKind::WhitespaceSplit));
     assert_taxonomy_invariant(&boundary_tax);
 }
+
+#[test]
+fn chunked_osa_repeated_word_and_drift_regression() {
+    // Regression reported from PR #65: repeated `" नेपाल"` across the 512-char chunk boundary
+    // must align to the nearest matching anchor (2 edits), not cross-align (82 edits).
+    let a = format!("क{} नेपाल {} नेपाल {}ख", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let b = format!("म{} नेपाल {} नेपाल {}भ", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let tax = classify_akshara_errors(&a, &b);
+    assert_eq!(tax.total_edits, 2, "expected 2 edits, got {tax:?}");
+    assert_eq!(tax.consonant_vowel, 2);
+    assert_taxonomy_invariant(&tax);
+
+    // Same repeated word with identical 32+ char context on both sides still picks nearest anchor.
+    let dup_ctx_a = format!(
+        "क{} नेपाल {} नेपाल {}ख",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "ग".repeat(33)
+    );
+    let dup_ctx_b = format!(
+        "म{} नेपाल {} नेपाल {}भ",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "ग".repeat(33)
+    );
+    let dup_tax = classify_akshara_errors(&dup_ctx_a, &dup_ctx_b);
+    assert_eq!(dup_tax.total_edits, 2, "expected 2 edits, got {dup_tax:?}");
+    assert_taxonomy_invariant(&dup_tax);
+
+    // Deleted second occurrence of repeated word across the boundary must align first-to-first (0 drift).
+    let del_occ_a = format!("क{} नेपाल {} नेपाल {}ख", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let del_occ_b = format!("म{} नेपाल {} {}भ", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let del_occ_tax = classify_akshara_errors(&del_occ_a, &del_occ_b);
+    // 2 subs (`क`->`म`, `ख`->`भ`) + 6 deleted chars (`" नेपाल"`) = 8 edits
+    assert_eq!(
+        del_occ_tax.total_edits, 8,
+        "expected 8 edits when deleting repeated word, got {del_occ_tax:?}"
+    );
+    assert_taxonomy_invariant(&del_occ_tax);
+
+    // Genuine insertion drift (+30 chars inserted before repeated words spanning 512-char boundary).
+    let ins_drift_a = format!("क{} नेपाल {} नेपाल {}ख", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let ins_drift_b = format!(
+        "म{}{} नेपाल {} नेपाल {}भ",
+        "ज".repeat(30),
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(100)
+    );
+    let ins_drift_tax = classify_akshara_errors(&ins_drift_a, &ins_drift_b);
+    assert_eq!(
+        ins_drift_tax.total_edits, 32,
+        "expected 32 edits (30 ins + 2 sub), got {ins_drift_tax:?}"
+    );
+    assert_taxonomy_invariant(&ins_drift_tax);
+
+    // Genuine deletion drift (-30 chars deleted before repeated words spanning 512-char boundary).
+    let del_drift_a = format!(
+        "क{}{} नेपाल {} नेपाल {}ख",
+        "ज".repeat(30),
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(100)
+    );
+    let del_drift_b = format!("म{} नेपाल {} नेपाल {}भ", "त".repeat(469), "ग".repeat(33), "प".repeat(100));
+    let del_drift_tax = classify_akshara_errors(&del_drift_a, &del_drift_b);
+    assert_eq!(
+        del_drift_tax.total_edits, 32,
+        "expected 32 edits (30 del + 2 sub), got {del_drift_tax:?}"
+    );
+    assert_taxonomy_invariant(&del_drift_tax);
+
+    // Zero-net-drift (+20 ins before boundary, -20 del after boundary): tie in drift must
+    // break on longer local context match (`ext`), keeping repeated words aligned.
+    let zero_net_a = format!(
+        "क{} नेपाल {} नेपाल {}{}ख",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(80),
+        "ज".repeat(20),
+    );
+    let zero_net_b = format!(
+        "म{}{} नेपाल {} नेपाल {}भ",
+        "ज".repeat(20),
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(80),
+    );
+    let zero_net_tax = classify_akshara_errors(&zero_net_a, &zero_net_b);
+    assert_eq!(
+        zero_net_tax.total_edits, 42,
+        "expected 42 edits (20 ins + 20 del + 2 sub), got {zero_net_tax:?}"
+    );
+    assert_taxonomy_invariant(&zero_net_tax);
+
+    // Single typo right after the second identical repeated word must not jump back to the
+    // clean first copy (nearest drift=0 beats longer match at drift=40).
+    let typo_a = format!(
+        "क{} नेपाल {} नेपाल {}ख",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "ग".repeat(33)
+    );
+    let typo_b = format!(
+        "म{} नेपाल {} नेपाल {}ध{}भ",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "ग".repeat(3),
+        "ग".repeat(29)
+    );
+    let typo_tax = classify_akshara_errors(&typo_a, &typo_b);
+    assert_eq!(
+        typo_tax.total_edits, 3,
+        "expected 3 edits (क->म, ग->ध, ख->भ), got {typo_tax:?}"
+    );
+    assert_taxonomy_invariant(&typo_tax);
+}
+
+#[test]
+fn patience_hirschberg_and_taxonomy_carbon_regressions() {
+    use akshar_pdf::semantic_text_similarity;
+
+    // [C1] Cascading multi-chunk drift > 48 chars (60-char header insertion on ~2,000-char page
+    // with recurring legal phrases every ~60 chars).
+    let clauses: String = (0..30)
+        .map(|i| format!("दफा {i} नेपाल सरकार को निर्णय रहेको छ। "))
+        .collect();
+    let c1_a = format!("क {clauses} ख");
+    let c1_b = format!("म {} {clauses} भ", "ज".repeat(60));
+    let c1_tax = classify_akshara_errors(&c1_a, &c1_b);
+    // 60 ins + 1 space + 2 sub = 63 edits (must NOT cascade to 400+ phantom edits)
+    assert_eq!(c1_tax.total_edits, 63, "C1 cascading drift: {c1_tax:?}");
+    assert_taxonomy_invariant(&c1_tax);
+
+    // [C2] Pure +30 insertion drift on a ~1,600-char page with unique tail words.
+    let glyphs = [
+        'क', 'ख', 'ग', 'घ', 'ङ', 'च', 'छ', 'ज', 'झ', 'ञ', 'ट', 'ठ', 'ड', 'ढ', 'ण',
+    ];
+    let mut unique_tail = String::new();
+    for c1 in glyphs {
+        for c2 in glyphs {
+            unique_tail.push_str(&format!(" {c1}{c2}तप"));
+        }
+    }
+    let c2_a = format!("क{} नेपाल {} नेपाल {}ख", "त".repeat(440), "ग".repeat(23), unique_tail);
+    let c2_b = format!(
+        "म{}{} नेपाल {} नेपाल {}भ",
+        "ज".repeat(30),
+        "त".repeat(440),
+        "ग".repeat(23),
+        unique_tail
+    );
+    let c2_tax = classify_akshara_errors(&c2_a, &c2_b);
+    assert_eq!(c2_tax.total_edits, 32, "C2 +30 drift on 1.6k page: {c2_tax:?}");
+    assert_taxonomy_invariant(&c2_tax);
+
+    // [C3] Local zero-net-drift N=21 > spacing/2=20.
+    let c3_a = format!(
+        "क{} नेपाल {} नेपाल {}{}ख",
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(80),
+        "ज".repeat(21)
+    );
+    let c3_b = format!(
+        "म{}{} नेपाल {} नेपाल {}भ",
+        "ज".repeat(21),
+        "त".repeat(469),
+        "ग".repeat(33),
+        "प".repeat(80)
+    );
+    let c3_tax = classify_akshara_errors(&c3_a, &c3_b);
+    assert_eq!(c3_tax.total_edits, 44, "C3 zero-net-drift N=21: {c3_tax:?}");
+    assert_taxonomy_invariant(&c3_tax);
+
+    // [C4] Equal-length zero-drift strings with typo inside repeated anchor near 384-char boundary.
+    let c4_a = format!(
+        "क{} नेपाल-{} नेपाल-{}{}ख",
+        "त".repeat(369),
+        "ग".repeat(33),
+        "त".repeat(102),
+        "प".repeat(100)
+    );
+    let c4_b = format!(
+        "म{} नेपाल-{} मेपाल-{}{}भ",
+        "त".repeat(369),
+        "ग".repeat(33),
+        "त".repeat(102),
+        "प".repeat(100)
+    );
+    let c4_sim = semantic_text_similarity(&c4_a, &c4_b);
+    assert_eq!(c4_sim.error_taxonomy.total_edits, 3, "C4: {c4_sim:?}");
+    assert!(c4_sim.char_similarity > 0.99, "C4 char_sim: {c4_sim:?}");
+    assert_taxonomy_invariant(&c4_sim.error_taxonomy);
+
+    // [H1] Issue-#5 fused-space text > 512 chars with variable word lengths must report
+    // ZERO fake ConsonantVowel/MatraOrder errors.
+    let h1_a = format!(
+        "{} {}",
+        "यो ऐन को दफा १ र २ मा ".repeat(18),
+        "उत्प्रेषणयुक्त परमादेश कार्यान्वयन ".repeat(14),
+    );
+    let h1_b: String = h1_a.chars().filter(|c| !c.is_whitespace()).collect();
+    let h1_sim = semantic_text_similarity(&h1_a, &h1_b);
+    assert_eq!(h1_sim.error_taxonomy.consonant_vowel, 0, "H1: {:?}", h1_sim.error_taxonomy);
+    assert_eq!(h1_sim.error_taxonomy.matra_order, 0, "H1: {:?}", h1_sim.error_taxonomy);
+    assert_eq!(h1_sim.error_taxonomy.dominant_kind, Some(AksharaErrorKind::WhitespaceSplit));
+    assert!(h1_sim.spaceless_char_similarity > 0.999);
+    assert_taxonomy_invariant(&h1_sim.error_taxonomy);
+
+    // [H2] Asymmetric truncation (m = 1200+, n = ~80) must NOT smear English into Devanagari.
+    let h2_prefix = "Writ No. 079-WO-1024 Core Capital ";
+    let h2_a = format!("क {h2_prefix} {} ख", "नेपाल सरकार को ऐन नियम ".repeat(55));
+    let h2_b = format!("म {h2_prefix} भ");
+    let h2_tax = classify_akshara_errors(&h2_a, &h2_b);
+    assert_eq!(h2_tax.latin_mistranscode, 0, "H2: {h2_tax:?}");
+    assert_eq!(h2_tax.digit_script, 0, "H2: {h2_tax:?}");
+    assert_taxonomy_invariant(&h2_tax);
+
+    // [H5] Canonical NFC decomposition of excluded nukta code points + Narrow NBSP + Soft Hyphen.
+    let nukta_sim = semantic_text_similarity("\u{095C}", "\u{0921}\u{093C}");
+    assert_eq!(nukta_sim.char_similarity, 1.0, "H5 nukta: {nukta_sim:?}");
+    assert_eq!(nukta_sim.error_taxonomy.total_edits, 0);
+    let nnbsp_sim = semantic_text_similarity("नेपाल सरकार", "नेपाल\u{202F}सर\u{00AD}कार\u{2060}");
+    assert_eq!(nnbsp_sim.char_similarity, 1.0, "H5 ws/soft-hyphen: {nnbsp_sim:?}");
+    assert_eq!(nnbsp_sim.error_taxonomy.total_edits, 0);
+
+    // [M1] Adjacent fused space must not swallow Latin or Digit substitutions.
+    let m1_latin = classify_akshara_errors("क को", "gको");
+    assert_eq!(m1_latin.whitespace_split, 1, "M1 latin: {m1_latin:?}");
+    assert_eq!(m1_latin.latin_mistranscode, 1, "M1 latin: {m1_latin:?}");
+    assert_eq!(m1_latin.consonant_vowel, 0, "M1 latin: {m1_latin:?}");
+    let m1_digit = classify_akshara_errors("क को", "5को");
+    assert_eq!(m1_digit.whitespace_split, 1, "M1 digit: {m1_digit:?}");
+    assert_eq!(m1_digit.digit_script, 1, "M1 digit: {m1_digit:?}");
+
+    // [M2] Shared punctuation (`:` vs visarga `ः`) must not be flagged as LatinMistranscode,
+    // and distant English truncation on a bilingual page must not be flagged as LatinMistranscode.
+    let m2_visarga = classify_akshara_errors("विषयः", "विषय:");
+    assert_eq!(m2_visarga.latin_mistranscode, 0, "M2 visarga: {m2_visarga:?}");
+    assert_eq!(m2_visarga.nukta_bindu, 1, "M2 visarga: {m2_visarga:?}");
+    let m2_bilingual = classify_akshara_errors(
+        "नेपाल सरकार — Government of Nepal",
+        "नेपाल सरकार — Government",
+    );
+    assert_eq!(m2_bilingual.latin_mistranscode, 0, "M2 bilingual: {m2_bilingual:?}");
+
+    // [M3] Eyelash-ra (`र्‍यो` vs `र्यो`) and nukta consonant reph migration (`कर्ज़` vs `कज़र्`).
+    let m3_eyelash = classify_akshara_errors("गर्\u{200D}यो", "गर्यो");
+    assert_eq!(m3_eyelash.reph_r, 1, "M3 eyelash-ra: {m3_eyelash:?}");
+    assert_eq!(m3_eyelash.conjunct_halant, 0, "M3 eyelash-ra: {m3_eyelash:?}");
+    let m3_nukta_reph = classify_akshara_errors("कर्ज़", "कज़र्");
+    assert!(m3_nukta_reph.reph_r >= 2, "M3 nukta reph: {m3_nukta_reph:?}");
+
+    // [M4] Mixed-digit line still flags digit_script_mismatch, and structural Devanagari beats
+    // WhitespaceSplit on a 1-1 dominant_kind tie.
+    let m4_digits = semantic_text_similarity("दफा १ उपदफा २०८२", "दफा १ उपदफा 2082");
+    assert!(m4_digits.digit_script_mismatch, "M4 mixed digits: {m4_digits:?}");
+    assert_eq!(m4_digits.error_taxonomy.digit_script, 4);
+    let m4_tie = classify_akshara_errors("भक्तपुर नेपाल", "भकतपुरनेपाल");
+    assert_eq!(m4_tie.conjunct_halant, 1, "M4 tie: {m4_tie:?}");
+    assert_eq!(m4_tie.whitespace_split, 1, "M4 tie: {m4_tie:?}");
+    assert_eq!(m4_tie.dominant_kind, Some(AksharaErrorKind::ConjunctHalant), "M4 tie: {m4_tie:?}");
+}
