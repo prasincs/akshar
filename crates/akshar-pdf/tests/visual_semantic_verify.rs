@@ -1,7 +1,8 @@
 use akshar_pdf::{
-    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
-    VisualVerifyConfig, compare_block_visual_against_text, export_unicode_pdf,
-    extract_document_from_bytes, semantic_text_similarity, verify_document_visually,
+    AksharaErrorKind, AksharaErrorTaxonomy, EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode,
+    VisualReportStatus, VisualVerdict, VisualVerifyConfig, classify_akshara_errors,
+    compare_block_visual_against_text, export_unicode_pdf, extract_document_from_bytes,
+    semantic_text_similarity, verify_document_visually,
 };
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use std::path::PathBuf;
@@ -379,4 +380,209 @@ fn visual_verify_rejects_out_of_range_pages_and_marks_blank_pdf_not_evaluated() 
     assert_eq!(blank_report.pages.len(), 1);
     assert_eq!(blank_report.pages[0].status, VisualReportStatus::NotEvaluated);
     assert_eq!(blank_report.pages[0].mean_visual_score, None);
+}
+
+fn assert_taxonomy_invariant(tax: &AksharaErrorTaxonomy) {
+    let sum: usize = tax.as_ordered_pairs().into_iter().map(|(_, c)| c).sum();
+    assert_eq!(sum, tax.total_edits, "bucket sum must equal total_edits: {tax:?}");
+    if tax.total_edits == 0 {
+        assert_eq!(tax.dominant_kind, None);
+    } else {
+        assert!(tax.dominant_kind.is_some());
+    }
+}
+
+#[test]
+fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
+    // 1. Clean identical text
+    let clean = classify_akshara_errors("नेपाल सरकार २०८२", "नेपाल सरकार २०८२");
+    assert_eq!(clean.total_edits, 0);
+    assert_eq!(clean.dominant_kind, None);
+    assert_taxonomy_invariant(&clean);
+
+    // 2. Whitespace fusion / split
+    let ws = classify_akshara_errors("उपाध्यक्ष विष्णु पौडेलसहित पार्टी", "उपाध्यक्षविष्णुपौडेलसहितपार्टी");
+    assert_eq!(ws.dominant_kind, Some(AksharaErrorKind::WhitespaceSplit));
+    assert!(ws.whitespace_split >= 3);
+    assert_taxonomy_invariant(&ws);
+
+    // 3. Matra substitution (ि vs ी)
+    let matra = classify_akshara_errors("दिन", "दीन");
+    assert_eq!(matra.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert_eq!(matra.matra_order, 1);
+    assert_taxonomy_invariant(&matra);
+
+    // 4. Conjunct / halant drop (क्त -> कत)
+    let conj = classify_akshara_errors("भक्तपुर", "भकतपुर");
+    assert_eq!(conj.dominant_kind, Some(AksharaErrorKind::ConjunctHalant));
+    assert_eq!(conj.conjunct_halant, 1);
+    assert_taxonomy_invariant(&conj);
+
+    // 5. Reph / subscript ra drop, migration & transposition (कार्य -> काय, क्रम -> कम, कार्य -> कायर्, र् -> ्र)
+    let reph = classify_akshara_errors("कार्य", "काय");
+    assert_eq!(reph.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert!(reph.reph_r >= 2);
+    assert_taxonomy_invariant(&reph);
+
+    let sub_ra = classify_akshara_errors("क्रम", "कम");
+    assert_eq!(sub_ra.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert_eq!(sub_ra.reph_r, 2);
+    assert_taxonomy_invariant(&sub_ra);
+
+    let reph_move = classify_akshara_errors("कार्य", "कायर्");
+    assert_eq!(reph_move.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert_eq!(reph_move.reph_r, 2);
+    assert_eq!(reph_move.consonant_vowel, 0);
+    assert_taxonomy_invariant(&reph_move);
+
+    let reph_trans = classify_akshara_errors("र्", "्र");
+    assert_eq!(reph_trans.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert_eq!(reph_trans.transpositions, 1);
+    assert_taxonomy_invariant(&reph_trans);
+
+    // Halant-free 'र' transpositions must NOT be misclassified as RephR
+    let ri_trans = classify_akshara_errors("रि", "िर");
+    assert_eq!(ri_trans.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert_eq!(ri_trans.reph_r, 0);
+    assert_taxonomy_invariant(&ri_trans);
+
+    let kara_trans = classify_akshara_errors("कर", "रक");
+    assert_eq!(kara_trans.dominant_kind, Some(AksharaErrorKind::ConsonantVowel));
+    assert_eq!(kara_trans.reph_r, 0);
+    assert_taxonomy_invariant(&kara_trans);
+
+    // 6. Nukta / anusvara / visarga (दुःख -> दुख, संसार -> ससार)
+    let nukta = classify_akshara_errors("दुःख संसार", "दुख ससार");
+    assert_eq!(nukta.dominant_kind, Some(AksharaErrorKind::NuktaBindu));
+    assert_eq!(nukta.nukta_bindu, 2);
+    assert_taxonomy_invariant(&nukta);
+
+    // 7. Digit script mismatch (२०८२ -> 2082)
+    let digits = classify_akshara_errors("२०८२", "2082");
+    assert_eq!(digits.dominant_kind, Some(AksharaErrorKind::DigitScript));
+    assert_eq!(digits.digit_script, 4);
+    assert_taxonomy_invariant(&digits);
+
+    // 8. Latin mistranscode (English-as-Preeti style; unmatched ASCII letter in Devanagari context)
+    let latin = classify_akshara_errors("Nepal", "लभउब");
+    assert_eq!(latin.dominant_kind, Some(AksharaErrorKind::LatinMistranscode));
+    assert_eq!(latin.latin_mistranscode, 5);
+    assert_taxonomy_invariant(&latin);
+
+    // Devanagari abbreviation sign '॰' (U+0970) vs ASCII '.' is PunctuationOther, not LatinMistranscode
+    let abbr = classify_akshara_errors("दफा नं॰ ५", "दफा नं. ५");
+    assert_eq!(abbr.dominant_kind, Some(AksharaErrorKind::PunctuationOther));
+    assert_eq!(abbr.latin_mistranscode, 0);
+    assert_taxonomy_invariant(&abbr);
+
+    // Tie-breaking prioritizes structural Devanagari buckets over PunctuationOther
+    let tied = classify_akshara_errors("दिन?", "दीन!");
+    assert_eq!(tied.matra_order, 1);
+    assert_eq!(tied.punctuation_other, 1);
+    assert_eq!(tied.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert_taxonomy_invariant(&tied);
+
+    // 9. Core consonant mismatch
+    let cons = classify_akshara_errors("कमल", "गगल");
+    assert_eq!(cons.dominant_kind, Some(AksharaErrorKind::ConsonantVowel));
+    assert_eq!(cons.consonant_vowel, 2);
+    assert_taxonomy_invariant(&cons);
+
+    // 10. SemanticTextSimilarity wires taxonomy seamlessly & supports legacy serde without field
+    let sim = semantic_text_similarity("दिन", "दीन");
+    assert_eq!(sim.error_taxonomy, matra);
+    let legacy_json = r#"{
+        "char_similarity": 1.0,
+        "word_similarity": 1.0,
+        "spaceless_char_similarity": 1.0,
+        "semantic_score": 1.0,
+        "missing_space_suspected": false,
+        "digit_script_mismatch": false
+    }"#;
+    let decoded: akshar_pdf::SemanticTextSimilarity =
+        serde_json::from_str(legacy_json).expect("legacy SemanticTextSimilarity JSON decodes");
+    assert_eq!(decoded.error_taxonomy, AksharaErrorTaxonomy::default());
+
+    // 11. Merge additivity
+    let mut merged = AksharaErrorTaxonomy::default();
+    merged.merge(&matra);
+    merged.merge(&conj);
+    merged.merge(&digits);
+    assert_eq!(merged.total_edits, 6);
+    assert_eq!(merged.dominant_kind, Some(AksharaErrorKind::DigitScript));
+    assert_taxonomy_invariant(&merged);
+
+    // 12. >512-char chunked OSA preserves reorderings, 1× substitutions, and RephR
+    let long_a = "नेपाल सरकार ".repeat(60);
+    let long_b = format!("{long_a} २०८२");
+    let big = classify_akshara_errors(&long_a, &long_b);
+    assert_eq!(big.digit_script, 4);
+    assert_taxonomy_invariant(&big);
+
+    let scrambled_b = "नपाले सरकार ".repeat(60);
+    let big_scramble = classify_akshara_errors(&long_a, &scrambled_b);
+    assert_eq!(big_scramble.dominant_kind, Some(AksharaErrorKind::MatraOrder));
+    assert!(big_scramble.matra_order >= 60);
+    assert_taxonomy_invariant(&big_scramble);
+
+    let long_sub_a = format!("{long_a}२०८२");
+    let long_sub_b = format!("{long_a}2082");
+    let big_sub = classify_akshara_errors(&long_sub_a, &long_sub_b);
+    assert_eq!(big_sub.digit_script, 4, "must count 1x substitutions, not 2x");
+    assert_eq!(big_sub.total_edits, 4);
+    assert_taxonomy_invariant(&big_sub);
+
+    let long_reph_a = "कार्य प्रगति ".repeat(55);
+    let long_reph_b = "कायर् प्रगति ".repeat(55);
+    let big_reph = classify_akshara_errors(&long_reph_a, &long_reph_b);
+    assert_eq!(big_reph.dominant_kind, Some(AksharaErrorKind::RephR));
+    assert!(big_reph.reph_r >= 55);
+    assert_taxonomy_invariant(&big_reph);
+
+    // Regression tests from Carbon re-audit:
+    // (a) No false-positive RephR on unrelated same-side consonant Del+Ins across two words
+    let no_fp_reph = classify_akshara_errors("धर्म शर्म", "धर् शर्मम");
+    assert_eq!(no_fp_reph.reph_r, 0, "unrelated Del+Ins must not trigger RephR");
+    assert_eq!(no_fp_reph.consonant_vowel, 2);
+    assert_taxonomy_invariant(&no_fp_reph);
+
+    // (b) Drift-invariant RephR detection even after >= 3 fused spaces earlier in the string
+    let drifted_reph = classify_akshara_errors(
+        "उपाध्यक्ष विष्णु पौडेल सहित कार्य",
+        "उपाध्यक्षविष्णुपौडेलसहित कायर्",
+    );
+    assert_eq!(drifted_reph.reph_r, 2);
+    assert_eq!(drifted_reph.whitespace_split, 3);
+    assert_taxonomy_invariant(&drifted_reph);
+
+    // (c) No slice panic when rem_a / rem_b < 0.25 with whitespace only in an earlier chunk
+    let asym_a = format!("नेपाल {}", "क".repeat(94));
+    let asym_b = "ख ".repeat(1000);
+    let asym_tax = classify_akshara_errors(&asym_a, &asym_b);
+    assert_taxonomy_invariant(&asym_tax);
+
+    // (d) Single edit near 512-char boundary stays localized (no 221-edit desync)
+    let long_boundary_a: Vec<char> = format!(
+        "{} {} {} {}",
+        "क".repeat(400),
+        "ख".repeat(108),
+        "ग".repeat(100),
+        "घ".repeat(100)
+    )
+    .chars()
+    .collect();
+    let mut long_boundary_b = long_boundary_a.clone();
+    let pos = long_boundary_a
+        .iter()
+        .enumerate()
+        .skip(490)
+        .find_map(|(idx, &c)| (c == ' ').then_some(idx))
+        .expect("space near boundary");
+    long_boundary_b[pos] = 'क';
+    let boundary_str_a: String = long_boundary_a.iter().collect();
+    let boundary_str_b: String = long_boundary_b.iter().collect();
+    let boundary_tax = classify_akshara_errors(&boundary_str_a, &boundary_str_b);
+    assert_eq!(boundary_tax.total_edits, 1);
+    assert_eq!(boundary_tax.dominant_kind, Some(AksharaErrorKind::WhitespaceSplit));
+    assert_taxonomy_invariant(&boundary_tax);
 }
