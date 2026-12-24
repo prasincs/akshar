@@ -146,6 +146,142 @@ pub struct DocumentVisualReport {
     pub pages: Vec<PageVisualReport>,
 }
 
+/// Devanagari akshara-level structural error categories (inspired by `arXiv:2606.29213`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AksharaErrorKind {
+    /// Missing, fused, or spurious inserted whitespace (`थियो ।` vs `थियो।`, Typst word splits).
+    WhitespaceSplit,
+    /// Dependent vowel sign (*matra*) dropped, inserted, substituted, or reordered (`दिन` vs `दीन`).
+    MatraOrder,
+    /// Virama/halant (`्`, `U+094D`), ZWJ/ZWNJ, or conjunct join/break mismatch (`क्त` vs `कत`).
+    ConjunctHalant,
+    /// *Reph* (`र्`) or subscript/eyelash *ra* (`्र`) drop, substitution, or reordering (`कार्य` vs `काय`).
+    RephR,
+    /// Nukta (`़`, `U+0958..=U+095F`), chandrabindu (`ँ`), anusvara (`ं`), or visarga (`ः`).
+    NuktaBindu,
+    /// Devanagari (`०-९`) vs ASCII (`0-9`) digit mismatch or numeric error.
+    DigitScript,
+    /// Cross-script Devanagari ↔ ASCII Latin substitution (e.g. English-as-Preeti or untranscoded ASCII).
+    LatinMistranscode,
+    /// Core Devanagari consonant or independent vowel error.
+    ConsonantVowel,
+    /// Danda (`।`/`॥`), quotes, dashes, or other punctuation/symbol mismatch.
+    PunctuationOther,
+}
+
+impl AksharaErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WhitespaceSplit => "whitespace_split",
+            Self::MatraOrder => "matra_order",
+            Self::ConjunctHalant => "conjunct_halant",
+            Self::RephR => "reph_r",
+            Self::NuktaBindu => "nukta_bindu",
+            Self::DigitScript => "digit_script",
+            Self::LatinMistranscode => "latin_mistranscode",
+            Self::ConsonantVowel => "consonant_vowel",
+            Self::PunctuationOther => "punctuation_other",
+        }
+    }
+}
+
+/// Akshara-level error breakdown over normalized character edits.
+///
+/// Invariant: the sum of all 9 category counts always equals `total_edits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AksharaErrorTaxonomy {
+    pub total_edits: usize,
+    pub whitespace_split: usize,
+    pub matra_order: usize,
+    pub conjunct_halant: usize,
+    pub reph_r: usize,
+    pub nukta_bindu: usize,
+    pub digit_script: usize,
+    pub latin_mistranscode: usize,
+    pub consonant_vowel: usize,
+    pub punctuation_other: usize,
+    /// Number of adjacent character transpositions detected during alignment.
+    pub transpositions: usize,
+    /// Highest-count error category (`None` when `total_edits == 0`).
+    pub dominant_kind: Option<AksharaErrorKind>,
+}
+
+impl AksharaErrorTaxonomy {
+    pub fn count(&self, kind: AksharaErrorKind) -> usize {
+        match kind {
+            AksharaErrorKind::WhitespaceSplit => self.whitespace_split,
+            AksharaErrorKind::MatraOrder => self.matra_order,
+            AksharaErrorKind::ConjunctHalant => self.conjunct_halant,
+            AksharaErrorKind::RephR => self.reph_r,
+            AksharaErrorKind::NuktaBindu => self.nukta_bindu,
+            AksharaErrorKind::DigitScript => self.digit_script,
+            AksharaErrorKind::LatinMistranscode => self.latin_mistranscode,
+            AksharaErrorKind::ConsonantVowel => self.consonant_vowel,
+            AksharaErrorKind::PunctuationOther => self.punctuation_other,
+        }
+    }
+
+    pub fn as_ordered_pairs(&self) -> [(AksharaErrorKind, usize); 9] {
+        [
+            (AksharaErrorKind::WhitespaceSplit, self.whitespace_split),
+            (AksharaErrorKind::MatraOrder, self.matra_order),
+            (AksharaErrorKind::ConjunctHalant, self.conjunct_halant),
+            (AksharaErrorKind::RephR, self.reph_r),
+            (AksharaErrorKind::NuktaBindu, self.nukta_bindu),
+            (AksharaErrorKind::DigitScript, self.digit_script),
+            (AksharaErrorKind::LatinMistranscode, self.latin_mistranscode),
+            (AksharaErrorKind::ConsonantVowel, self.consonant_vowel),
+            (AksharaErrorKind::PunctuationOther, self.punctuation_other),
+        ]
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.total_edits += other.total_edits;
+        self.whitespace_split += other.whitespace_split;
+        self.matra_order += other.matra_order;
+        self.conjunct_halant += other.conjunct_halant;
+        self.reph_r += other.reph_r;
+        self.nukta_bindu += other.nukta_bindu;
+        self.digit_script += other.digit_script;
+        self.latin_mistranscode += other.latin_mistranscode;
+        self.consonant_vowel += other.consonant_vowel;
+        self.punctuation_other += other.punctuation_other;
+        self.transpositions += other.transpositions;
+        self.recompute_dominant();
+    }
+
+    fn record(&mut self, kind: AksharaErrorKind, is_transposition: bool) {
+        self.total_edits += 1;
+        if is_transposition {
+            self.transpositions += 1;
+        }
+        match kind {
+            AksharaErrorKind::WhitespaceSplit => self.whitespace_split += 1,
+            AksharaErrorKind::MatraOrder => self.matra_order += 1,
+            AksharaErrorKind::ConjunctHalant => self.conjunct_halant += 1,
+            AksharaErrorKind::RephR => self.reph_r += 1,
+            AksharaErrorKind::NuktaBindu => self.nukta_bindu += 1,
+            AksharaErrorKind::DigitScript => self.digit_script += 1,
+            AksharaErrorKind::LatinMistranscode => self.latin_mistranscode += 1,
+            AksharaErrorKind::ConsonantVowel => self.consonant_vowel += 1,
+            AksharaErrorKind::PunctuationOther => self.punctuation_other += 1,
+        }
+    }
+
+    fn recompute_dominant(&mut self) {
+        self.dominant_kind = if self.total_edits == 0 {
+            None
+        } else {
+            self.as_ordered_pairs()
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .filter(|(_, count)| *count > 0)
+                .map(|(kind, _)| kind)
+        };
+    }
+}
+
 /// Semantic text similarity metrics (for comparing a human or Vision-LLM transcription
 /// against `akshar`'s extracted Unicode text).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +298,8 @@ pub struct SemanticTextSimilarity {
     pub missing_space_suspected: bool,
     /// True when Devanagari (`०-९`) vs ASCII (`0-9`) digit scripts disagree.
     pub digit_script_mismatch: bool,
+    /// Fine-grained Devanagari akshara-level error counts across normalized edits.
+    pub error_taxonomy: AksharaErrorTaxonomy,
 }
 
 /// Internal grayscale ink bitmap (`0.0` = paper/watermark background, `1.0` = solid dark ink).
@@ -1487,6 +1625,7 @@ pub fn semantic_text_similarity(
         || (asc_digits_a > 0 && asc_digits_b == 0 && dev_digits_b > 0);
 
     let semantic_score = (0.60 * char_similarity + 0.40 * word_similarity).clamp(0.0, 1.0);
+    let error_taxonomy = classify_akshara_error_chars(&chars_a, &chars_b);
 
     SemanticTextSimilarity {
         char_similarity,
@@ -1495,5 +1634,237 @@ pub fn semantic_text_similarity(
         semantic_score,
         missing_space_suspected,
         digit_script_mismatch,
+        error_taxonomy,
     }
+}
+
+#[inline]
+fn is_devanagari_char(ch: char) -> bool {
+    matches!(ch, '\u{0900}'..='\u{097F}')
+}
+
+#[inline]
+fn is_devanagari_matra(ch: char) -> bool {
+    matches!(ch, '\u{093E}'..='\u{094C}' | '\u{0962}' | '\u{0963}')
+}
+
+#[inline]
+fn is_nukta_or_bindu(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0901}'..='\u{0903}' | '\u{093C}' | '\u{0958}'..='\u{095F}'
+    )
+}
+
+#[inline]
+fn is_halant_or_joiner(ch: char) -> bool {
+    matches!(ch, '\u{094D}' | '\u{200C}' | '\u{200D}')
+}
+
+#[inline]
+fn is_digit_any(ch: char) -> bool {
+    ch.is_ascii_digit() || ('\u{0966}'..='\u{096F}').contains(&ch)
+}
+
+#[inline]
+fn is_devanagari_letter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0904}'..='\u{0914}' | '\u{0915}'..='\u{0939}' | '\u{0960}' | '\u{0961}'
+    )
+}
+
+#[inline]
+fn is_danda_or_punct(ch: char) -> bool {
+    matches!(ch, '।' | '॥') || ch.is_ascii_punctuation()
+}
+
+fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
+    let ch = seq[idx];
+    let prev = idx.checked_sub(1).and_then(|p| seq.get(p).copied());
+    let next = seq.get(idx + 1).copied();
+    match ch {
+        'र' => prev == Some('\u{094D}') || next == Some('\u{094D}'),
+        '\u{094D}' => prev == Some('र') || next == Some('र'),
+        _ => false,
+    }
+}
+
+fn classify_single_char(ch: char, in_ra_halant_ctx: bool) -> AksharaErrorKind {
+    if ch.is_whitespace() {
+        AksharaErrorKind::WhitespaceSplit
+    } else if is_digit_any(ch) {
+        AksharaErrorKind::DigitScript
+    } else if in_ra_halant_ctx {
+        AksharaErrorKind::RephR
+    } else if is_halant_or_joiner(ch) {
+        AksharaErrorKind::ConjunctHalant
+    } else if is_nukta_or_bindu(ch) {
+        AksharaErrorKind::NuktaBindu
+    } else if is_devanagari_matra(ch) {
+        AksharaErrorKind::MatraOrder
+    } else if is_devanagari_letter(ch) {
+        AksharaErrorKind::ConsonantVowel
+    } else {
+        AksharaErrorKind::PunctuationOther
+    }
+}
+
+fn classify_edit_pair(
+    ca: char,
+    cb: char,
+    ra_ctx_a: bool,
+    ra_ctx_b: bool,
+    is_transposition: bool,
+) -> AksharaErrorKind {
+    if ca.is_whitespace() || cb.is_whitespace() {
+        return AksharaErrorKind::WhitespaceSplit;
+    }
+    if is_digit_any(ca) || is_digit_any(cb) {
+        return AksharaErrorKind::DigitScript;
+    }
+    let a_dev = is_devanagari_char(ca);
+    let b_dev = is_devanagari_char(cb);
+    if (a_dev && cb.is_ascii_alphabetic()) || (b_dev && ca.is_ascii_alphabetic()) {
+        return AksharaErrorKind::LatinMistranscode;
+    }
+    if is_danda_or_punct(ca) && is_danda_or_punct(cb) {
+        return AksharaErrorKind::PunctuationOther;
+    }
+    if (a_dev && cb.is_ascii_punctuation()) || (b_dev && ca.is_ascii_punctuation()) {
+        return AksharaErrorKind::LatinMistranscode;
+    }
+    if ra_ctx_a || ra_ctx_b || (is_transposition && (ca == 'र' || cb == 'र')) {
+        return AksharaErrorKind::RephR;
+    }
+    if is_halant_or_joiner(ca) || is_halant_or_joiner(cb) {
+        return AksharaErrorKind::ConjunctHalant;
+    }
+    if is_nukta_or_bindu(ca) || is_nukta_or_bindu(cb) {
+        return AksharaErrorKind::NuktaBindu;
+    }
+    if is_devanagari_matra(ca) || is_devanagari_matra(cb) {
+        return AksharaErrorKind::MatraOrder;
+    }
+    if is_devanagari_letter(ca) || is_devanagari_letter(cb) {
+        return AksharaErrorKind::ConsonantVowel;
+    }
+    AksharaErrorKind::PunctuationOther
+}
+
+/// Classify Akshara-level differences between `expected_human_text` and `parsed_text`
+/// using normalized Optimal String Alignment (OSA / restricted Damerau-Levenshtein) backtracking.
+///
+/// Caps DP allocation at `512 × 512` `u32` cells (~1 MiB) for Wasm safety; longer inputs fall
+/// back cleanly to a linear character-multiset delta while preserving `sum(buckets) == total_edits`.
+pub fn classify_akshara_errors(
+    expected_human_text: &str,
+    parsed_text: &str,
+) -> AksharaErrorTaxonomy {
+    let norm_a = normalize_semantic_text(expected_human_text);
+    let norm_b = normalize_semantic_text(parsed_text);
+    let chars_a: Vec<char> = norm_a.chars().collect();
+    let chars_b: Vec<char> = norm_b.chars().collect();
+    classify_akshara_error_chars(&chars_a, &chars_b)
+}
+
+fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
+    const MAX_ALIGN_LEN: usize = 512;
+    let mut tax = AksharaErrorTaxonomy::default();
+    let m = a.len();
+    let n = b.len();
+
+    if m == 0 && n == 0 {
+        return tax;
+    }
+
+    if m > MAX_ALIGN_LEN || n > MAX_ALIGN_LEN {
+        // Bounded-memory fallback using character frequency delta.
+        let mut counts: std::collections::BTreeMap<char, isize> = std::collections::BTreeMap::new();
+        for &ch in a {
+            *counts.entry(ch).or_insert(0) += 1;
+        }
+        for &ch in b {
+            *counts.entry(ch).or_insert(0) -= 1;
+        }
+        for (ch, diff) in counts {
+            let kind = classify_single_char(ch, false);
+            for _ in 0..diff.unsigned_abs() {
+                tax.record(kind, false);
+            }
+        }
+        tax.recompute_dominant();
+        return tax;
+    }
+
+    let stride = n + 1;
+    let mut dp = vec![0u32; (m + 1) * stride];
+    for i in 0..=m {
+        dp[i * stride] = i as u32;
+    }
+    for (j, cell) in dp.iter_mut().enumerate().take(n + 1) {
+        *cell = j as u32;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = u32::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[(i - 1) * stride + j] + 1)
+                .min(dp[i * stride + (j - 1)] + 1)
+                .min(dp[(i - 1) * stride + (j - 1)] + cost);
+            if i >= 2
+                && j >= 2
+                && a[i - 1] == b[j - 2]
+                && a[i - 2] == b[j - 1]
+                && a[i - 1] != a[i - 2]
+            {
+                best = best.min(dp[(i - 2) * stride + (j - 2)] + 1);
+            }
+            dp[i * stride + j] = best;
+        }
+    }
+
+    // Backtrack optimal edit script.
+    let mut i = m;
+    let mut j = n;
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
+            i -= 1;
+            j -= 1;
+            continue;
+        }
+        let cur = dp[i * stride + j];
+        if i >= 2
+            && j >= 2
+            && a[i - 1] == b[j - 2]
+            && a[i - 2] == b[j - 1]
+            && cur == dp[(i - 2) * stride + (j - 2)] + 1
+        {
+            let ra = is_ra_halant_context(a, i - 1) || is_ra_halant_context(a, i - 2);
+            let rb = is_ra_halant_context(b, j - 1) || is_ra_halant_context(b, j - 2);
+            let kind = classify_edit_pair(a[i - 2], a[i - 1], ra, rb, true);
+            tax.record(kind, true);
+            i -= 2;
+            j -= 2;
+        } else if i > 0 && j > 0 && cur == dp[(i - 1) * stride + (j - 1)] + 1 {
+            let ra = is_ra_halant_context(a, i - 1);
+            let rb = is_ra_halant_context(b, j - 1);
+            let kind = classify_edit_pair(a[i - 1], b[j - 1], ra, rb, false);
+            tax.record(kind, false);
+            i -= 1;
+            j -= 1;
+        } else if i > 0 && cur == dp[(i - 1) * stride + j] + 1 {
+            let kind = classify_single_char(a[i - 1], is_ra_halant_context(a, i - 1));
+            tax.record(kind, false);
+            i -= 1;
+        } else if j > 0 {
+            let kind = classify_single_char(b[j - 1], is_ra_halant_context(b, j - 1));
+            tax.record(kind, false);
+            j -= 1;
+        } else {
+            break;
+        }
+    }
+
+    tax.recompute_dominant();
+    tax
 }
