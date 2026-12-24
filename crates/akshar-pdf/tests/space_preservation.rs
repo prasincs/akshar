@@ -796,3 +796,160 @@ end
         page.font_audit
     );
 }
+
+#[test]
+fn issue48_mixed_script_spaces_typst_tj_and_indirect_actual_text() {
+    // 1. Cross-script Devanagari <-> English with tight 0.87pt gap (< 1.44pt font_switch threshold)
+    //    AND indirect /Resources /Properties /MC0 << /ActualText (नेपाल) >>
+    // 2. Type0 CID TJ without space glyph where -180 micro-adjustment must NOT split words,
+    //    AND negative TJ (-250) right before a combining mark (`ा`) must NOT split syllable.
+    // 3. Fallback width path (no `/Widths` on Latin font) with 2.8pt gap (< old 9.2pt threshold)
+    //    between English "Hello" and Devanagari "नेपाल".
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let deva_cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+7 beginbfchar
+<001F> <093E>
+<0028> <0947>
+<0038> <0915>
+<004B> <0928>
+<004C> <092A>
+<0052> <0930>
+<0053> <0932>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+    let deva_cmap_id = doc.add_object(Stream::new(Dictionary::new(), deva_cmap.to_vec()));
+    let cid_dict = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "AAAAAA+NotoSansDevanagari-Regular",
+        "CIDToGIDMap" => "Identity",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "DW" => 600,
+        "W" => vec![
+            0x001F.into(), vec![294.into()].into(),
+            0x0028.into(), vec![0.into()].into(),
+            0x0038.into(), vec![600.into()].into(),
+            0x004B.into(), vec![600.into()].into(),
+            0x004C.into(), vec![600.into()].into(),
+            0x0052.into(), vec![440.into()].into(),
+            0x0053.into(), vec![600.into()].into(),
+        ],
+    };
+    let cid_id = doc.add_object(cid_dict);
+    let deva_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "AAAAAA+NotoSansDevanagari-Regular",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid_id.into()],
+        "ToUnicode" => deva_cmap_id,
+    });
+    let latin_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "LibertinusSerif-Regular",
+        "Encoding" => "WinAnsiEncoding",
+        "FirstChar" => 32,
+        "LastChar" => 122,
+        "Widths" => vec![Object::Integer(500); 91],
+    });
+    let latin_nowidth_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "UnlistedCustomSans",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let props_id = doc.add_object(dictionary! {
+        "MC0" => dictionary! {
+            "ActualText" => utf16be_actual_text("नेपाल"),
+        },
+    });
+
+    // At 12pt:
+    // Line 1: indirect ActualText "नेपाल" (x=72, width=25.128pt -> x1=97.128)
+    //         followed by Latin "English" at x=98.0 (gap_pt = 0.87pt, < 1.44pt font_switch threshold!)
+    // Line 2: Type0 CID without space glyph: "नेपाल" with -180 adjustment mid-word + -250 before `ा`
+    // Line 3: Latin "Hello" (no /Widths -> fallback est 5*12*0.52 = 31.2pt -> x1=103.2)
+    //         followed by "नेपाल" at x=106.0 (gap_pt = 2.8pt, < old 9.2pt fallback!)
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()]),
+        Operation::new("BDC", vec![Object::Name(b"Span".to_vec()), Object::Name(b"MC0".to_vec())]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53])]),
+        Operation::new("EMC", vec![]),
+        Operation::new("Tf", vec!["F2".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 98.0.into(), 720.into()]),
+        Operation::new("Tj", vec![Object::string_literal("English")]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 696.into()]),
+        Operation::new(
+            "TJ",
+            vec![Object::Array(vec![
+                hex_str(vec![0x00, 0x4B, 0x00, 0x28]), // ने
+                Object::Integer(-180),                 // HarfBuzz-like positioning: MUST NOT split
+                hex_str(vec![0x00, 0x4C]),             // प
+                Object::Integer(-250),                 // adj before combining mark `ा`: MUST NOT split
+                hex_str(vec![0x00, 0x1F, 0x00, 0x53]), // ाल
+            ])],
+        ),
+        Operation::new("Tf", vec!["F3".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 672.into()]),
+        Operation::new("Tj", vec![Object::string_literal("Hello")]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+        Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 106.0.into(), 672.into()]),
+        Operation::new("Tj", vec![hex_str(vec![0x00, 0x4B, 0x00, 0x28, 0x00, 0x4C, 0x00, 0x1F, 0x00, 0x53])]),
+        Operation::new("ET", vec![]),
+    ];
+    let content_bytes = Content { operations: ops }.encode().unwrap();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! {
+                "F1" => deva_font_id,
+                "F2" => latin_font_id,
+                "F3" => latin_nowidth_id,
+            },
+            "Properties" => props_id,
+        },
+        "Contents" => content_id,
+    });
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract issue48 PDF");
+    let page = &extracted.pages[0];
+    assert_eq!(page.blocks.len(), 3, "got blocks: {:?}", page.blocks);
+    assert_eq!(page.blocks[0].transcoded_text, "नेपाल English");
+    assert_eq!(page.blocks[1].transcoded_text, "नेपाल");
+    assert_eq!(page.blocks[2].transcoded_text, "Hello नेपाल");
+}
