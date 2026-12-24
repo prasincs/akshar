@@ -57,6 +57,100 @@ impl RedactionRect {
 }
 
 /// Pure-Rust inputs used to format diagnostics, Markdown reports, and pre-filled GitHub URLs.
+/// Explicit state machine for loading the page screenshot onto the redaction canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasImageState {
+    WaitingForUrl,
+    Loading,
+    Ready { width: u32, height: u32 },
+    Failed(String),
+}
+
+impl CanvasImageState {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit state machine for an active pointer drag on the redaction canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragState {
+    Idle,
+    Dragging {
+        pointer_id: i32,
+        start: (f32, f32),
+        current: (f32, f32),
+    },
+}
+
+impl DragState {
+    pub fn active_rect(&self) -> Option<RedactionRect> {
+        match *self {
+            Self::Idle => None,
+            Self::Dragging { start, current, .. } => {
+                Some(RedactionRect::clamped(start.0, start.1, current.0, current.1))
+            }
+        }
+    }
+
+    /// Commit an active drag only when the matching pointer completes via `pointerup`.
+    pub fn commit(&mut self, pointer_id: i32, end_pt: Option<(f32, f32)>) -> Option<RedactionRect> {
+        match *self {
+            Self::Dragging {
+                pointer_id: active_id,
+                start,
+                current,
+            } if active_id == pointer_id => {
+                let end = end_pt.unwrap_or(current);
+                *self = Self::Idle;
+                let rect = RedactionRect::clamped(start.0, start.1, end.0, end.1);
+                rect.is_non_trivial().then_some(rect)
+            }
+            _ => None,
+        }
+    }
+
+    /// Discard an active drag without creating a redaction box (used on `pointercancel` / `lostpointercapture`).
+    pub fn cancel(&mut self, pointer_id: i32) {
+        if let Self::Dragging {
+            pointer_id: active_id,
+            ..
+        } = *self
+            && active_id == pointer_id
+        {
+            *self = Self::Idle;
+        }
+    }
+}
+
+/// Enforce the hard privacy invariant: never emit extracted/edited block text when both
+/// text-inclusion toggles are off or when no blocks are selected, regardless of manual edits.
+pub fn resolve_scrubbed_blocks_text(
+    selected_blocks: &[BlockDto],
+    include_unicode_text: bool,
+    include_raw_text: bool,
+    manual_text: Option<&str>,
+) -> Option<String> {
+    if (!include_unicode_text && !include_raw_text) || selected_blocks.is_empty() {
+        return None;
+    }
+    match manual_text {
+        Some(custom) => Some(custom.to_string()),
+        None => Some(build_blocks_preview_text(
+            selected_blocks,
+            include_unicode_text,
+            include_raw_text,
+        )),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IssueReportInput {
     pub category: String,
@@ -315,14 +409,14 @@ pub fn format_diagnostics(input: &IssueReportInput) -> String {
         parts.push(font_lines.join("\n"));
     }
 
-    let blocks_body = match &input.scrubbed_blocks_text {
-        Some(custom) => custom.trim().to_string(),
-        None => build_blocks_preview_text(
-            &input.selected_blocks,
-            input.include_unicode_text,
-            input.include_raw_text,
-        ),
-    };
+    let blocks_body = resolve_scrubbed_blocks_text(
+        &input.selected_blocks,
+        input.include_unicode_text,
+        input.include_raw_text,
+        input.scrubbed_blocks_text.as_deref(),
+    )
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default();
 
     if !blocks_body.is_empty() {
         parts.push(format!(
@@ -802,13 +896,12 @@ pub fn IssueReportModal(
     let submitting = RwSignal::new(false);
     let action_status = RwSignal::new(Option::<(String, Option<String>)>::None);
 
-    // Canvas & image loading state
+    // Canvas & image loading state (explicit enums prevent contradictory states)
     let modal_ref = NodeRef::<leptos::html::Div>::new();
     let prev_focus = StoredValue::new_local(a11y::capture_active_element());
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
-    let img_loaded = RwSignal::new(false);
-    let img_error = RwSignal::new(Option::<String>::None);
-    let img_dims = RwSignal::new((0u32, 0u32));
+    let canvas_state = RwSignal::new(CanvasImageState::WaitingForUrl);
+    let is_mounted = RwSignal::new(true);
     let loaded_img = StoredValue::new_local(Option::<web_sys::HtmlImageElement>::None);
     let img_closures = StoredValue::new_local(
         Option::<(Closure<dyn FnMut()>, Closure<dyn FnMut()>)>::None,
@@ -821,31 +914,43 @@ pub fn IssueReportModal(
         }
     });
 
-    let drag_start = RwSignal::new(Option::<(f32, f32)>::None);
-    let drag_current = RwSignal::new(Option::<(f32, f32)>::None);
+    let drag_state = RwSignal::new(DragState::Idle);
 
     // Load page image once when modal mounts
     {
         let src_url = page_image_url.clone();
         Effect::new(move |_| {
             if src_url.trim().is_empty() {
-                img_error.set(Some("Page image is still loading. Close and retry once the PDF preview appears.".to_string()));
+                canvas_state.set(CanvasImageState::Failed(
+                    "Page image is still loading. Close and retry once the PDF preview appears."
+                        .to_string(),
+                ));
                 return;
             }
             let Ok(img) = web_sys::HtmlImageElement::new() else {
-                img_error.set(Some("Browser Image constructor unavailable.".to_string()));
+                canvas_state.set(CanvasImageState::Failed(
+                    "Browser Image constructor unavailable.".to_string(),
+                ));
                 return;
             };
+            canvas_state.set(CanvasImageState::Loading);
             img.set_cross_origin(Some("anonymous"));
 
             let img_for_load = img.clone();
             let on_load = Closure::<dyn FnMut()>::new(move || {
-                img_dims.set((img_for_load.natural_width(), img_for_load.natural_height()));
-                img_loaded.set(true);
-                img_error.set(None);
+                if !is_mounted.try_get_untracked().unwrap_or(false) {
+                    return;
+                }
+                canvas_state.set(CanvasImageState::Ready {
+                    width: img_for_load.natural_width(),
+                    height: img_for_load.natural_height(),
+                });
             });
             let on_err = Closure::<dyn FnMut()>::new(move || {
-                img_error.set(Some(
+                if !is_mounted.try_get_untracked().unwrap_or(false) {
+                    return;
+                }
+                canvas_state.set(CanvasImageState::Failed(
                     "Could not load page image onto redaction canvas.".to_string(),
                 ));
             });
@@ -859,6 +964,7 @@ pub fn IssueReportModal(
     }
 
     on_cleanup(move || {
+        is_mounted.set(false);
         if let Some(img) = loaded_img.get_value() {
             img.set_onload(None);
             img.set_onerror(None);
@@ -904,23 +1010,22 @@ pub fn IssueReportModal(
         let chosen = selected_blocks_memo.get();
         let inc_uni = include_unicode_text.get();
         let inc_raw = include_raw_text.get();
-        if !text_manually_edited.get_untracked() {
+        if (!inc_uni && !inc_raw) || chosen.is_empty() {
+            scrubbed_text.set(String::new());
+            text_manually_edited.set(false);
+        } else if !text_manually_edited.get_untracked() {
             scrubbed_text.set(build_blocks_preview_text(&chosen, inc_uni, inc_raw));
         }
     });
 
     // Redraw preview canvas whenever image, selections, redactions, drag, or crop toggle change
     Effect::new(move |_| {
-        let loaded = img_loaded.get();
-        let _dims = img_dims.get();
+        let ready = canvas_state.get().is_ready();
         let bboxes = selected_bboxes_memo.get();
         let steps = redaction_steps.get();
         let crop = crop_to_selection.get();
-        let active_drag = match (drag_start.get(), drag_current.get()) {
-            (Some((x0, y0)), Some((x1, y1))) => Some(RedactionRect::clamped(x0, y0, x1, y1)),
-            _ => None,
-        };
-        if !loaded {
+        let active_drag = drag_state.get().active_rect();
+        if !ready {
             return;
         }
         if let Some(canvas) = canvas_ref.get()
@@ -945,6 +1050,14 @@ pub fn IssueReportModal(
         } else {
             "Local Native Server (akshar serve)".to_string()
         };
+        let inc_uni = include_unicode_text.get_untracked();
+        let inc_raw = include_raw_text.get_untracked();
+        let scrubbed_blocks_text = resolve_scrubbed_blocks_text(
+            &selected_blocks,
+            inc_uni,
+            inc_raw,
+            Some(scrubbed_text.get_untracked().as_str()),
+        );
         IssueReportInput {
             category: category.get_untracked(),
             title: title.get_untracked(),
@@ -956,9 +1069,9 @@ pub fn IssueReportModal(
             font_audit: font_audit_sv.get_value(),
             selected_blocks,
             include_font_diagnostics: include_font_diagnostics.get_untracked(),
-            include_unicode_text: include_unicode_text.get_untracked(),
-            include_raw_text: include_raw_text.get_untracked(),
-            scrubbed_blocks_text: Some(scrubbed_text.get_untracked()),
+            include_unicode_text: inc_uni,
+            include_raw_text: inc_raw,
+            scrubbed_blocks_text,
             redaction_count: total_redaction_boxes.get_untracked(),
             cropped_to_selection: crop_to_selection.get_untracked(),
             source_url: {
@@ -974,7 +1087,7 @@ pub fn IssueReportModal(
     };
 
     let on_pointer_down = move |ev: web_sys::PointerEvent| {
-        if ev.button() != 0 {
+        if ev.button() != 0 || !canvas_state.get_untracked().is_ready() {
             return;
         }
         let Some(canvas) = canvas_ref.get() else {
@@ -988,14 +1101,24 @@ pub fn IssueReportModal(
             (canvas.width(), canvas.height()),
         ) {
             ev.prevent_default();
-            let _ = canvas.set_pointer_capture(ev.pointer_id());
-            drag_start.set(Some(pt));
-            drag_current.set(Some(pt));
+            let pid = ev.pointer_id();
+            let _ = canvas.set_pointer_capture(pid);
+            drag_state.set(DragState::Dragging {
+                pointer_id: pid,
+                start: pt,
+                current: pt,
+            });
         }
     };
 
     let on_pointer_move = move |ev: web_sys::PointerEvent| {
-        if drag_start.get_untracked().is_none() {
+        let DragState::Dragging {
+            pointer_id, start, ..
+        } = drag_state.get_untracked()
+        else {
+            return;
+        };
+        if ev.pointer_id() != pointer_id {
             return;
         }
         let Some(canvas) = canvas_ref.get() else {
@@ -1009,16 +1132,18 @@ pub fn IssueReportModal(
             (canvas.width(), canvas.height()),
         ) {
             ev.prevent_default();
-            drag_current.set(Some(pt));
+            drag_state.set(DragState::Dragging {
+                pointer_id,
+                start,
+                current: pt,
+            });
         }
     };
 
     let finish_drag = move |ev: web_sys::PointerEvent| {
-        let Some((x0, y0)) = drag_start.get_untracked() else {
-            return;
-        };
+        let pid = ev.pointer_id();
         let end_pt = canvas_ref.get().and_then(|canvas| {
-            let _ = canvas.release_pointer_capture(ev.pointer_id());
+            let _ = canvas.release_pointer_capture(pid);
             let rect = canvas.get_bounding_client_rect();
             map_client_coords_to_normalized(
                 (f64::from(ev.client_x()), f64::from(ev.client_y())),
@@ -1027,19 +1152,30 @@ pub fn IssueReportModal(
                 (canvas.width(), canvas.height()),
             )
         });
-        let (x1, y1) = end_pt
-            .or_else(|| drag_current.get_untracked())
-            .unwrap_or((x0, y0));
-        drag_start.set(None);
-        drag_current.set(None);
-
-        let drawn = RedactionRect::clamped(x0, y0, x1, y1);
-        if drawn.is_non_trivial() {
-            redaction_steps.update(|steps| steps.push(vec![drawn]));
+        let mut drawn = None;
+        drag_state.update(|state| {
+            drawn = state.commit(pid, end_pt);
+        });
+        if let Some(rect) = drawn {
+            redaction_steps.update(|steps| steps.push(vec![rect]));
         }
     };
 
+    let cancel_drag = move |ev: web_sys::PointerEvent| {
+        let pid = ev.pointer_id();
+        if let Some(canvas) = canvas_ref.get() {
+            let _ = canvas.release_pointer_capture(pid);
+        }
+        drag_state.update(|state| {
+            state.cancel(pid);
+        });
+    };
+
     let download_redacted_png_action = move |_| {
+        if !canvas_state.get_untracked().is_ready() {
+            toast.set(Some("Page image is not ready yet.".to_string()));
+            return;
+        }
         let Some(img) = loaded_img.get_value() else {
             toast.set(Some("Page image is not ready yet.".to_string()));
             return;
@@ -1049,7 +1185,11 @@ pub fn IssueReportModal(
         let crop = crop_to_selection.get_untracked();
         submitting.set(true);
         spawn_local(async move {
-            match render_redacted_export_png(&img, &bboxes, &steps, crop).await {
+            let res = render_redacted_export_png(&img, &bboxes, &steps, crop).await;
+            if !is_mounted.try_get_untracked().unwrap_or(false) {
+                return;
+            }
+            match res {
                 Ok(blob) => {
                     let fname = format!("akshar-redacted-issue-p{page_num}.png");
                     match trigger_blob_download(&blob, &fname) {
@@ -1077,7 +1217,7 @@ pub fn IssueReportModal(
     };
 
     let primary_submit_action = move |_| {
-        if !consent_checked.get_untracked() {
+        if !consent_checked.get_untracked() || !canvas_state.get_untracked().is_ready() {
             return;
         }
         let report_input = build_report_input();
@@ -1122,6 +1262,9 @@ pub fn IssueReportModal(
                 .flatten()
                 .is_some();
 
+            if !is_mounted.try_get_untracked().unwrap_or(false) {
+                return;
+            }
             let full_msg = if opened_ok {
                 format!("{png_note} Pre-filled GitHub issue opened in a new tab.")
             } else {
@@ -1251,12 +1394,12 @@ pub fn IssueReportModal(
                         </div>
 
                         <div class="issue-canvas-stage" data-testid="issue-canvas-stage">
-                            <Show when=move || img_error.get().is_some()>
+                            <Show when=move || canvas_state.get().error_message().is_some()>
                                 <div class="issue-canvas-empty" role="alert">
-                                    {move || img_error.get().unwrap_or_default()}
+                                    {move || canvas_state.get().error_message().unwrap_or_default().to_string()}
                                 </div>
                             </Show>
-                            <Show when=move || !img_loaded.get() && img_error.get().is_none()>
+                            <Show when=move || matches!(canvas_state.get(), CanvasImageState::WaitingForUrl | CanvasImageState::Loading)>
                                 <div class="issue-canvas-empty" role="status" aria-live="polite">"Loading page preview for redaction..."</div>
                             </Show>
                             <canvas
@@ -1265,11 +1408,12 @@ pub fn IssueReportModal(
                                 role="img"
                                 aria-label=format!("Page {page_num} preview canvas for drawing redaction blackout boxes")
                                 data-testid="issue-redact-canvas"
-                                style=move || if img_loaded.get() { "display: block;" } else { "display: none;" }
+                                style=move || if canvas_state.get().is_ready() { "display: block;" } else { "display: none;" }
                                 on:pointerdown=on_pointer_down
                                 on:pointermove=on_pointer_move
                                 on:pointerup=finish_drag
-                                on:pointercancel=finish_drag
+                                on:pointercancel=cancel_drag
+                                on:lostpointercapture=cancel_drag
                             />
                         </div>
                     </div>
@@ -1613,7 +1757,7 @@ pub fn IssueReportModal(
                             type="button"
                             class="btn btn-primary"
                             data-testid="issue-submit-github-btn"
-                            disabled=move || !consent_checked.get() || submitting.get()
+                            disabled=move || !consent_checked.get() || !canvas_state.get().is_ready() || submitting.get()
                             on:click=primary_submit_action
                         >
                             {move || if submitting.get() {
@@ -1626,7 +1770,7 @@ pub fn IssueReportModal(
                             type="button"
                             class="btn"
                             data-testid="issue-download-png-btn"
-                            disabled=move || !img_loaded.get() || submitting.get()
+                            disabled=move || !canvas_state.get().is_ready() || submitting.get()
                             on:click=download_redacted_png_action
                         >
                             "Download Redacted PNG"
@@ -1932,5 +2076,75 @@ mod tests {
         input.source_url = Some("javascript:alert(1)".to_string());
         let diag_bad = format_diagnostics(&input);
         assert!(!diag_bad.contains("Repro Link"));
+    }
+
+    #[test]
+    fn issue35_privacy_toggle_bypass_prevented_after_manual_edit_or_clear() {
+        let mut input = sample_input();
+        // Simulate user manually editing scrubbed text (or clicking Mask Numbers & Dates)
+        input.scrubbed_blocks_text = Some("SENSITIVE_EDITED_SECRET 12345".to_string());
+        // Now user unchecks BOTH text-inclusion toggles
+        input.include_unicode_text = false;
+        input.include_raw_text = false;
+        assert_eq!(
+            resolve_scrubbed_blocks_text(
+                &input.selected_blocks,
+                input.include_unicode_text,
+                input.include_raw_text,
+                input.scrubbed_blocks_text.as_deref(),
+            ),
+            None
+        );
+        let md = format_markdown_report(&input);
+        let gh_url = build_github_issue_url(&input);
+        assert!(!md.contains("SENSITIVE_EDITED_SECRET"));
+        assert!(!gh_url.contains("SENSITIVE_EDITED_SECRET"));
+        assert!(md.contains("Selected Blocks (Text Excluded)"));
+
+        // Now keep toggles ON, but clear selected blocks
+        input.include_unicode_text = true;
+        input.selected_blocks.clear();
+        assert_eq!(
+            resolve_scrubbed_blocks_text(
+                &input.selected_blocks,
+                input.include_unicode_text,
+                input.include_raw_text,
+                input.scrubbed_blocks_text.as_deref(),
+            ),
+            None
+        );
+        let md_cleared = format_markdown_report(&input);
+        let gh_url_cleared = build_github_issue_url(&input);
+        assert!(!md_cleared.contains("SENSITIVE_EDITED_SECRET"));
+        assert!(!gh_url_cleared.contains("SENSITIVE_EDITED_SECRET"));
+    }
+
+    #[test]
+    fn issue35_drag_state_cancel_and_pointer_id_isolation() {
+        let mut state = DragState::Dragging {
+            pointer_id: 7,
+            start: (0.1, 0.2),
+            current: (0.6, 0.7),
+        };
+        // Mismatched pointer cannot commit or cancel active drag
+        assert!(state.commit(99, Some((0.9, 0.9))).is_none());
+        assert!(matches!(state, DragState::Dragging { pointer_id: 7, .. }));
+        state.cancel(99);
+        assert!(matches!(state, DragState::Dragging { pointer_id: 7, .. }));
+
+        // Cancel (pointercancel / lostpointercapture) discards drag without emitting a box
+        state.cancel(7);
+        assert_eq!(state, DragState::Idle);
+        assert!(state.active_rect().is_none());
+
+        // Matching pointerup commits a valid non-trivial redaction box
+        state = DragState::Dragging {
+            pointer_id: 3,
+            start: (0.1, 0.2),
+            current: (0.2, 0.3),
+        };
+        let rect = state.commit(3, Some((0.5, 0.6))).expect("commit drag");
+        assert_eq!(state, DragState::Idle);
+        assert!((rect.x0 - 0.1).abs() < 1e-5 && (rect.x1 - 0.5).abs() < 1e-5);
     }
 }
