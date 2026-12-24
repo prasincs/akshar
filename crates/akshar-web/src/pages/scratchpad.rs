@@ -5,9 +5,15 @@ use akshar_transcode::{
 use akshar_types::LegacyFont;
 use leptos::prelude::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchpadMode {
+    Romanized,
+    Legacy,
+}
+
 #[component]
 pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
-    let mode = RwSignal::new("romanized".to_string());
+    let mode = RwSignal::new(ScratchpadMode::Romanized);
     let romanized_input = RwSignal::new(
         "nepaal sarakaar — `Writ No. 079-WO-1024` — kaaryaalaya dartaa ra shartaharuu 2081/04/15."
             .to_string(),
@@ -20,15 +26,16 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
     let preserve_english = RwSignal::new(true);
 
     let unicode_output = Memo::new(move |_| {
-        if mode.get() == "romanized" {
-            romanized_to_devanagari(&romanized_input.get())
-        } else {
-            let input = raw_input.get();
-            let font = LegacyFont::from_label(&selected_font.get()).unwrap_or(LegacyFont::Preeti);
-            if preserve_english.get() {
-                transcode_mixed(&input, font)
-            } else {
-                transcode(&input, font)
+        match mode.get() {
+            ScratchpadMode::Romanized => romanized_to_devanagari(&romanized_input.get()),
+            ScratchpadMode::Legacy => {
+                let input = raw_input.get();
+                let font = LegacyFont::from_label(&selected_font.get()).unwrap_or(LegacyFont::Preeti);
+                if preserve_english.get() {
+                    transcode_mixed(&input, font)
+                } else {
+                    transcode(&input, font)
+                }
             }
         }
     });
@@ -47,17 +54,17 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                 <div class="segmented" role="group" aria-label="Scratchpad conversion mode">
                     <button
                         type="button"
-                        class=move || if mode.get() == "romanized" { "active" } else { "" }
-                        aria-pressed=move || if mode.get() == "romanized" { "true" } else { "false" }
-                        on:click=move |_| mode.set("romanized".to_string())
+                        class=move || if mode.get() == ScratchpadMode::Romanized { "active" } else { "" }
+                        aria-pressed=move || if mode.get() == ScratchpadMode::Romanized { "true" } else { "false" }
+                        on:click=move |_| mode.set(ScratchpadMode::Romanized)
                     >
                         "Romanized Keyboard (a → अ)"
                     </button>
                     <button
                         type="button"
-                        class=move || if mode.get() == "legacy" { "active" } else { "" }
-                        aria-pressed=move || if mode.get() == "legacy" { "true" } else { "false" }
-                        on:click=move |_| mode.set("legacy".to_string())
+                        class=move || if mode.get() == ScratchpadMode::Legacy { "active" } else { "" }
+                        aria-pressed=move || if mode.get() == ScratchpadMode::Legacy { "true" } else { "false" }
+                        on:click=move |_| mode.set(ScratchpadMode::Legacy)
                     >
                         "Legacy TTF (Preeti / Kantipur)"
                     </button>
@@ -66,7 +73,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
 
             <div class="card" style="margin-bottom: 1rem;">
                 <div class="row" style="margin-bottom: 0.85rem;">
-                    <Show when=move || mode.get() == "legacy">
+                    <Show when=move || mode.get() == ScratchpadMode::Legacy>
                         <label for="scratchpad-legacy-font" style="font-weight: 700;">"Legacy Font:"</label>
                         <select
                             id="scratchpad-legacy-font"
@@ -89,7 +96,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             "Preserve inline English spans"
                         </label>
                     </Show>
-                    <Show when=move || mode.get() == "romanized">
+                    <Show when=move || mode.get() == ScratchpadMode::Romanized>
                         <span style="font-size: 0.84rem; color: var(--ink-muted);">
                             "Type phonetically (nepaal → नेपाल, kaaryaalaya → कार्यालय, swiikRti → स्वीकृति) or wrap English in `backticks`."
                         </span>
@@ -111,14 +118,14 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                 <div class="grid-2">
                     <div>
                         <label for="scratchpad-input" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
-                            {move || if mode.get() == "romanized" {
+                            {move || if mode.get() == ScratchpadMode::Romanized {
                                 "Romanized Nepali Input (or paste Unicode):"
                             } else {
                                 "Raw Legacy TTF Input (supports PUA U+F0xx):"
                             }}
                         </label>
                         <Show
-                            when=move || mode.get() == "romanized"
+                            when=move || mode.get() == ScratchpadMode::Romanized
                             fallback=move || view! {
                                 <textarea
                                     id="scratchpad-input"

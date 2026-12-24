@@ -1510,6 +1510,18 @@ pub struct LocalModelInfo {
     pub is_mmproj: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalLlamaRunState<'a> {
+    ServerMissing,
+    Stopped,
+    Running {
+        base_url: &'a str,
+        active_model: Option<&'a str>,
+        active_mmproj: Option<&'a str>,
+    },
+    InconsistentRunningWithoutUrl,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
@@ -1521,6 +1533,27 @@ pub struct LocalLlamaStatus {
     pub active_model: Option<String>,
     pub active_mmproj: Option<String>,
     pub models: Vec<LocalModelInfo>,
+}
+
+impl LocalLlamaStatus {
+    /// Typed projection over `llama_server_found`, `running`, and `base_url` so callers
+    /// cannot silently miss contradictory combinations while keeping the wire JSON backwards-compatible.
+    pub fn run_state(&self) -> LocalLlamaRunState<'_> {
+        if !self.llama_server_found {
+            return LocalLlamaRunState::ServerMissing;
+        }
+        if !self.running {
+            return LocalLlamaRunState::Stopped;
+        }
+        match self.base_url.as_deref().filter(|s| !s.is_empty()) {
+            Some(base_url) => LocalLlamaRunState::Running {
+                base_url,
+                active_model: self.active_model.as_deref(),
+                active_mmproj: self.active_mmproj.as_deref(),
+            },
+            None => LocalLlamaRunState::InconsistentRunningWithoutUrl,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1540,6 +1573,16 @@ pub struct StartLocalLlamaRequest {
     pub port: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmEndpointState<'a> {
+    Unconfigured,
+    Configured {
+        format: ApiFormat,
+        base_url: &'a str,
+    },
+    ConfiguredIncomplete,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
@@ -1549,6 +1592,23 @@ pub struct AppConfigDto {
     pub llm_format: Option<ApiFormat>,
     pub llm_base_url: Option<String>,
     pub version: String,
+}
+
+impl AppConfigDto {
+    /// Typed projection over `llm_configured`, `llm_format`, and `llm_base_url` while keeping
+    /// the wire JSON backwards-compatible.
+    pub fn llm_state(&self) -> LlmEndpointState<'_> {
+        if !self.llm_configured {
+            return LlmEndpointState::Unconfigured;
+        }
+        match (
+            self.llm_format,
+            self.llm_base_url.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(format), Some(base_url)) => LlmEndpointState::Configured { format, base_url },
+            _ => LlmEndpointState::ConfiguredIncomplete,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1805,6 +1865,78 @@ mod tests {
         assert_eq!(
             explicit_demote.resolved_verification_action(),
             VerificationAction::DemoteToUnverified
+        );
+    }
+
+    #[test]
+    fn issue41_typed_status_projections() {
+        let missing = LocalLlamaStatus {
+            llama_server_found: false,
+            llama_server_path: None,
+            running: false,
+            base_url: None,
+            active_model: None,
+            active_mmproj: None,
+            models: Vec::new(),
+        };
+        assert_eq!(missing.run_state(), LocalLlamaRunState::ServerMissing);
+
+        let inconsistent = LocalLlamaStatus {
+            llama_server_found: true,
+            running: true,
+            base_url: None,
+            ..missing.clone()
+        };
+        assert_eq!(
+            inconsistent.run_state(),
+            LocalLlamaRunState::InconsistentRunningWithoutUrl
+        );
+
+        let running = LocalLlamaStatus {
+            llama_server_found: true,
+            running: true,
+            base_url: Some("http://127.0.0.1:8091/v1".to_string()),
+            active_model: Some("model.gguf".to_string()),
+            ..missing
+        };
+        assert_eq!(
+            running.run_state(),
+            LocalLlamaRunState::Running {
+                base_url: "http://127.0.0.1:8091/v1",
+                active_model: Some("model.gguf"),
+                active_mmproj: None,
+            }
+        );
+
+        let unconf = AppConfigDto {
+            public_corpus: false,
+            llm_configured: false,
+            llm_format: None,
+            llm_base_url: None,
+            version: "0.1.0".to_string(),
+        };
+        assert_eq!(unconf.llm_state(), LlmEndpointState::Unconfigured);
+
+        let incomplete = AppConfigDto {
+            llm_configured: true,
+            llm_format: Some(ApiFormat::OpenAiCompatible),
+            llm_base_url: None,
+            ..unconf.clone()
+        };
+        assert_eq!(incomplete.llm_state(), LlmEndpointState::ConfiguredIncomplete);
+
+        let configured = AppConfigDto {
+            llm_configured: true,
+            llm_format: Some(ApiFormat::AnthropicMessages),
+            llm_base_url: Some("https://api.anthropic.com".to_string()),
+            ..unconf
+        };
+        assert_eq!(
+            configured.llm_state(),
+            LlmEndpointState::Configured {
+                format: ApiFormat::AnthropicMessages,
+                base_url: "https://api.anthropic.com",
+            }
         );
     }
 }
