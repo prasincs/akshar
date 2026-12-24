@@ -86,6 +86,8 @@ pub fn romanized_to_devanagari(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     let mut rest = input;
     let mut in_literal_ticks = false;
+    // Fast-path: hoist uppercase check once so lowercase sentences skip per-char folding completely.
+    let may_have_upper = input.bytes().any(|b| b.is_ascii_uppercase());
 
     while !rest.is_empty() {
         let b0 = rest.as_bytes()[0];
@@ -167,7 +169,11 @@ pub fn romanized_to_devanagari(input: &str) -> String {
         // Fold non-ITRANS uppercase ASCII letters (B,C,E,F,G,J,K,L,O,P,Q,V,W,X,Y,Z) to lowercase
         // on a 4-byte stack array (longest Romanized sequence is 3 bytes), avoiding heap allocations.
         let mut folded_buf = [0u8; 4];
-        let working = fold_non_itrans_upper(rest.as_bytes(), &mut folded_buf);
+        let working = if may_have_upper {
+            fold_non_itrans_upper(rest.as_bytes(), &mut folded_buf)
+        } else {
+            rest.as_bytes()
+        };
 
         // Try consonant cluster + optional following vowel
         if let Some((cons_len, cons_dev)) = match_consonant(working) {
@@ -175,7 +181,11 @@ pub fn romanized_to_devanagari(input: &str) -> String {
             rest = &rest[cons_len..];
 
             let mut next_buf = [0u8; 4];
-            let next_working = fold_non_itrans_upper(rest.as_bytes(), &mut next_buf);
+            let next_working = if may_have_upper {
+                fold_non_itrans_upper(rest.as_bytes(), &mut next_buf)
+            } else {
+                rest.as_bytes()
+            };
             if let Some((v_len, _, matra)) = match_vowel(next_working) {
                 out.push_str(matra);
                 rest = &rest[v_len..];
@@ -201,43 +211,50 @@ pub fn romanized_to_devanagari(input: &str) -> String {
     out
 }
 
+/// Byte lookup table folding non-ITRANS uppercase ASCII letters
+/// (`B,C,E,F,G,J,K,L,O,P,Q,V,W,X,Y,Z`) to lowercase while preserving case-sensitive
+/// ITRANS letters (`A,D,H,I,M,N,R,S,T,U`).
+const FOLD_NON_ITRANS: [u8; 128] = {
+    let mut table = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        table[i] = i as u8;
+        i += 1;
+    }
+    let fold = b"BCEFGJKLOPQVWXYZ";
+    let mut j = 0;
+    while j < fold.len() {
+        let b = fold[j];
+        table[b as usize] = b + 32;
+        j += 1;
+    }
+    table
+};
+
 #[inline]
-fn is_non_itrans_upper(b: u8) -> bool {
-    matches!(
-        b,
-        b'B' | b'C'
-            | b'E'
-            | b'F'
-            | b'G'
-            | b'J'
-            | b'K'
-            | b'L'
-            | b'O'
-            | b'P'
-            | b'Q'
-            | b'V'
-            | b'W'
-            | b'X'
-            | b'Y'
-            | b'Z'
-    )
+fn fold_byte(b: u8) -> u8 {
+    if b < 128 {
+        FOLD_NON_ITRANS[b as usize]
+    } else {
+        b
+    }
 }
 
 #[inline]
 fn fold_non_itrans_upper<'a>(s: &'a [u8], buf: &'a mut [u8; 4]) -> &'a [u8] {
     let copy_len = s.len().min(4);
-    let any_upper = s[..copy_len].iter().any(|&b| is_non_itrans_upper(b));
-    if !any_upper {
-        return s;
-    }
+    let mut changed = false;
     for i in 0..copy_len {
-        buf[i] = if is_non_itrans_upper(s[i]) {
-            s[i].to_ascii_lowercase()
-        } else {
-            s[i]
-        };
+        let raw = s[i];
+        let folded = fold_byte(raw);
+        buf[i] = folded;
+        changed |= folded != raw;
     }
-    &buf[..copy_len]
+    if changed {
+        &buf[..copy_len]
+    } else {
+        s
+    }
 }
 
 #[inline]
