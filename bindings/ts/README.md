@@ -31,9 +31,38 @@ import {
 Subpath exports are also available:
 
 - `@akshar/sdk` — client, WebMCP helpers, and all generated types
-- `@akshar/sdk/client` — `AksharClient` and `AksharApiError`
+- `@akshar/sdk/client` — `AksharClient` and `AksharApiError` (HTTP → `akshar serve`)
+- `@akshar/sdk/direct` — **direct in-process WebAssembly library** (zero server, zero HTTP, zero outbound calls!)
 - `@akshar/sdk/webmcp` — `getAksharWebMcp`, `listAksharWebMcpTools`, `callAksharWebMcpTool`
 - `@akshar/sdk/types` — type-only barrel export of all 55 `ts-rs` generated DTOs/enums
+
+## Usage: Direct In-Process Library (Zero Server / Zero HTTP)
+
+Call `akshar` directly inside Node.js, Deno, Bun, Vite, or any browser via `crates/akshar-wasm` (`wasm-bindgen` + `.d.ts`):
+
+```ts
+import {
+  initAkshar,
+  transcodeMixed,
+  romanizedToDevanagari,
+  checkNepaliGrammar,
+  extractBsDates,
+} from "@akshar/sdk/direct";
+
+await initAkshar(); // or pass Wasm bytes/URL in Node.js
+
+console.log(transcodeMixed("g]kfn ;/sf/ — Writ No. 079-WO-1024", "Preeti"));
+console.log(romanizedToDevanagari("nepaal sarakaar 2081/04/15"));
+console.log(extractBsDates("२०८१/०४/१५"));
+console.log(checkNepaliGrammar("अाज अिधकार पनेर्", "editorial"));
+```
+
+Rebuild the Wasm artifact from Rust:
+
+```bash
+cargo build --manifest-path crates/akshar-wasm/Cargo.toml --target wasm32-unknown-unknown --release
+wasm-bindgen --target web --out-dir bindings/ts/wasm crates/akshar-wasm/target/wasm32-unknown-unknown/release/akshar_wasm.wasm
+```
 
 ## Usage: JavaScript (ESM)
 

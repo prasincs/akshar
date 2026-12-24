@@ -13,6 +13,9 @@ members = [
     "crates/akshar-release-notes",
     "xtask",
 ]
+exclude = [
+    "crates/akshar-wasm",
+]
 
 [workspace.package]
 version = "0.1.0"

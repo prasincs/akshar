@@ -1,0 +1,66 @@
+name: TypeScript Bindings Drift & Wasm Check
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/akshar-types/**"
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-wasm/**"
+      - "bindings/ts/**"
+      - ".github/workflows/bindings-drift-ts.yml"
+  pull_request:
+    paths:
+      - "crates/akshar-types/**"
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-wasm/**"
+      - "bindings/ts/**"
+      - ".github/workflows/bindings-drift-ts.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  typescript-bindings-drift:
+    name: TypeScript (ts-rs) Drift
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Regenerate TypeScript bindings from Rust DTOs
+        run: cargo test -p akshar-types --features ts-export
+
+      - name: Fail if bindings/ts/generated drifted
+        run: |
+          if [ -n "$(git status --porcelain -- bindings/ts/generated)" ]; then
+            echo "::error::TypeScript bindings drifted from crates/akshar-types. Run 'cargo test -p akshar-types --features ts-export' and commit the changes."
+            git status --short -- bindings/ts/generated
+            git diff -- bindings/ts/generated
+            exit 1
+          fi
+
+  akshar-wasm-clippy:
+    name: Direct Library (Wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check akshar-wasm (wasm32)
+        run: cargo clippy --manifest-path crates/akshar-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings

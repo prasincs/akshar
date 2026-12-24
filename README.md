@@ -159,6 +159,10 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 - **Live Model Discovery:** Pulls available models dynamically with Vision/Text capability badges and searchable picker modal (no hardcoded vendor lock-in).
 - **Legal-Safe Prompts:** Vision OCR, Typo Cleanup, and Nepali→English Legal Translation prompts lock digits (`०-९` / `0-9`), Bikram Sambat dates, currency amounts, land area units (`रोपनी`, `आना`, `पैसा`, `दाम`, `Sq. M.`), and docket numbers verbatim without modernizing archaic legal spellings.
 
+### Built-In Interactive Feature Tour (`DemoTourModal`)
+
+Click **`Demo Tour`** in the top bar or Dashboard hero card on either the live GitHub Pages site or a local server to step through 7 interactive, 100% client-side Wasm walkthrough screens — including live Preeti → Unicode transcoding, live Romanized IME + `BS → AD` date extraction, and live legal-safe grammar & confidence linting (keyboard `←` / `→` / `Esc`, Tab focus trapping, zero backend calls).
+
 ### Built-In WebMCP Browser Automation Bridge
 
 `akshar-web` exposes a pure-Rust `wasm-bindgen` **WebMCP** bridge (`crates/akshar-web/src/webmcp.rs`) registering tools on both `window.__aksharWebMcp` (`listTools()`, `callTool(name, args)`) and native Chrome `navigator.modelContext` when present:
@@ -167,6 +171,7 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 | :--- | :--- | :--- |
 | `akshar_get_app_state` | Global | Inspect current route, build/server version metadata, mode, AI config, settings modal state, and active toast |
 | `akshar_set_settings_modal` | Global | Open or close the AI Settings & Local `llama.cpp` modal |
+| `akshar_set_demo_modal` | Global | Open or close the interactive `DemoTourModal`, optionally jumping to a 0-based step |
 | `akshar_dismiss_toast` | Global | Clear any active toast notification |
 | `akshar_workbench_get_state` | Workbench | Snapshot document ID, page `N/M`, input mode, active block, highlight, and page blocks |
 | `akshar_workbench_go_to_page` | Workbench | Navigate the PDF + Unicode split-pane viewer to a 1-based page number |
@@ -197,14 +202,38 @@ flowchart LR
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`akshar-types`** | [`crates/akshar-types`](crates/akshar-types) | Shared domain types (`LegacyFont`, `FontResolutionTier`, `BBox`, `BlockStyle`, `ConfidenceReport`, API DTOs), `build.rs` version metadata, archival image crop/preprocess CV, and `nepdate` Bikram Sambat (`BS → AD`) extraction. |
-| **`akshar-transcode`** | [`crates/akshar-transcode`](crates/akshar-transcode) | Legacy Nepali TTF → Unicode transcoder, SHA-256 font fingerprinting, PUA `U+F0xx` normalization, reverse `unicode_to_preeti`, phonetic Romanized IME, Devanagari Confidence Linter, and fuzzy orthographic search. |
-| **`akshar-pdf`** | [`crates/akshar-pdf`](crates/akshar-pdf) | Pure-Rust PDF span/style extraction (`lopdf`, `pdf-extract`), `2 Tr` faux-bold detection, `hayro` PNG rendering & block cropping, embedded Preeti TTF recovery, and `krilla` + `rustybuzz` layout-preserving PDF export. |
-| **`akshar-llm`** | [`crates/akshar-llm`](crates/akshar-llm) | Protocol-driven BYOK AI client supporting OpenAI-compatible endpoints and native Anthropic Messages API, live model discovery, Vision OCR, typo cleanup, and legal translation. |
-| **`akshar-web`** | [`crates/akshar-web`](crates/akshar-web) | Leptos 0.8 CSR WebAssembly SPA & reusable Rust library (`akshar_web`: Dashboard, Split-Pane Workbench, Wasm Scratchpad, `ImageCropModal`, `IssueReportModal`, Vim keymaps, WebMCP bridge) supporting both server API and zero-backend `static-wasm` IndexedDB mode. |
-| **`@akshar/sdk`** | [`bindings/ts`](bindings/ts) | Zero-dependency ESM JavaScript & TypeScript SDK (`AksharClient`, WebMCP helpers, and 55 `ts-rs`-generated DTOs via `cargo test -p akshar-types --features ts-export`). See [`bindings/ts/README.md`](bindings/ts/README.md). |
-| **`akshar-cli`** | [`crates/akshar-cli`](crates/akshar-cli) | Standalone binary embedding the compiled Wasm frontend (`rust-embed`) and Noto fonts, `axum` API server, bundled `rusqlite` FTS5 store, local `llama-server` manager, batch `convert`, `fetch-corpus`, and `export-feedback`. |
-| **`xtask`** | [`xtask`](xtask) | Build automation (`build-static`, `build-web`, `build-web-release`, `build-release`) including SPA `404.html` and `.nojekyll` generation for GitHub Pages. |
+| **`akshar-types`** | [`crates/akshar-types`](crates/akshar-types) | Shared domain types (`LegacyFont`, `FontResolutionTier`, `BBox`, `BlockStyle`, `ConfidenceReport`, `PortableDocumentState`, API DTOs), `build.rs` version metadata, archival image crop/preprocess CV (`image-preprocess`), `nepdate` Bikram Sambat (`BS → AD`) extraction, and optional `ts-rs` export (`ts-export`). |
+| **`akshar-transcode`** | [`crates/akshar-transcode`](crates/akshar-transcode) | Legacy Nepali TTF → Unicode transcoder (`Preeti`, `Kantipur`, `Fontasy Himali TT`, `Sagarmatha`, `Kanchan`, `PCS NEPALI`), SHA-256 font fingerprinting, PUA `U+F0xx` normalization, reverse `unicode_to_preeti`, phonetic Romanized IME, Devanagari Confidence Linter, legal-safe orthotactic `check_nepali_grammar` (`Editorial` / `Strict`), fuzzy orthographic search, `CharBM25` retrieval, and active review sampler. |
+| **`akshar-pdf`** | [`crates/akshar-pdf`](crates/akshar-pdf) | Pure-Rust PDF span/style extraction (`lopdf`, `pdf-extract`), poisoned Kalimati `ToUnicode` CMap repair, ZWNJ & UTF-8/UTF-16BE/UTF-16LE BOM decoding, `2 Tr` / `6 Tr` faux-bold & hybrid `3 Tr` OCR handling, Devanagari halant `TJ` thresholds & column-major reading order, `hayro` PNG rendering & block cropping, embedded TTF recovery, `krilla` + `rustybuzz` layout-preserving PDF export, `image_intake`, zero-GT hybrid routing gate, and Patience-LIS + Hirschberg `visual_verify` with 9-bucket Akshara error taxonomy. |
+| **`akshar-llm`** | [`crates/akshar-llm`](crates/akshar-llm) | Protocol-driven BYOK AI client supporting OpenAI-compatible endpoints and native Anthropic Messages API, live model discovery, Vision OCR, typo cleanup, legal translation, and few-shot repair prompts. |
+| **`akshar-web`** | [`crates/akshar-web`](crates/akshar-web) | Leptos 0.8 CSR WebAssembly SPA & reusable Rust library (`akshar_web`: Dashboard with feature overview, Split-Pane Workbench, Wasm Scratchpad, Public Arena, `DemoTourModal`, `ImageCropModal`, `IssueReportModal`, CyberChef `#pdf=` links, count-prefixed Vim keymaps, WCAG 2.1 AA helpers, WebMCP bridge) supporting both server API and zero-backend `static-wasm` IndexedDB mode. |
+| **`@akshar/sdk`** | [`bindings/ts`](bindings/ts) | Zero-dependency ESM JavaScript & TypeScript SDK: **HTTP client** (`@akshar/sdk/client`), **direct in-process Wasm library** (`@akshar/sdk/direct` via [`crates/akshar-wasm`](crates/akshar-wasm)), WebMCP helpers, and 55 `ts-rs`-generated DTOs. See [`bindings/ts/README.md`](bindings/ts/README.md). |
+| **`akshar-cli`** | [`crates/akshar-cli`](crates/akshar-cli) | Standalone binary embedding the compiled Wasm frontend (`rust-embed`) and Noto fonts, `axum` API server, bundled `rusqlite` FTS5 store, SQLite-WAL leased OCR job queue (`/api/jobs*`), local `llama-server` manager, batch `convert`, `check-grammar`, `verify-visual`, `fetch-corpus`, and `export-feedback`. |
+| **`akshar-feedback`** | [`crates/akshar-feedback`](crates/akshar-feedback) | Transactional human feedback consensus core & regression export models (Issue #42 hardening). |
+| **`akshar-eval`** | [`crates/akshar-eval`](crates/akshar-eval) | Zero-GT hybrid routing evaluation harness & Track A synthetic benchmark runner. |
+| **`akshar-bench` / `akshar-release-notes`** | [`crates/akshar-bench`](crates/akshar-bench) | Reproducible native/Wasm benchmark suite and distance-based release notes generator. |
+| **`xtask`** | [`xtask`](xtask) | Build automation (`build-static`, `build-web`, `build-web-release`, `build-release`, `bench`) including SPA `404.html` and `.nojekyll` generation for GitHub Pages. |
+
+### CLI Subcommands (`akshar-cli`)
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| **`akshar serve`** | Launch Private Workbench or `--public-corpus` Arena (Axum + SQLite FTS5 + leased OCR job queue + optional local `llama.cpp`). |
+| **`akshar convert`** | Batch PDF or JPG/PNG image → `md`, `txt`, `json`, or shaped Unicode `pdf`. |
+| **`akshar check-grammar`** | Filter/flag Nepali orthotactic & grammar defects on PDF, text, or stdin (`-`); `--mode editorial\|strict`, `--engine orthotactics\|varnavinyas\|both`, `--filter all\|flagged\|clean\|errors`, `--format text\|json`, `--fail-on-error`. |
+| **`akshar verify-visual`** | Visually compare extracted text against rendered PDF pages (`--pages`, `--dpi`, `--min-score`, `--json-out`, `--report-html`); rejects out-of-range pages and marks blank/image-only pages as not evaluated. |
+| **`akshar fetch-corpus`** | Download and SHA-256-verify public-domain Nepali legal/regulatory PDFs. |
+| **`akshar export-feedback`** | Export verified human edits as Rust regression tests (`rust-tests`) or HF multimodal preference datasets (`hf-preference`). |
+
+### Optional Cargo Features
+
+| Feature | Crate(s) | What It Enables |
+| :--- | :--- | :--- |
+| **`default`** | All | Pure-Rust core, built-in orthotactics grammar check, zero-bloat native CLI/server or Wasm UI. |
+| **`static-wasm`** | `akshar-web` | Zero-backend browser Wasm SPA with IndexedDB persistence (GitHub Pages deploy). |
+| **`image-preprocess`** | `akshar-types`, `akshar-pdf`, `akshar-web`, `akshar-cli` | Archival scan auto-crop, deskew, Sauvola binarization, and OCR-copy-only stamp muting. |
+| **`varnavinyas`** | `akshar-cli` | Optional second-tier Nepal Academy spelling/grammar engine pinned to our optimized fork (`3362263`, **118×** faster, `56k lines/s`, Rust 1.85 compatible). |
+| **`ts-export`** | `akshar-types` | TypeScript DTO export via `ts-rs`. |
 
 ---
 

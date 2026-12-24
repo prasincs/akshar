@@ -1,5 +1,6 @@
 # Build & local runtime data
 /target
+crates/*/target/
 /akshar-data/
 akshar-data/
 corpus-cache/

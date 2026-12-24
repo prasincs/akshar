@@ -18,6 +18,11 @@
       "import": "./src/client.js",
       "default": "./src/client.js"
     },
+    "./direct": {
+      "types": "./src/direct.d.ts",
+      "import": "./src/direct.js",
+      "default": "./src/direct.js"
+    },
     "./webmcp": {
       "types": "./src/webmcp.d.ts",
       "import": "./src/webmcp.js",
@@ -30,6 +35,7 @@
   "files": [
     "src",
     "generated",
+    "wasm",
     "README.md"
   ]
 }

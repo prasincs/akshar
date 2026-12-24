@@ -3,6 +3,7 @@
 //! Public modules can be embedded directly in other Leptos/Rust applications:
 //! - [`pages`] (`DashboardPage`, `WorkbenchPage`, `ScratchpadPage`)
 //! - [`image_crop`] (`ImageCropModal`)
+//! - [`demo_tour`] (`DemoTourModal`)
 //! - [`issue_report`] (`IssueReportModal`, `CanvasImageState`, `DragState`, URL/Markdown builders)
 //! - [`share_state`] (CyberChef `#pdf=<url>` deep-link & portable state helpers)
 //! - [`api`] (dual-mode client switching between HTTP API and IndexedDB static-Wasm backend)
@@ -11,6 +12,7 @@
 
 pub mod a11y;
 pub mod api;
+pub mod demo_tour;
 pub mod image_crop;
 pub mod issue_report;
 #[cfg(feature = "static-wasm")]
@@ -20,6 +22,7 @@ pub mod share_state;
 pub mod vim;
 pub mod webmcp;
 
+pub use demo_tour::DemoTourModal;
 pub use image_crop::ImageCropModal;
 pub use issue_report::IssueReportModal;
 pub use pages::dashboard::DashboardPage;
@@ -46,6 +49,13 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub struct AdminTokenSignal(pub RwSignal<Option<String>>);
 
+/// Reactive context wrapper allowing pages to launch the interactive `DemoTourModal` at any step.
+#[derive(Clone, Copy)]
+pub struct DemoTourSignal {
+    pub open: RwSignal<bool>,
+    pub step: RwSignal<usize>,
+}
+
 fn detect_router_base() -> Cow<'static, str> {
     let base = api::app_base_path();
     if base.is_empty() {
@@ -67,14 +77,21 @@ pub fn App() -> impl IntoView {
     let toast = RwSignal::new(Option::<String>::None);
     let show_settings = RwSignal::new(false);
     let show_shortcuts = RwSignal::new(false);
+    let show_demo = RwSignal::new(false);
+    let demo_step = RwSignal::new(0usize);
     let settings_modal_ref = NodeRef::<leptos::html::Div>::new();
     let model_picker_ref = NodeRef::<leptos::html::Div>::new();
     let shortcuts_modal_ref = NodeRef::<leptos::html::Div>::new();
     let prev_focus_settings = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_picker = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
+    let prev_focus_demo = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
     provide_context(AdminTokenSignal(admin_token));
+    provide_context(DemoTourSignal {
+        open: show_demo,
+        step: demo_step,
+    });
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
     let api_format = RwSignal::new(ApiFormat::OpenAiCompatible);
@@ -146,6 +163,26 @@ pub fn App() -> impl IntoView {
         },
     );
     webmcp::register_sync_tool(
+        "akshar_set_demo_modal",
+        "Open or close the interactive feature walkthrough demo modal, optionally jumping to a 0-based step.",
+        json!({
+            "type": "object",
+            "properties": {
+                "open": { "type": "boolean" },
+                "step": { "type": "integer", "minimum": 0, "maximum": demo_tour::DEMO_STEP_COUNT - 1 }
+            },
+            "required": ["open"]
+        }),
+        move |args| {
+            let open = args.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(s) = args.get("step").and_then(|v| v.as_u64()) {
+                demo_step.set((s as usize).min(demo_tour::DEMO_STEP_COUNT - 1));
+            }
+            show_demo.set(open);
+            Ok(json!({ "demo_open": open, "demo_step": demo_step.get_untracked() }))
+        },
+    );
+    webmcp::register_sync_tool(
         "akshar_dismiss_toast",
         "Clear any active toast banner.",
         json!({ "type": "object", "properties": {} }),
@@ -204,6 +241,13 @@ pub fn App() -> impl IntoView {
         a11y::restore_focus(prev);
     };
 
+    let close_demo = move || {
+        show_demo.set(false);
+        let prev = prev_focus_demo.get_value();
+        prev_focus_demo.set_value(None);
+        a11y::restore_focus(prev);
+    };
+
     // Auto-focus modal containers on open
     Effect::new(move |_| {
         if show_settings.get()
@@ -235,6 +279,10 @@ pub fn App() -> impl IntoView {
                 close_model_picker();
                 return;
             }
+            if show_demo.get_untracked() {
+                close_demo();
+                return;
+            }
             if show_shortcuts.get_untracked() {
                 close_shortcuts();
                 return;
@@ -257,6 +305,10 @@ pub fn App() -> impl IntoView {
         }
         if ev.key() == "?" {
             ev.prevent_default();
+            if show_demo.get_untracked() {
+                close_demo();
+                return;
+            }
             if show_shortcuts.get_untracked() {
                 close_shortcuts();
             } else {
@@ -604,12 +656,37 @@ pub fn App() -> impl IntoView {
                 <button
                     type="button"
                     class="btn btn-sm"
+                    data-testid="open-demo-btn"
+                    aria-label="Interactive feature tour"
+                    aria-expanded=move || if show_demo.get() { "true" } else { "false" }
+                    title="Interactive feature tour & live demos"
+                    on:click=move |_| {
+                        if show_demo.get_untracked() {
+                            close_demo();
+                        } else {
+                            prev_focus_demo.set_value(a11y::capture_active_element());
+                            demo_step.set(0);
+                            show_demo.set(true);
+                        }
+                    }
+                >
+                    <span class="label-long">"Demo Tour"</span>
+                    <span class="label-short">"Demo"</span>
+                </button>
+
+                <button
+                    type="button"
+                    class="btn btn-sm"
                     data-testid="open-shortcuts-btn"
                     aria-label="Keyboard shortcuts"
                     aria-expanded=move || if show_shortcuts.get() { "true" } else { "false" }
                     title="Vim & Keyboard Shortcuts (?)"
                     on:click=move |_| {
-                        if show_shortcuts.get_untracked() {
+                        if show_demo.get_untracked() {
+                close_demo();
+                return;
+            }
+            if show_shortcuts.get_untracked() {
                             close_shortcuts();
                         } else {
                             prev_focus_shortcuts.set_value(a11y::capture_active_element());
@@ -726,6 +803,8 @@ pub fn App() -> impl IntoView {
                     </div>
                 </div>
             </footer>
+
+            <DemoTourModal open=show_demo step=demo_step on_close=close_demo />
 
             // Generalized AI Endpoint & Local llama.cpp Modal (zero hardcoded vendor presets)
             <Show when=move || show_settings.get()>
