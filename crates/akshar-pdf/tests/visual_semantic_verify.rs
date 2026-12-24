@@ -538,4 +538,51 @@ fn akshara_error_taxonomy_classifies_all_devanagari_failure_buckets() {
     assert_eq!(big_reph.dominant_kind, Some(AksharaErrorKind::RephR));
     assert!(big_reph.reph_r >= 55);
     assert_taxonomy_invariant(&big_reph);
+
+    // Regression tests from Carbon re-audit:
+    // (a) No false-positive RephR on unrelated same-side consonant Del+Ins across two words
+    let no_fp_reph = classify_akshara_errors("धर्म शर्म", "धर् शर्मम");
+    assert_eq!(no_fp_reph.reph_r, 0, "unrelated Del+Ins must not trigger RephR");
+    assert_eq!(no_fp_reph.consonant_vowel, 2);
+    assert_taxonomy_invariant(&no_fp_reph);
+
+    // (b) Drift-invariant RephR detection even after >= 3 fused spaces earlier in the string
+    let drifted_reph = classify_akshara_errors(
+        "उपाध्यक्ष विष्णु पौडेल सहित कार्य",
+        "उपाध्यक्षविष्णुपौडेलसहित कायर्",
+    );
+    assert_eq!(drifted_reph.reph_r, 2);
+    assert_eq!(drifted_reph.whitespace_split, 3);
+    assert_taxonomy_invariant(&drifted_reph);
+
+    // (c) No slice panic when rem_a / rem_b < 0.25 with whitespace only in an earlier chunk
+    let asym_a = format!("नेपाल {}", "क".repeat(94));
+    let asym_b = "ख ".repeat(1000);
+    let asym_tax = classify_akshara_errors(&asym_a, &asym_b);
+    assert_taxonomy_invariant(&asym_tax);
+
+    // (d) Single edit near 512-char boundary stays localized (no 221-edit desync)
+    let long_boundary_a: Vec<char> = format!(
+        "{} {} {} {}",
+        "क".repeat(400),
+        "ख".repeat(108),
+        "ग".repeat(100),
+        "घ".repeat(100)
+    )
+    .chars()
+    .collect();
+    let mut long_boundary_b = long_boundary_a.clone();
+    let pos = long_boundary_a
+        .iter()
+        .enumerate()
+        .skip(490)
+        .find_map(|(idx, &c)| (c == ' ').then_some(idx))
+        .expect("space near boundary");
+    long_boundary_b[pos] = 'क';
+    let boundary_str_a: String = long_boundary_a.iter().collect();
+    let boundary_str_b: String = long_boundary_b.iter().collect();
+    let boundary_tax = classify_akshara_errors(&boundary_str_a, &boundary_str_b);
+    assert_eq!(boundary_tax.total_edits, 1);
+    assert_eq!(boundary_tax.dominant_kind, Some(AksharaErrorKind::WhitespaceSplit));
+    assert_taxonomy_invariant(&boundary_tax);
 }
