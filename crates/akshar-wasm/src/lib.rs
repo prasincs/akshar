@@ -1,0 +1,70 @@
+//! Direct in-process WebAssembly library for JS/TS (`@akshar/sdk/direct`).
+//!
+//! Runs 100% offline in Node.js, Deno, Bun, Vite, and browsers with zero server
+//! and zero HTTP calls, exposing the exact same pure-Rust `akshar-transcode` and
+//! `akshar-types` engines used by the CLI and Web UI.
+
+use akshar_transcode::{
+    GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
+    lint_unicode_confidence as rs_lint_unicode_confidence,
+    romanized_to_devanagari as rs_romanized_to_devanagari, transcode as rs_transcode,
+    transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
+};
+use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
+use wasm_bindgen::prelude::*;
+
+fn parse_font(label: &str) -> Result<LegacyFont, JsValue> {
+    LegacyFont::from_label(label)
+        .ok_or_else(|| JsValue::from_str(&format!("Unknown legacy font: {label}")))
+}
+
+fn parse_grammar_mode(label: &str) -> Result<GrammarMode, JsValue> {
+    GrammarMode::from_label(label)
+        .ok_or_else(|| JsValue::from_str(&format!("Unknown grammar mode: {label}")))
+}
+
+#[wasm_bindgen]
+pub fn version() -> String {
+    BUILD_VERSION.to_string()
+}
+
+#[wasm_bindgen]
+pub fn transcode(text: &str, font: Option<String>) -> Result<String, JsValue> {
+    let f = parse_font(font.as_deref().unwrap_or("Preeti"))?;
+    Ok(rs_transcode(text, f))
+}
+
+#[wasm_bindgen(js_name = transcodeMixed)]
+pub fn transcode_mixed(text: &str, font: Option<String>) -> Result<String, JsValue> {
+    let f = parse_font(font.as_deref().unwrap_or("Preeti"))?;
+    Ok(rs_transcode_mixed(text, f))
+}
+
+#[wasm_bindgen(js_name = unicodeToPreeti)]
+pub fn unicode_to_preeti(text: &str) -> String {
+    rs_unicode_to_preeti(text)
+}
+
+#[wasm_bindgen(js_name = romanizedToDevanagari)]
+pub fn romanized_to_devanagari(text: &str) -> String {
+    rs_romanized_to_devanagari(text)
+}
+
+#[wasm_bindgen(js_name = lintUnicodeConfidenceJson)]
+pub fn lint_unicode_confidence_json(text: &str) -> Result<String, JsValue> {
+    serde_json::to_string(&rs_lint_unicode_confidence(text))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = checkNepaliGrammarJson)]
+pub fn check_nepali_grammar_json(text: &str, mode: Option<String>) -> Result<String, JsValue> {
+    let m = parse_grammar_mode(mode.as_deref().unwrap_or("editorial"))?;
+    serde_json::to_string(&rs_check_nepali_grammar(text, m))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = extractBsDatesJson)]
+pub fn extract_bs_dates_json(text: &str) -> Result<String, JsValue> {
+    serde_json::to_string(&rs_extract_bs_dates(text))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}

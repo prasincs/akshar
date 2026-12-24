@@ -49,6 +49,7 @@ pub fn DashboardPage(
     let url_input = RwSignal::new(String::new());
     let url_trigger_seq = StoredValue::new_local(0u64);
     let share_trigger = use_context::<RwSignal<Option<(u64, share_state::PdfShareTarget)>>>();
+    let demo_signal = use_context::<crate::DemoTourSignal>();
     let navigate = use_navigate();
 
     // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
@@ -419,8 +420,21 @@ pub fn DashboardPage(
                             }}
                         </p>
                     </div>
-                    <div class="row" style="gap: 0.45rem; flex-shrink: 0;">
-                        <A href=api::app_route("/scratchpad") attr:class="btn btn-primary">"Wasm Scratchpad"</A>
+                    <div class="row" style="gap: 0.45rem; flex-shrink: 0; flex-wrap: wrap;">
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            data-testid="hero-demo-btn"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(0);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "Demo Tour"
+                        </button>
+                        <A href=api::app_route("/scratchpad") attr:class="btn">"Wasm Scratchpad"</A>
                         <a
                             href="https://github.com/prasincs/akshar"
                             target="_blank"
@@ -958,6 +972,167 @@ pub fn DashboardPage(
                     </Show>
                 </Show>
             </div>
+
+            // Features & Capabilities Overview (Feature-Freeze Reference)
+            <section class="card features-overview-card" data-testid="features-overview-card" aria-labelledby="features-overview-heading">
+                <div class="row" style="justify-content: space-between; align-items: baseline; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
+                    <div>
+                        <h2 id="features-overview-heading" style="margin: 0; font-size: 1.15rem;">
+                            "Features & Capabilities"
+                        </h2>
+                        <p style="margin: 0.15rem 0 0; font-size: 0.84rem; color: var(--ink-muted);">
+                            "100% pure-Rust library, CLI, server, and zero-backend browser Wasm toolkit."
+                        </p>
+                    </div>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="features-launch-tour-btn"
+                        on:click=move |_| {
+                            if let Some(d) = demo_signal {
+                                d.step.set(0);
+                                d.open.set(true);
+                            }
+                        }
+                    >
+                        "Launch Interactive Tour →"
+                    </button>
+                </div>
+
+                <div class="features-grid">
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"Legacy TTF Transcoding"</strong>
+                            <span class="badge badge-ok">"akshar-transcode"</span>
+                        </div>
+                        <p>"Preeti, Kantipur, Fontasy Himali TT, Sagarmatha, Kanchan & PCS NEPALI → Unicode Devanagari, PUA U+F0xx normalization, reverse Preeti export, and inline English preservation."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            data-testid="feature-try-legacy"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(1);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "Try live demo →"
+                        </button>
+                    </div>
+
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"Romanized IME & BS → AD Dates"</strong>
+                            <span class="badge badge-ok">"nepdate"</span>
+                        </div>
+                        <p>"Phonetic Romanized Nepali typing ("<code>"kaaryaalaya"</code>" → "<code>"कार्यालय"</code>") and automatic Bikram Sambat to ISO Gregorian date extraction across Devanagari and ASCII numerals."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            data-testid="feature-try-romanized"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(2);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "Try live demo →"
+                        </button>
+                    </div>
+
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"PDF & Archival Image Engine"</strong>
+                            <span class="badge">"akshar-pdf"</span>
+                        </div>
+                        <p>"Poisoned Kalimati CMap repair, ZWNJ & UTF-8/16 BOMs, 2 Tr / 6 Tr faux-bold & hybrid 3 Tr OCR layers, column-major reading order, hayro rendering, krilla + rustybuzz export, and archival scan crop/CV."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(3);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "Explore pipeline →"
+                        </button>
+                    </div>
+
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"Grammar Check & Visual Verify"</strong>
+                            <span class="badge badge-warn">"2-tier QA"</span>
+                        </div>
+                        <p>"Confidence Linter, legal-safe orthotactic grammar check (Editorial / Strict), optional "<code>"--features varnavinyas"</code>" (118× faster fork), and Patience-LIS + Hirschberg "<code>"verify-visual"</code>" with 9-bucket error taxonomy."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            data-testid="feature-try-grammar"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(4);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "Try live checker →"
+                        </button>
+                    </div>
+
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"Search, Vim & Accessibility"</strong>
+                            <span class="badge">"WCAG 2.1 AA"</span>
+                        </div>
+                        <p>"Exact, regex, whole-word, and fuzzy orthographic search, pure-Rust CharBM25 retrieval, count-prefixed Vim motions ("<code>"5j"</code>", "<code>"12G"</code>", "<code>"gg"</code>", "<code>"/"</code>", "<code>"3n"</code>"), mobile/foldable focus mode, and focus-trapped modals."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(5);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "See shortcuts & UX →"
+                        </button>
+                    </div>
+
+                    <div class="feature-card">
+                        <div class="feature-card-head">
+                            <strong>"CLI, Optional AI & WebMCP"</strong>
+                            <span class="badge">"6 subcommands"</span>
+                        </div>
+                        <p><code>"serve"</code>", "<code>"convert"</code>", "<code>"check-grammar"</code>", "<code>"verify-visual"</code>", "<code>"fetch-corpus"</code>", and "<code>"export-feedback"</code>", plus SQLite-WAL leased job queue, BYOK OpenAI/Anthropic or local "<code>"llama.cpp"</code>", and "<code>"navigator.modelContext"</code>" bridge."</p>
+                        <button
+                            type="button"
+                            class="feature-try-link"
+                            on:click=move |_| {
+                                if let Some(d) = demo_signal {
+                                    d.step.set(6);
+                                    d.open.set(true);
+                                }
+                            }
+                        >
+                            "CLI & AI summary →"
+                        </button>
+                    </div>
+                </div>
+
+                <div class="features-flag-strip">
+                    <span class="features-flag-label">"Cargo features:"</span>
+                    <code>"static-wasm"</code>
+                    <code>"image-preprocess"</code>
+                    <code>"varnavinyas"</code>
+                    <code>"ts-export"</code>
+                    <span class="features-flag-label" style="margin-left: auto;">"License: MIT OR Apache-2.0"</span>
+                </div>
+            </section>
 
             <Show when=move || pending_crop_image.get().is_some()>
                 {
