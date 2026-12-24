@@ -10,6 +10,7 @@ authors.workspace = true
 [features]
 default = []
 image-preprocess = ["akshar-types/image-preprocess", "akshar-pdf/image-preprocess"]
+varnavinyas = ["dep:varnavinyas-parikshak"]
 
 [[bin]]
 name = "akshar"
@@ -40,6 +41,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+varnavinyas-parikshak = { git = "https://github.com/prasincs/varnavinyas.git", rev = "0f27bfeaec43f0d169b1d135567232b29836a542", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

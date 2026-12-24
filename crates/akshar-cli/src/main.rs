@@ -99,6 +99,9 @@ enum Commands {
         /// Strictness mode: editorial (legal-doc safe default) or strict
         #[arg(long, value_enum, default_value_t = GrammarModeArg::Editorial)]
         mode: GrammarModeArg,
+        /// Engine: orthotactics (built-in, default), varnavinyas, or both (latter two require `--features varnavinyas`)
+        #[arg(long, value_enum, default_value_t = GrammarEngineArg::Orthotactics)]
+        engine: GrammarEngineArg,
         /// Filter output items: all, flagged, clean, or errors
         #[arg(long, value_enum, default_value_t = GrammarFilterArg::Flagged)]
         filter: GrammarFilterArg,
@@ -115,6 +118,13 @@ enum Commands {
 enum GrammarModeArg {
     Editorial,
     Strict,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GrammarEngineArg {
+    Orthotactics,
+    Varnavinyas,
+    Both,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -433,6 +443,7 @@ async fn main() -> Result<()> {
         Commands::CheckGrammar {
             input,
             mode,
+            engine,
             filter,
             format,
             fail_on_error,
@@ -443,6 +454,16 @@ async fn main() -> Result<()> {
                 block: usize,
                 text: String,
                 report: GrammarReport,
+            }
+
+            if matches!(
+                engine,
+                GrammarEngineArg::Varnavinyas | GrammarEngineArg::Both
+            ) && !cfg!(feature = "varnavinyas")
+            {
+                bail!(
+                    "`--engine varnavinyas|both` requires building with `--features varnavinyas`"
+                );
             }
 
             let gmode = match mode {
@@ -462,7 +483,7 @@ async fn main() -> Result<()> {
                         page: None,
                         block: idx + 1,
                         text: line.to_string(),
-                        report: check_nepali_grammar(line, gmode),
+                        report: run_grammar_check(line, gmode, engine),
                     })
                     .collect()
             } else if input
@@ -476,7 +497,7 @@ async fn main() -> Result<()> {
                 let mut out = Vec::new();
                 for page in extracted.pages {
                     for blk in page.blocks {
-                        let report = check_nepali_grammar(&blk.transcoded_text, gmode);
+                        let report = run_grammar_check(&blk.transcoded_text, gmode, engine);
                         out.push(GrammarItem {
                             page: Some(page.page_number),
                             block: blk.block_order,
@@ -496,7 +517,7 @@ async fn main() -> Result<()> {
                         page: None,
                         block: idx + 1,
                         text: line.to_string(),
-                        report: check_nepali_grammar(line, gmode),
+                        report: run_grammar_check(line, gmode, engine),
                     })
                     .collect()
             };
@@ -722,6 +743,79 @@ fn render_visual_report_html(title: &str, report: &DocumentVisualReport) -> Stri
     }
     out.push_str("</body></html>");
     out
+}
+
+fn run_grammar_check(text: &str, mode: GrammarMode, engine: GrammarEngineArg) -> GrammarReport {
+    #[cfg_attr(not(feature = "varnavinyas"), allow(unused_mut))]
+    let mut report = match engine {
+        GrammarEngineArg::Orthotactics | GrammarEngineArg::Both => {
+            check_nepali_grammar(text, mode)
+        }
+        GrammarEngineArg::Varnavinyas => GrammarReport::empty(mode),
+    };
+
+    #[cfg(feature = "varnavinyas")]
+    if matches!(
+        engine,
+        GrammarEngineArg::Varnavinyas | GrammarEngineArg::Both
+    ) {
+        use akshar_transcode::{GrammarIssue, GrammarSeverity};
+        use varnavinyas_parikshak::{
+            CheckOptions, DiagnosticKind, OrthographyMode, PunctuationMode, check_text_with_options,
+        };
+
+        let opts = match mode {
+            GrammarMode::Strict => CheckOptions {
+                grammar: false,
+                orthography_mode: OrthographyMode::AcademyStrict,
+                punctuation_mode: PunctuationMode::Strict,
+                include_noop_heuristics: false,
+            },
+            _ => CheckOptions {
+                grammar: false,
+                orthography_mode: OrthographyMode::CommonEditorial,
+                punctuation_mode: PunctuationMode::NormalizedEditorial,
+                include_noop_heuristics: false,
+            },
+        };
+        for d in check_text_with_options(text, opts) {
+            let severity = match d.kind {
+                DiagnosticKind::Error => GrammarSeverity::Error,
+                DiagnosticKind::Ambiguous => GrammarSeverity::Ambiguous,
+                DiagnosticKind::Variant => GrammarSeverity::Variant,
+            };
+            let suggestion = (!d.correction.is_empty() && d.correction != d.incorrect)
+                .then_some(d.correction);
+            report.issues.push(GrammarIssue {
+                span: d.span,
+                token: d.incorrect,
+                suggestion,
+                category: d.category.as_code().to_string(),
+                severity,
+                source: "varnavinyas".to_string(),
+                message: d.explanation,
+            });
+        }
+        report.error_count = report
+            .issues
+            .iter()
+            .filter(|i| i.severity == GrammarSeverity::Error)
+            .count();
+        report.ambiguous_count = report
+            .issues
+            .iter()
+            .filter(|i| i.severity == GrammarSeverity::Ambiguous)
+            .count();
+        report.variant_count = report
+            .issues
+            .iter()
+            .filter(|i| i.severity == GrammarSeverity::Variant)
+            .count();
+        report.issue_count = report.issues.len();
+        report.clean = report.issue_count == 0;
+    }
+
+    report
 }
 
 fn write_text_output(path: Option<&std::path::Path>, content: &str) -> Result<()> {
