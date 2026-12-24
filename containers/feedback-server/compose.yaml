@@ -1,0 +1,88 @@
+# Single-host deployment for akshar standalone feedback server + optional workers.
+#
+# Default (SQLite WAL server only):
+#   export AKSHAR_ADMIN_TOKEN="$(openssl rand -hex 32)"
+#   docker compose -f containers/feedback-server/compose.yaml up --build -d
+#
+# Optional profiles:
+#   --profile llama      Local llama-server speaking /v1/chat/completions
+#   --profile vllm       GPU-backed vLLM server speaking /v1/chat/completions
+#   --profile tesseract  Containerized Tesseract (nep+eng) fallback OCR sidecar
+
+services:
+  akshar-server:
+    build:
+      context: ../..
+      dockerfile: containers/feedback-server/Containerfile
+    image: akshar-feedback-server:local
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      AKSHAR_ADMIN_TOKEN: ${AKSHAR_ADMIN_TOKEN:?Set AKSHAR_ADMIN_TOKEN for --public-corpus mode}
+      AKSHAR_OPENAI_BASE_URL: ${AKSHAR_OPENAI_BASE_URL:-}
+      AKSHAR_OPENAI_API_KEY: ${AKSHAR_OPENAI_API_KEY:-}
+      AKSHAR_VISION_MODEL: ${AKSHAR_VISION_MODEL:-}
+      AKSHAR_TEXT_MODEL: ${AKSHAR_TEXT_MODEL:-}
+    volumes:
+      - ${AKSHAR_DATA_DIR:-./akshar-data}:/data
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "3000"
+      - --data-dir
+      - /data
+      - --public-corpus
+
+  llama-server:
+    profiles: ["llama"]
+    image: ghcr.io/ggerganov/llama.cpp:server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+    command:
+      - -m
+      - /models/${LLAMA_MODEL_FILE:-model.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -c
+      - "4096"
+
+  vllm:
+    profiles: ["vllm"]
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:-}
+    command:
+      - --model
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-VL-7B-Instruct}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  tesseract-ocr:
+    profiles: ["tesseract"]
+    build:
+      context: ../tesseract-ocr
+      dockerfile: Containerfile
+    image: akshar-tesseract:local
+    volumes:
+      - ${AKSHAR_DATA_DIR:-./akshar-data}/cache:/work:ro

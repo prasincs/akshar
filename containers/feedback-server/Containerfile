@@ -1,0 +1,39 @@
+# Standalone pure-Rust akshar feedback & leased-queue server.
+# Keeps zero Python/Node/C++ OCR dependencies inside the server image.
+#
+# Build with Apple container (macOS):
+#   container build -t akshar-feedback-server:local -f containers/feedback-server/Containerfile .
+#
+# Build with Docker:
+#   docker build -t akshar-feedback-server:local -f containers/feedback-server/Containerfile .
+#
+# Note: Build the Wasm UI assets first (`cargo xtask build-web-release`) if you want
+# the embedded web workbench served alongside the REST/WebMCP API.
+
+FROM rust:1.92-bookworm AS builder
+
+WORKDIR /src
+COPY . .
+
+RUN mkdir -p target/trunk-dist && cargo build --release --locked -p akshar-cli --bin akshar
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /data --uid 10001 akshar
+
+COPY --from=builder /src/target/release/akshar /usr/local/bin/akshar
+
+USER akshar
+WORKDIR /data
+VOLUME ["/data"]
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:3000/api/config || exit 1
+
+ENTRYPOINT ["/usr/local/bin/akshar"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "3000", "--data-dir", "/data", "--public-corpus"]
