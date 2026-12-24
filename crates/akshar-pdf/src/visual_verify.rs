@@ -269,18 +269,33 @@ impl AksharaErrorTaxonomy {
         }
     }
 
+    fn dominant_tie_priority(kind: AksharaErrorKind) -> usize {
+        match kind {
+            AksharaErrorKind::MatraOrder => 0,
+            AksharaErrorKind::ConjunctHalant => 1,
+            AksharaErrorKind::RephR => 2,
+            AksharaErrorKind::NuktaBindu => 3,
+            AksharaErrorKind::WhitespaceSplit => 4,
+            AksharaErrorKind::DigitScript => 5,
+            AksharaErrorKind::LatinMistranscode => 6,
+            AksharaErrorKind::ConsonantVowel => 7,
+            AksharaErrorKind::PunctuationOther => 8,
+        }
+    }
+
     fn recompute_dominant(&mut self) {
         self.dominant_kind = if self.total_edits == 0 {
             None
         } else {
-            // Tie-break toward the earliest (most specific structural Devanagari) bucket,
-            // never catch-all `PunctuationOther`.
+            // Tie-break toward structural Devanagari buckets before whitespace/script/catch-all.
             self.as_ordered_pairs()
                 .into_iter()
-                .enumerate()
-                .max_by(|(i, (_, a)), (j, (_, b))| a.cmp(b).then_with(|| j.cmp(i)))
-                .filter(|(_, (_, count))| *count > 0)
-                .map(|(_, (kind, _))| kind)
+                .filter(|(_, count)| *count > 0)
+                .max_by(|(ka, a), (kb, b)| {
+                    a.cmp(b)
+                        .then_with(|| Self::dominant_tie_priority(*kb).cmp(&Self::dominant_tie_priority(*ka)))
+                })
+                .map(|(kind, _)| kind)
         };
     }
 }
@@ -1534,20 +1549,54 @@ pub fn verify_extracted_document_visually(
     })
 }
 
+/// Decompose Unicode Canonical Composition Exclusion Devanagari nukta code points
+/// (`U+0929`, `U+0931`, `U+0934`, `U+0958..=U+095F`) to official NFC `base + U+093C`.
+#[inline]
+fn decompose_devanagari_nukta(ch: char) -> Option<(char, char)> {
+    let base = match ch {
+        '\u{0929}' => '\u{0928}', // ऩ -> न + ़
+        '\u{0931}' => '\u{0930}', // ऱ -> र + ़
+        '\u{0934}' => '\u{0933}', // ऴ -> ळ + ़
+        '\u{0958}' => '\u{0915}', // क़ -> क + ़
+        '\u{0959}' => '\u{0916}', // ख़ -> ख + ़
+        '\u{095A}' => '\u{0917}', // ग़ -> ग + ़
+        '\u{095B}' => '\u{091C}', // ज़ -> ज + ़
+        '\u{095C}' => '\u{0921}', // ड़ -> ड + ़
+        '\u{095D}' => '\u{0922}', // ढ़ -> ढ + ़
+        '\u{095E}' => '\u{092B}', // फ़ -> फ + ़
+        '\u{095F}' => '\u{092F}', // य़ -> य + ़
+        _ => return None,
+    };
+    Some((base, '\u{093C}'))
+}
+
 /// Normalize text for human-reading semantic comparison:
-/// collapses whitespace, normalizes punctuation dashes/quotes and spacing around dandas (`।`),
+/// collapses all Unicode whitespace, strips soft hyphens / invisible formatters,
+/// canonicalizes excluded Devanagari nukta code points to NFC `base + U+093C`,
+/// and normalizes punctuation dashes/quotes and spacing around dandas (`।`),
 /// while strictly preserving every Devanagari letter, matra, halant, bindu, and digit script.
 fn normalize_semantic_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
     for ch in s.chars() {
-        let mapped = match ch {
-            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\t' | '\r' | '\n' => ' ',
-            '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
-            '\u{2018}' | '\u{2019}' => '\'',
-            '\u{201C}' | '\u{201D}' => '"',
-            '\u{200B}' | '\u{FEFF}' => continue,
-            other => other,
+        if matches!(ch, '\u{00AD}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}') {
+            continue;
+        }
+        if let Some((base, nukta)) = decompose_devanagari_nukta(ch) {
+            out.push(base);
+            out.push(nukta);
+            prev_space = false;
+            continue;
+        }
+        let mapped = if ch.is_whitespace() {
+            ' '
+        } else {
+            match ch {
+                '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+                '\u{2018}' | '\u{2019}' => '\'',
+                '\u{201C}' | '\u{201D}' => '"',
+                other => other,
+            }
         };
         if mapped == ' ' {
             if !prev_space {
@@ -1569,12 +1618,30 @@ fn normalize_semantic_text(s: &str) -> String {
 }
 
 fn levenshtein_distance<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    let mut prefix = 0usize;
+    let min_len = a.len().min(b.len());
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    if prefix == a.len() && prefix == b.len() {
+        return 0;
+    }
+    let a = &a[prefix..];
+    let b = &b[prefix..];
+    let mut suffix = 0usize;
+    let max_suffix = a.len().min(b.len());
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let a = &a[..a.len() - suffix];
+    let b = &b[..b.len() - suffix];
     if a.is_empty() {
         return b.len();
     }
     if b.is_empty() {
         return a.len();
     }
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut curr = vec![0usize; b.len() + 1];
     for (i, ca) in a.iter().enumerate() {
@@ -1607,7 +1674,13 @@ pub fn semantic_text_similarity(
 
     let chars_a: Vec<char> = norm_a.chars().collect();
     let chars_b: Vec<char> = norm_b.chars().collect();
-    let char_similarity = norm_similarity(&chars_a, &chars_b);
+    let error_taxonomy = classify_akshara_error_chars(&chars_a, &chars_b);
+    let max_chars = chars_a.len().max(chars_b.len());
+    let char_similarity = if max_chars == 0 {
+        1.0
+    } else {
+        (1.0 - error_taxonomy.total_edits as f32 / max_chars as f32).clamp(0.0, 1.0)
+    };
 
     let words_a: Vec<&str> = norm_a.split_whitespace().collect();
     let words_b: Vec<&str> = norm_b.split_whitespace().collect();
@@ -1625,11 +1698,10 @@ pub fn semantic_text_similarity(
     let dev_digits_b = chars_b.iter().filter(|c| ('०'..='९').contains(c)).count();
     let asc_digits_a = chars_a.iter().filter(|c| c.is_ascii_digit()).count();
     let asc_digits_b = chars_b.iter().filter(|c| c.is_ascii_digit()).count();
-    let digit_script_mismatch = (dev_digits_a > 0 && dev_digits_b == 0 && asc_digits_b > 0)
-        || (asc_digits_a > 0 && asc_digits_b == 0 && dev_digits_b > 0);
+    let digit_script_mismatch = error_taxonomy.digit_script > 0
+        && ((dev_digits_a > 0 && asc_digits_b > 0) || (asc_digits_a > 0 && dev_digits_b > 0));
 
     let semantic_score = (0.60 * char_similarity + 0.40 * word_similarity).clamp(0.0, 1.0);
-    let error_taxonomy = classify_akshara_error_chars(&chars_a, &chars_b);
 
     SemanticTextSimilarity {
         char_similarity,
@@ -1683,6 +1755,25 @@ fn is_danda_or_punct(ch: char) -> bool {
     matches!(ch, '।' | '॥' | '\u{0970}') || ch.is_ascii_punctuation()
 }
 
+#[inline]
+fn is_preeti_only_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        ']' | '[' | '{' | '}' | '\\' | '|' | '/' | '^' | '~' | '`' | '@' | '#' | '$' | '%' | '&' | '*' | '+' | '=' | '<' | '>' | '_'
+    )
+}
+
+#[inline]
+fn is_combining_or_joiner(ch: char) -> bool {
+    is_devanagari_matra(ch) || is_halant_or_joiner(ch) || matches!(ch, '\u{0900}'..='\u{0903}' | '\u{093C}')
+}
+
+fn has_devanagari_near(seq: &[char], idx: usize, radius: usize) -> bool {
+    let lo = idx.saturating_sub(radius);
+    let hi = idx.saturating_add(radius + 1).min(seq.len());
+    seq[lo..hi].iter().any(|&c| is_devanagari_char(c))
+}
+
 fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
     let ch = seq[idx];
     let prev = idx.checked_sub(1).and_then(|p| seq.get(p).copied());
@@ -1690,6 +1781,8 @@ fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
     match ch {
         'र' => prev == Some('\u{094D}') || next == Some('\u{094D}'),
         '\u{094D}' => prev == Some('र') || next == Some('र'),
+        // Eyelash-ra (`र्‍`, e.g., `गर्‍यो` vs `गर्यो`): ZWJ immediately after `['र', '्']`.
+        '\u{200D}' => idx >= 2 && seq[idx - 2] == 'र' && seq[idx - 1] == '\u{094D}',
         _ => false,
     }
 }
@@ -1706,23 +1799,49 @@ enum RephSide {
     After,
 }
 
+/// Return the start of an intact *reph* pair `['र', '\u{094D}']` immediately after `pos`,
+/// allowing an optional single nukta (`U+093C`) between the edited letter and *reph*.
+#[inline]
+fn reph_after_pos(seq: &[char], pos: usize) -> Option<usize> {
+    if is_reph_at(seq, pos) {
+        Some(pos)
+    } else if seq.get(pos) == Some(&'\u{093C}') && is_reph_at(seq, pos + 1) {
+        Some(pos + 1)
+    } else {
+        None
+    }
+}
+
+/// Return the start of an intact *reph* pair `['र', '\u{094D}']` immediately before `pos`,
+/// allowing an optional single nukta (`U+093C`) between *reph* and the edited letter.
+#[inline]
+fn reph_before_pos(seq: &[char], pos: usize) -> Option<usize> {
+    if pos >= 2 && is_reph_at(seq, pos - 2) {
+        Some(pos - 2)
+    } else if pos >= 3 && seq[pos - 1] == '\u{093C}' && is_reph_at(seq, pos - 3) {
+        Some(pos - 3)
+    } else {
+        None
+    }
+}
+
 /// Record the matched `(RephSide, reph_a, reph_b)` anchor if `Del`/`Ins` sits immediately before
 /// or after an intact *reph* pair `['र', '\u{094D}']` aligned across both `a` and `b`.
 fn reph_del_anchor(a: &[char], b: &[char], a_idx: usize, j: usize) -> Option<(RephSide, usize, usize)> {
-    if a_idx >= 2 && is_reph_at(a, a_idx - 2) && j >= 2 && is_reph_at(b, j - 2) {
-        Some((RephSide::After, a_idx - 2, j - 2))
-    } else if is_reph_at(a, a_idx + 1) && is_reph_at(b, j) {
-        Some((RephSide::Before, a_idx + 1, j))
+    if let (Some(ra), Some(rb)) = (reph_before_pos(a, a_idx), reph_before_pos(b, j)) {
+        Some((RephSide::After, ra, rb))
+    } else if let (Some(ra), Some(rb)) = (reph_after_pos(a, a_idx + 1), reph_after_pos(b, j)) {
+        Some((RephSide::Before, ra, rb))
     } else {
         None
     }
 }
 
 fn reph_ins_anchor(a: &[char], b: &[char], i: usize, b_idx: usize) -> Option<(RephSide, usize, usize)> {
-    if b_idx >= 2 && is_reph_at(b, b_idx - 2) && i >= 2 && is_reph_at(a, i - 2) {
-        Some((RephSide::After, i - 2, b_idx - 2))
-    } else if is_reph_at(b, b_idx + 1) && is_reph_at(a, i) {
-        Some((RephSide::Before, i, b_idx + 1))
+    if let (Some(ra), Some(rb)) = (reph_before_pos(a, i), reph_before_pos(b, b_idx)) {
+        Some((RephSide::After, ra, rb))
+    } else if let (Some(ra), Some(rb)) = (reph_after_pos(a, i), reph_after_pos(b, b_idx + 1)) {
+        Some((RephSide::Before, ra, rb))
     } else {
         None
     }
@@ -1743,7 +1862,7 @@ fn classify_single_char(ch: char, in_ra_halant_ctx: bool, cross_script_dev: bool
         AksharaErrorKind::MatraOrder
     } else if is_devanagari_letter(ch) {
         AksharaErrorKind::ConsonantVowel
-    } else if cross_script_dev && ch.is_ascii_alphabetic() {
+    } else if cross_script_dev && (ch.is_ascii_alphabetic() || is_preeti_only_symbol(ch)) {
         AksharaErrorKind::LatinMistranscode
     } else {
         AksharaErrorKind::PunctuationOther
@@ -1770,7 +1889,7 @@ fn classify_edit_pair(
     if is_danda_or_punct(ca) && is_danda_or_punct(cb) {
         return AksharaErrorKind::PunctuationOther;
     }
-    if (a_dev && cb.is_ascii_punctuation()) || (b_dev && ca.is_ascii_punctuation()) {
+    if (a_dev && is_preeti_only_symbol(cb)) || (b_dev && is_preeti_only_symbol(ca)) {
         return AksharaErrorKind::LatinMistranscode;
     }
     if ra_ctx_a || ra_ctx_b {
@@ -1791,55 +1910,255 @@ fn classify_edit_pair(
     AksharaErrorKind::PunctuationOther
 }
 
-/// Find a synchronized split point `(end_a, end_b)` strictly after `(ai, bi)` and within
-/// `max_len`, preferring a shared 4-char whitespace-leading anchor near the proportional target.
-fn find_synced_chunk_end(
-    a: &[char],
-    b: &[char],
-    ai: usize,
-    bi: usize,
-    step_a: usize,
-    step_b: usize,
-    max_len: usize,
-) -> (usize, usize) {
-    let max_a = (ai + max_len).min(a.len());
-    let max_b = (bi + max_len).min(b.len());
-    let target_a = (ai + step_a).min(max_a);
-    let target_b = (bi + step_b).min(max_b);
-
-    // 1. Prefer a shared 4-char whitespace-starting anchor so edits cannot desynchronize chunks.
-    let anchor_lo_a = target_a.saturating_sub(max_len / 4).max(ai + 1);
-    let anchor_lo_b = target_b.saturating_sub(48).max(bi + 1);
-    let anchor_hi_b = (target_b + 48).min(max_b);
-    for pa in (anchor_lo_a..=target_a).rev() {
-        if pa + 4 <= a.len() && a[pa].is_whitespace() {
-            let needle = &a[pa..pa + 4];
-            if anchor_lo_b + 4 <= anchor_hi_b {
-                for pb in anchor_lo_b..=(anchor_hi_b - 4) {
-                    if &b[pb..pb + 4] == needle {
-                        return (pa, pb);
-                    }
-                }
-            }
+/// Snap `idx` strictly inside `(1..seq.len())` to avoid splitting a Devanagari combining
+/// sequence or `['र', '्']` / `['्', 'र']` pair when bisecting in Hirschberg alignment.
+fn snap_to_cluster_boundary(seq: &[char], idx: usize) -> usize {
+    let len = seq.len();
+    let clamped = idx.clamp(1, len - 1);
+    let is_split_bad = |p: usize| -> bool {
+        if p == 0 || p >= len {
+            return false;
+        }
+        is_combining_or_joiner(seq[p])
+            || (seq[p - 1] == '\u{094D}' && seq[p] == 'र')
+            || (seq[p - 1] == 'र' && seq[p] == '\u{094D}')
+    };
+    if !is_split_bad(clamped) {
+        return clamped;
+    }
+    for delta in 1..=8usize {
+        if clamped + delta < len && !is_split_bad(clamped + delta) {
+            return clamped + delta;
+        }
+        if clamped > delta && !is_split_bad(clamped - delta) {
+            return clamped - delta;
         }
     }
-
-    // 2. Fallback: tight whitespace snap strictly past chunk start (`> ai`, `> bi`).
-    let end_a = align_chunk_boundary(a, ai, target_a, 16);
-    let end_b = align_chunk_boundary(b, bi, target_b, 16);
-    (end_a, end_b)
+    clamped
 }
 
-fn align_chunk_boundary(seq: &[char], start: usize, target_end: usize, search_back: usize) -> usize {
-    if target_end >= seq.len() {
-        return seq.len();
+/// Trim identical prefix/suffix from `(a, b)` while keeping 2 chars of *reph* context and
+/// never cutting inside a Devanagari combining sequence.
+fn trim_shared_context<'a>(a: &'a [char], b: &'a [char]) -> (&'a [char], &'a [char]) {
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
     }
-    let lo = target_end.saturating_sub(search_back).max(start + 1);
-    let hi = target_end.min(seq.len()).max(start + 1);
-    (lo..=hi)
-        .rev()
-        .find(|&idx| seq.get(idx).is_some_and(|c| c.is_whitespace()))
-        .unwrap_or(hi)
+    if prefix == a.len() && prefix == b.len() {
+        return (&[], &[]);
+    }
+    let mut start = prefix.saturating_sub(2);
+    let min_start = start.saturating_sub(6);
+    while start > min_start
+        && (is_combining_or_joiner(a[start])
+            || (a[start - 1] == '\u{094D}' && a[start] == 'र'))
+    {
+        start -= 1;
+    }
+
+    let max_suffix = (a.len() - start).min(b.len() - start);
+    let mut suffix = 0usize;
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut keep_suffix = suffix.saturating_sub(2);
+    let min_keep = keep_suffix.saturating_sub(6);
+    while keep_suffix > min_keep {
+        let pos_a = a.len() - keep_suffix;
+        if pos_a < a.len()
+            && (is_combining_or_joiner(a[pos_a])
+                || (pos_a > 0 && a[pos_a - 1] == '\u{094D}' && a[pos_a] == 'र'))
+        {
+            keep_suffix -= 1;
+        } else {
+            break;
+        }
+    }
+    (&a[start..a.len() - keep_suffix], &b[start..b.len() - keep_suffix])
+}
+
+/// Extract whitespace-delimited token byte spans `(start, end)` from `seq`.
+fn whitespace_tokens(seq: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < seq.len() {
+        while i < seq.len() && seq[i].is_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < seq.len() && !seq[i].is_whitespace() {
+            i += 1;
+        }
+        if i > start {
+            out.push((start, i));
+        }
+    }
+    out
+}
+
+/// Patience-LIS backbone: return strictly ordered `(a_start, a_end, b_start, b_end)` anchors
+/// for tokens occurring **exactly once** in `a` and **exactly once** in `b`.
+fn patience_unique_anchors(a: &[char], b: &[char]) -> Vec<(usize, usize, usize, usize)> {
+    let toks_a = whitespace_tokens(a);
+    let toks_b = whitespace_tokens(b);
+    if toks_a.is_empty() || toks_b.is_empty() {
+        return Vec::new();
+    }
+    let mut map_a: std::collections::HashMap<&[char], (usize, usize, usize)> =
+        std::collections::HashMap::with_capacity(toks_a.len());
+    for (s, e) in toks_a {
+        let slice = &a[s..e];
+        map_a
+            .entry(slice)
+            .and_modify(|entry| entry.0 += 1)
+            .or_insert((1, s, e));
+    }
+    let mut map_b: std::collections::HashMap<&[char], (usize, usize, usize)> =
+        std::collections::HashMap::with_capacity(toks_b.len());
+    for (s, e) in toks_b {
+        let slice = &b[s..e];
+        map_b
+            .entry(slice)
+            .and_modify(|entry| entry.0 += 1)
+            .or_insert((1, s, e));
+    }
+    let mut pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (slice, (cnt_a, sa, ea)) in &map_a {
+        if *cnt_a == 1
+            && let Some((cnt_b, sb, eb)) = map_b.get(slice)
+            && *cnt_b == 1
+        {
+            pairs.push((*sa, *ea, *sb, *eb));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    pairs.sort_unstable_by_key(|&(sa, _, _, _)| sa);
+
+    // Classic O(K log K) patience sorting LIS on `sb`.
+    let mut tails: Vec<usize> = Vec::with_capacity(pairs.len());
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (idx, &(_, _, sb, _)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&ti| pairs[ti].2 < sb);
+        if pos > 0 {
+            prev[idx] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(idx);
+        } else {
+            tails[pos] = idx;
+        }
+    }
+    let mut anchors = Vec::new();
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        anchors.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    anchors.reverse();
+    anchors
+}
+
+/// Forward last-row Levenshtein distance from `a` to every prefix of `b`.
+fn lev_row_fwd(a: &[char], b: &[char]) -> Vec<u32> {
+    let n = b.len();
+    let mut prev: Vec<u32> = (0..=n as u32).collect();
+    let mut curr = vec![0u32; n + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = (i + 1) as u32;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = u32::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev
+}
+
+/// Reverse last-row Levenshtein distance from `a` to every suffix of `b` (indexed by suffix split `j`).
+fn lev_row_rev(a: &[char], b: &[char]) -> Vec<u32> {
+    let n = b.len();
+    let mut prev: Vec<u32> = (0..=n as u32).collect();
+    let mut curr = vec![0u32; n + 1];
+    for (i, &ca) in a.iter().rev().enumerate() {
+        curr[0] = (i + 1) as u32;
+        for (j, &cb) in b.iter().rev().enumerate() {
+            let cost = u32::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev
+}
+
+/// Recursively classify `(a, b)` via Hirschberg linear-space global bisection down to
+/// `<= DIRECT_MAX` exact OSA leaves.
+fn classify_gap_hirschberg(a: &[char], b: &[char], merged: &mut AksharaErrorTaxonomy) {
+    const DIRECT_MAX: usize = 512;
+    const LEAF_MAX: usize = 256;
+
+    let (a, b) = trim_shared_context(a, b);
+    if a.is_empty() && b.is_empty() {
+        return;
+    }
+    if a.is_empty() {
+        for chunk in b.chunks(LEAF_MAX) {
+            merged.merge(&classify_akshara_error_chunk(&[], chunk));
+        }
+        return;
+    }
+    if b.is_empty() {
+        for chunk in a.chunks(LEAF_MAX) {
+            merged.merge(&classify_akshara_error_chunk(chunk, &[]));
+        }
+        return;
+    }
+    if a.len() <= DIRECT_MAX && b.len() <= DIRECT_MAX {
+        merged.merge(&classify_akshara_error_chunk(a, b));
+        return;
+    }
+
+    if a.len() >= b.len() {
+        let mid = snap_to_cluster_boundary(a, a.len() / 2);
+        let fwd = lev_row_fwd(&a[..mid], b);
+        let rev = lev_row_rev(&a[mid..], b);
+        let n = b.len();
+        let mut best_j = 0usize;
+        let mut best_cost = u32::MAX;
+        let mut best_is_ws = false;
+        for j in 0..=n {
+            let cost = fwd[j].saturating_add(rev[n - j]);
+            let is_ws = j == 0 || j == n || b[j].is_whitespace() || b[j - 1].is_whitespace();
+            if cost < best_cost || (cost == best_cost && is_ws && !best_is_ws) {
+                best_cost = cost;
+                best_j = j;
+                best_is_ws = is_ws;
+            }
+        }
+        classify_gap_hirschberg(&a[..mid], &b[..best_j], merged);
+        classify_gap_hirschberg(&a[mid..], &b[best_j..], merged);
+    } else {
+        let mid = snap_to_cluster_boundary(b, b.len() / 2);
+        let fwd = lev_row_fwd(&b[..mid], a);
+        let rev = lev_row_rev(&b[mid..], a);
+        let m = a.len();
+        let mut best_i = 0usize;
+        let mut best_cost = u32::MAX;
+        let mut best_is_ws = false;
+        for i in 0..=m {
+            let cost = fwd[i].saturating_add(rev[m - i]);
+            let is_ws = i == 0 || i == m || a[i].is_whitespace() || a[i - 1].is_whitespace();
+            if cost < best_cost || (cost == best_cost && is_ws && !best_is_ws) {
+                best_cost = cost;
+                best_i = i;
+                best_is_ws = is_ws;
+            }
+        }
+        classify_gap_hirschberg(&a[..best_i], &b[..mid], merged);
+        classify_gap_hirschberg(&a[best_i..], &b[mid..], merged);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1861,10 +2180,10 @@ enum EditOp {
 /// Classify Akshara-level differences between `expected_human_text` and `parsed_text`
 /// using normalized Optimal String Alignment (OSA / restricted Damerau-Levenshtein) backtracking.
 ///
-/// Long inputs (`> 512` chars) trim shared prefix/suffix (retaining 2 chars of *reph* context)
-/// and partition any remaining core into synchronized `<= 512`-char windows merged via
-/// [`AksharaErrorTaxonomy::merge`], keeping Wasm peak DP memory under ~1 MiB while preserving
-/// reordering detection, `1×` substitution counts, `RephR`, and `LatinMistranscode`.
+/// Long inputs (`> 512` chars) trim shared prefix/suffix (cluster- and *reph*-safe), align
+/// globally unique whitespace tokens via Patience-LIS (eliminating repeated boilerplate ambiguity
+/// at arbitrary drift), and bisect remaining gaps with Hirschberg linear-space global alignment
+/// down to `<= 512`-char exact OSA leaves merged via [`AksharaErrorTaxonomy::merge`].
 pub fn classify_akshara_errors(
     expected_human_text: &str,
     parsed_text: &str,
@@ -1877,102 +2196,38 @@ pub fn classify_akshara_errors(
 }
 
 fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
-    const MAX_ALIGN_LEN: usize = 512;
+    const DIRECT_MAX: usize = 512;
     if a.is_empty() && b.is_empty() {
         return AksharaErrorTaxonomy::default();
     }
 
-    let a_has_dev = a.iter().any(|&c| is_devanagari_char(c));
-    let b_has_dev = b.iter().any(|&c| is_devanagari_char(c));
-
-    // Trim shared prefix/suffix while keeping 2 chars of context for `['र', '्']` adjacency.
-    let mut prefix = 0usize;
-    let min_len = a.len().min(b.len());
-    while prefix < min_len && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    if prefix == a.len() && prefix == b.len() {
+    let (a, b) = trim_shared_context(a, b);
+    if a.is_empty() && b.is_empty() {
         return AksharaErrorTaxonomy::default();
     }
-    let start = prefix.saturating_sub(2);
-
-    let mut suffix = 0usize;
-    let max_suffix = (a.len() - start).min(b.len() - start);
-    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
-        suffix += 1;
-    }
-    let keep_suffix = suffix.saturating_sub(2);
-    let a = &a[start..a.len() - keep_suffix];
-    let b = &b[start..b.len() - keep_suffix];
-    let m = a.len();
-    let n = b.len();
-
-    if m <= MAX_ALIGN_LEN && n <= MAX_ALIGN_LEN {
-        return classify_akshara_error_chunk(a, b, a_has_dev, b_has_dev);
+    if a.len() <= DIRECT_MAX && b.len() <= DIRECT_MAX {
+        return classify_akshara_error_chunk(a, b);
     }
 
-    // Partition remaining large core into synchronized <= MAX_ALIGN_LEN windows.
+    let anchors = patience_unique_anchors(a, b);
     let mut merged = AksharaErrorTaxonomy::default();
     let mut ai = 0usize;
     let mut bi = 0usize;
-    while ai < m || bi < n {
-        let rem_a = m - ai;
-        let rem_b = n - bi;
-        if rem_a == 0 || rem_b == 0 {
-            let end_a = (ai + MAX_ALIGN_LEN).min(m);
-            let end_b = (bi + MAX_ALIGN_LEN).min(n);
-            merged.merge(&classify_akshara_error_chunk(
-                &a[ai..end_a],
-                &b[bi..end_b],
-                a_has_dev,
-                b_has_dev,
-            ));
-            ai = end_a;
-            bi = end_b;
-            continue;
+    for (sa, ea, sb, eb) in anchors {
+        if ai < sa || bi < sb {
+            classify_gap_hirschberg(&a[ai..sa], &b[bi..sb], &mut merged);
         }
-        if rem_a <= MAX_ALIGN_LEN && rem_b <= MAX_ALIGN_LEN {
-            merged.merge(&classify_akshara_error_chunk(
-                &a[ai..m],
-                &b[bi..n],
-                a_has_dev,
-                b_has_dev,
-            ));
-            break;
-        }
-        let max_rem = rem_a.max(rem_b) as f64;
-        let step_a = ((rem_a as f64 / max_rem) * MAX_ALIGN_LEN as f64)
-            .round()
-            .clamp(1.0, MAX_ALIGN_LEN as f64) as usize;
-        let step_b = ((rem_b as f64 / max_rem) * MAX_ALIGN_LEN as f64)
-            .round()
-            .clamp(1.0, MAX_ALIGN_LEN as f64) as usize;
-        let (mut end_a, mut end_b) =
-            find_synced_chunk_end(a, b, ai, bi, step_a, step_b, MAX_ALIGN_LEN);
-        if end_a <= ai {
-            end_a = (ai + step_a).min(m);
-        }
-        if end_b <= bi {
-            end_b = (bi + step_b).min(n);
-        }
-        merged.merge(&classify_akshara_error_chunk(
-            &a[ai..end_a],
-            &b[bi..end_b],
-            a_has_dev,
-            b_has_dev,
-        ));
-        ai = end_a;
-        bi = end_b;
+        // `a[sa..ea] == b[sb..eb]` is an exact zero-edit match.
+        ai = ea;
+        bi = eb;
+    }
+    if ai < a.len() || bi < b.len() {
+        classify_gap_hirschberg(&a[ai..], &b[bi..], &mut merged);
     }
     merged
 }
 
-fn classify_akshara_error_chunk(
-    a: &[char],
-    b: &[char],
-    a_has_dev: bool,
-    b_has_dev: bool,
-) -> AksharaErrorTaxonomy {
+fn classify_akshara_error_chunk(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
     let mut tax = AksharaErrorTaxonomy::default();
     let m = a.len();
     let n = b.len();
@@ -2018,6 +2273,7 @@ fn classify_akshara_error_chunk(
             continue;
         }
         let cur = dp[i * stride + j];
+        let ws_mismatch = i > 0 && j > 0 && (a[i - 1].is_whitespace() != b[j - 1].is_whitespace());
         if i >= 2
             && j >= 2
             && a[i - 1] == b[j - 2]
@@ -2030,6 +2286,21 @@ fn classify_akshara_error_chunk(
             ops.push(EditOp::Transpose(kind));
             i -= 2;
             j -= 2;
+        } else if ws_mismatch && a[i - 1].is_whitespace() && cur == dp[(i - 1) * stride + j] + 1 {
+            // Avoid swallowing adjacent Latin/Digit substitutions via `Sub(ws, non_ws)`.
+            ops.push(EditOp::Del {
+                ch: a[i - 1],
+                kind: AksharaErrorKind::WhitespaceSplit,
+                reph_anchor: None,
+            });
+            i -= 1;
+        } else if ws_mismatch && b[j - 1].is_whitespace() && cur == dp[i * stride + (j - 1)] + 1 {
+            ops.push(EditOp::Ins {
+                ch: b[j - 1],
+                kind: AksharaErrorKind::WhitespaceSplit,
+                reph_anchor: None,
+            });
+            j -= 1;
         } else if i > 0 && j > 0 && cur == dp[(i - 1) * stride + (j - 1)] + 1 {
             let ra = is_ra_halant_context(a, i - 1);
             let rb = is_ra_halant_context(b, j - 1);
@@ -2039,7 +2310,11 @@ fn classify_akshara_error_chunk(
             j -= 1;
         } else if i > 0 && cur == dp[(i - 1) * stride + j] + 1 {
             let ch = a[i - 1];
-            let kind = classify_single_char(ch, is_ra_halant_context(a, i - 1), b_has_dev);
+            let kind = classify_single_char(
+                ch,
+                is_ra_halant_context(a, i - 1),
+                has_devanagari_near(b, j, 8),
+            );
             ops.push(EditOp::Del {
                 ch,
                 kind,
@@ -2048,7 +2323,11 @@ fn classify_akshara_error_chunk(
             i -= 1;
         } else if j > 0 {
             let ch = b[j - 1];
-            let kind = classify_single_char(ch, is_ra_halant_context(b, j - 1), a_has_dev);
+            let kind = classify_single_char(
+                ch,
+                is_ra_halant_context(b, j - 1),
+                has_devanagari_near(a, i, 8),
+            );
             ops.push(EditOp::Ins {
                 ch,
                 kind,
@@ -2060,7 +2339,7 @@ fn classify_akshara_error_chunk(
         }
     }
 
-    // Reclassify exact Devanagari reph migration (e.g. `कार्य` <-> `कायर्`, `अर्थ` <-> `अथर्`):
+    // Reclassify exact Devanagari reph migration (e.g. `कार्य` <-> `कायर्`, `कर्ज़ा` <-> `कज़र्`):
     // OSA keeps the 2-char `['र', '्']` pair matched and emits Del(c) + Ins(c) on opposite sides
     // of the SAME matched `(reph_a, reph_b)` coordinate pair (drift-invariant, zero false positives).
     let mut reph_reclass = vec![false; ops.len()];
@@ -2073,7 +2352,7 @@ fn classify_akshara_error_chunk(
         else {
             continue;
         };
-        if !is_devanagari_letter(dc) {
+        if !is_devanagari_letter(dc) && dc != '\u{093C}' {
             continue;
         }
         for (idx_i, op_i) in ops.iter().enumerate() {
