@@ -103,25 +103,27 @@ enum CompiledRuleKind {
         prefix: String,
         replacement: String,
     },
-    /// Specialized fast path for `ि((.्)*[^्])` -> `\1ि` (bit-for-bit identical to regex).
+    /// Zero-regex in-place equivalents of all 9 non-literal `map.json` post-rules.
+    ReorderMAfterTraTta,
+    ReorderMBeforeNonUbp,
     ReorderShortI,
+    ReorderLbraceMatras,
+    ReorderLbraceHalantChain,
+    ReorderPostMatraBeforeHalant,
+    ReorderPostMatraAfterHalant,
+    ReorderNasalBeforeMatra,
+    /// Generic fallback if a future `map.json` introduces a new regex rule.
     Regex {
         pattern: Regex,
         replacement: String,
-        adjacency_guard: RegexAdjacencyGuard,
     },
-}
-
-#[derive(Clone, Copy)]
-enum RegexAdjacencyGuard {
-    None,
-    PostMatraBeforeHalant,
-    PostMatraAfterHalant,
 }
 
 struct CompiledRule {
     required_flags: u32,
     produced_flags: u32,
+    /// True for duplicate-pair literal rules (`ँँ`, `ंं`, `ेे`, `ैै`, `ुु`, `ूू`) gated on `dup_flags`.
+    dup_only: bool,
     kind: CompiledRuleKind,
 }
 
@@ -146,8 +148,6 @@ struct CompiledFontRules {
 struct TranscodeEngine {
     fonts: HashMap<LegacyFont, CompiledFontRules>,
     fingerprints: HashMap<String, LegacyFont>,
-    dup_halant: Regex,
-    short_i_cluster: Regex,
 }
 
 fn engine() -> &'static TranscodeEngine {
@@ -230,12 +230,6 @@ impl TranscodeEngine {
         Self {
             fonts,
             fingerprints: fp_file.fingerprints,
-            dup_halant: Regex::new("\u{094D}{2,}").expect("valid dup halant regex"),
-            // Matches an orphaned word-initial short-i matra before a Devanagari consonant cluster.
-            short_i_cluster: Regex::new(
-                "^\u{093F}((?:[\u{0915}-\u{0939}\u{0958}-\u{095F}]\u{093C}?\u{094D})*[\u{0915}-\u{0939}\u{0958}-\u{095F}]\u{093C}?)",
-            )
-            .expect("valid short-i cluster regex"),
         }
     }
 }
@@ -355,9 +349,12 @@ fn compile_single_rule(python_pat: &str, python_rep: &str) -> CompiledRule {
 
     if !has_python_backref(python_rep) {
         if !has_regex_metachar(python_pat) {
+            let mut it = python_pat.chars();
+            let dup_only = matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if a == b && char_flags(a) != 0);
             return CompiledRule {
                 required_flags: str_flags(python_pat),
                 produced_flags,
+                dup_only,
                 kind: CompiledRuleKind::Literal {
                     needle: python_pat.to_string(),
                     replacement: python_rep.to_string(),
@@ -371,6 +368,7 @@ fn compile_single_rule(python_pat: &str, python_rep: &str) -> CompiledRule {
             return CompiledRule {
                 required_flags: str_flags(prefix),
                 produced_flags,
+                dup_only: false,
                 kind: CompiledRuleKind::PrefixLiteral {
                     prefix: prefix.to_string(),
                     replacement: python_rep.to_string(),
@@ -379,41 +377,51 @@ fn compile_single_rule(python_pat: &str, python_rep: &str) -> CompiledRule {
         }
     }
 
-    // Specialized zero-regex fast path for `ि((.्)*[^्])` -> `\1ि` (runs on ~25% of Nepali words).
-    if python_pat == "ि((.्)*[^्])" && python_rep == "\\1ि" {
+    // Specialized zero-regex fast paths for every non-literal `map.json` post-rule.
+    let specialized = match (python_pat, python_rep) {
+        ("(त्र|त्त)([^उभप]+?)m", "\\1m\\2") => {
+            Some((FLAG_M | FLAG_HALANT, FLAG_M, CompiledRuleKind::ReorderMAfterTraTta))
+        }
+        ("([^उभप]+?)m", "m\\1") => Some((FLAG_M, FLAG_M, CompiledRuleKind::ReorderMBeforeNonUbp)),
+        ("ि((.्)*[^्])", "\\1ि") => Some((FLAG_SHORT_I, FLAG_SHORT_I, CompiledRuleKind::ReorderShortI)),
+        ("(.[ािीुूृेैोौंःँ]*?){", "{\\1") => {
+            Some((FLAG_LBRACE, FLAG_LBRACE, CompiledRuleKind::ReorderLbraceMatras))
+        }
+        ("((.्)*){", "{\\1") => {
+            Some((FLAG_LBRACE | FLAG_HALANT, FLAG_LBRACE, CompiledRuleKind::ReorderLbraceHalantChain))
+        }
+        ("([ाीुूृेैोौंःँ]+?)(्(.्)*[^्])", "\\2\\1") => {
+            Some((FLAG_HALANT | FLAG_POST_MATRA, 0, CompiledRuleKind::ReorderPostMatraBeforeHalant))
+        }
+        ("्([ाीुूृेैोौंःँ]+?)((.्)*[^्])", "्\\2\\1") => {
+            Some((FLAG_HALANT | FLAG_POST_MATRA, 0, CompiledRuleKind::ReorderPostMatraAfterHalant))
+        }
+        ("([ंँ])([ािीुूृेैोौः]*)", "\\2\\1")
+        | ("([ंँ])([ािीुूृेैोौः]+)", "\\2\\1") => {
+            Some((FLAG_NASAL | FLAG_NASAL_FOLLOW, 0, CompiledRuleKind::ReorderNasalBeforeMatra))
+        }
+        _ => None,
+    };
+    if let Some((required_flags, pf, kind)) = specialized {
         return CompiledRule {
-            required_flags: FLAG_SHORT_I,
-            produced_flags: FLAG_SHORT_I,
-            kind: CompiledRuleKind::ReorderShortI,
+            required_flags,
+            produced_flags: pf,
+            dup_only: false,
+            kind,
         };
     }
 
-    // Rule `([ंँ])([ािीुूृेैोौः]*)` -> `\2\1` is mathematically identical to `+`
-    // because swapping with empty `\2` is a no-op and the two char classes are disjoint;
-    // using `+` avoids no-op allocations when a nasal is not followed by a matra.
-    let effective_pat = if python_pat == "([ंँ])([ािीुूृेैोौः]*)" && python_rep == "\\2\\1" {
-        "([ंँ])([ािीुूृेैोौः]+)"
-    } else {
-        python_pat
-    };
-
-    let adjacency_guard = match effective_pat {
-        "([ाीुूृेैोौंःँ]+?)(्(.्)*[^्])" => RegexAdjacencyGuard::PostMatraBeforeHalant,
-        "्([ाीुूृेैोौंःँ]+?)((.्)*[^्])" => RegexAdjacencyGuard::PostMatraAfterHalant,
-        _ => RegexAdjacencyGuard::None,
-    };
-
-    let rust_pat = escape_literal_braces(effective_pat);
+    let rust_pat = escape_literal_braces(python_pat);
     let rust_rep = translate_python_replacement(python_rep);
     let pattern = Regex::new(&rust_pat)
         .unwrap_or_else(|e| panic!("failed to compile map.json regex `{python_pat}` -> `{rust_pat}`: {e}"));
     CompiledRule {
-        required_flags: regex_required_flags(effective_pat),
+        required_flags: regex_required_flags(python_pat),
         produced_flags,
+        dup_only: false,
         kind: CompiledRuleKind::Regex {
             pattern,
             replacement: rust_rep,
-            adjacency_guard,
         },
     }
 }
@@ -1335,102 +1343,6 @@ fn match_clean_font_name(clean: &str) -> Option<LegacyFont> {
 }
 
 #[inline]
-const fn is_post_matra_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{093E}'
-            | '\u{0940}'..='\u{0943}'
-            | '\u{0947}'
-            | '\u{0948}'
-            | '\u{094B}'
-            | '\u{094C}'
-            | '\u{0901}'..='\u{0903}'
-    )
-}
-
-#[inline]
-fn has_post_matra_before_halant(s: &str) -> bool {
-    for (idx, _) in s.match_indices('\u{094D}') {
-        if s[..idx].chars().next_back().is_some_and(is_post_matra_char) {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-fn has_post_matra_after_halant(s: &str) -> bool {
-    for (idx, _) in s.match_indices('\u{094D}') {
-        if s[idx + '\u{094D}'.len_utf8()..]
-            .chars()
-            .next()
-            .is_some_and(is_post_matra_char)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Bit-for-bit equivalent of `Regex::new("ि((.्)*[^्])").replace_all(buf, "${1}ि")`
-/// on whitespace-free words, without invoking the regex engine.
-fn reorder_short_i_in_place(buf: &mut String, scratch: &mut String) {
-    if !buf.contains('\u{093F}') {
-        return;
-    }
-    // Collect char positions into a stack buffer for typical words (<= 64 chars)
-    let mut stack_chars = ['\0'; 64];
-    let mut len = 0usize;
-    let mut overflow: Option<Vec<char>> = None;
-    for c in buf.chars() {
-        if let Some(ref mut v) = overflow {
-            v.push(c);
-        } else if len < 64 {
-            stack_chars[len] = c;
-            len += 1;
-        } else {
-            let mut v = Vec::with_capacity(128);
-            v.extend_from_slice(&stack_chars);
-            v.push(c);
-            overflow = Some(v);
-        }
-    }
-    let chars: &[char] = match overflow.as_deref() {
-        Some(v) => v,
-        None => &stack_chars[..len],
-    };
-
-    scratch.clear();
-    let mut changed = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '\u{093F}' {
-            let mut j = i + 1;
-            while j + 1 < chars.len() && chars[j + 1] == '\u{094D}' {
-                j += 2;
-            }
-            while j > i + 1 && (j == chars.len() || chars[j] == '\u{094D}') {
-                j -= 2;
-            }
-            if j < chars.len() && chars[j] != '\u{094D}' {
-                for &c in &chars[i + 1..=j] {
-                    scratch.push(c);
-                }
-                scratch.push('\u{093F}');
-                changed = true;
-                i = j + 1;
-                continue;
-            }
-        }
-        scratch.push(chars[i]);
-        i += 1;
-    }
-    if changed {
-        std::mem::swap(buf, scratch);
-    }
-}
-
-#[inline]
 fn replace_literal_in_place(
     buf: &mut String,
     scratch: &mut String,
@@ -1458,14 +1370,277 @@ fn replace_literal_in_place(
 }
 
 #[inline]
+const fn is_ubp_vowel(c: char) -> bool {
+    matches!(c, 'उ' | 'भ' | 'प')
+}
+
+#[inline]
+const fn is_reph_skip_mark(c: char) -> bool {
+    matches!(c, 'ा' | 'ि' | 'ी' | 'ु' | 'ू' | 'ृ' | 'े' | 'ै' | 'ो' | 'ौ' | 'ं' | 'ः' | 'ँ')
+}
+
+#[inline]
+const fn is_post_matra_or_sign(c: char) -> bool {
+    matches!(c, 'ा' | 'ी' | 'ु' | 'ू' | 'ृ' | 'े' | 'ै' | 'ो' | 'ौ' | 'ं' | 'ः' | 'ँ')
+}
+
+#[inline]
+const fn is_nasal_sign(c: char) -> bool {
+    matches!(c, 'ं' | 'ँ')
+}
+
+#[inline]
+const fn is_nasal_follow_mark(c: char) -> bool {
+    matches!(c, 'ा' | 'ि' | 'ी' | 'ु' | 'ू' | 'ृ' | 'े' | 'ै' | 'ो' | 'ौ' | 'ः')
+}
+
+/// Zero-regex in-place equivalent of `(त्र|त्त)([^उभप]+?)m` -> `\1m\2`.
+#[inline]
+fn reorder_m_after_tra_tta_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let len = chars.len();
+    let mut i = 0usize;
+    while i + 4 < len {
+        if chars[i] == 'त'
+            && chars[i + 1] == '\u{094D}'
+            && (chars[i + 2] == 'र' || chars[i + 2] == 'त')
+        {
+            let p = i + 3;
+            if chars[p] != 'm' && !is_ubp_vowel(chars[p]) {
+                let mut k = p + 1;
+                while k < len && chars[k] != 'm' && !is_ubp_vowel(chars[k]) {
+                    k += 1;
+                }
+                if k < len && chars[k] == 'm' {
+                    chars[p..=k].rotate_right(1);
+                    changed = true;
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `([^उभप]+?)m` -> `m\1`.
+#[inline]
+fn reorder_m_before_non_ubp_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let mut run_start = 0usize;
+    for k in 0..chars.len() {
+        let c = chars[k];
+        if is_ubp_vowel(c) {
+            run_start = k + 1;
+        } else if c == 'm' {
+            if k > run_start {
+                chars[run_start..=k].rotate_right(1);
+                changed = true;
+            }
+            run_start = k + 1;
+        }
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `ि((.्)*[^्])` -> `\1ि`.
+#[inline]
+fn reorder_short_i_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        if chars[i] == '\u{093F}' {
+            let mut j = i + 1;
+            while j + 1 < len && chars[j + 1] == '\u{094D}' {
+                j += 2;
+            }
+            while j > i + 1 && (j == len || chars[j] == '\u{094D}') {
+                j -= 2;
+            }
+            if j < len && chars[j] != '\u{094D}' {
+                chars[i..=j].rotate_left(1);
+                changed = true;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `(.[ािीुूृेैोौंःँ]*?){` -> `{\1`.
+#[inline]
+fn reorder_lbrace_matras_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let mut consumed = 0usize;
+    for k in 0..chars.len() {
+        if chars[k] == '{' {
+            let mut start = k;
+            while start > consumed && is_reph_skip_mark(chars[start - 1]) {
+                start -= 1;
+            }
+            if start > consumed {
+                start -= 1;
+                chars[start..=k].rotate_right(1);
+                changed = true;
+            } else if k > consumed {
+                chars[start..=k].rotate_right(1);
+                changed = true;
+            }
+            consumed = k + 1;
+        }
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `((.्)*){` -> `{\1` (true no-op when no halant precedes `{`).
+#[inline]
+fn reorder_lbrace_halant_chain_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let mut consumed = 0usize;
+    for k in 0..chars.len() {
+        if chars[k] == '{' {
+            if k >= consumed + 2 && chars[k - 1] == '\u{094D}' {
+                let mut start = k;
+                while start >= consumed + 2 && chars[start - 1] == '\u{094D}' {
+                    start -= 2;
+                }
+                if start < k {
+                    chars[start..=k].rotate_right(1);
+                    changed = true;
+                }
+            }
+            consumed = k + 1;
+        }
+    }
+    changed
+}
+
+/// Match `((.्)*[^्])` starting at `start`; returns exclusive end index if matched.
+#[inline]
+fn match_halant_cluster_end(chars: &[char], start: usize) -> Option<usize> {
+    let len = chars.len();
+    if start >= len {
+        return None;
+    }
+    let mut j = start;
+    while j + 1 < len && chars[j + 1] == '\u{094D}' {
+        j += 2;
+    }
+    while j > start && (j == len || chars[j] == '\u{094D}') {
+        j -= 2;
+    }
+    (j < len && chars[j] != '\u{094D}').then_some(j + 1)
+}
+
+/// Zero-regex in-place equivalent of `([ाीुूृेैोौंःँ]+?)(्(.्)*[^्])` -> `\2\1`.
+#[inline]
+fn reorder_post_matra_before_halant_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        if !is_post_matra_or_sign(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let m_start = i;
+        while i < len && is_post_matra_or_sign(chars[i]) {
+            i += 1;
+        }
+        let m_end = i;
+        if m_end < len
+            && chars[m_end] == '\u{094D}'
+            && let Some(c_end) = match_halant_cluster_end(chars, m_end + 1)
+        {
+            chars[m_start..c_end].rotate_left(m_end - m_start);
+            changed = true;
+            i = c_end;
+        }
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `्([ाीुूृेैोौंःँ]+?)((.्)*[^्])` -> `्\2\1`.
+#[inline]
+fn reorder_post_matra_after_halant_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let len = chars.len();
+    let mut i = 0usize;
+    while i + 1 < len {
+        if chars[i] != '\u{094D}' || !is_post_matra_or_sign(chars[i + 1]) {
+            i += 1;
+            continue;
+        }
+        let m_start = i + 1;
+        let mut m_end = m_start;
+        while m_end < len && is_post_matra_or_sign(chars[m_end]) {
+            m_end += 1;
+        }
+        if let Some(c_end) = match_halant_cluster_end(chars, m_end) {
+            chars[m_start..c_end].rotate_left(m_end - m_start);
+            changed = true;
+            i = c_end;
+        } else {
+            i = m_end;
+        }
+    }
+    changed
+}
+
+/// Zero-regex in-place equivalent of `([ंँ])([ािीुूृेैोौः]+)` -> `\2\1`.
+#[inline]
+fn reorder_nasal_before_matra_chars(chars: &mut [char]) -> bool {
+    let mut changed = false;
+    let len = chars.len();
+    let mut i = 0usize;
+    while i + 1 < len {
+        if is_nasal_sign(chars[i]) && is_nasal_follow_mark(chars[i + 1]) {
+            let mut j = i + 1;
+            while j < len && is_nasal_follow_mark(chars[j]) {
+                j += 1;
+            }
+            chars[i..j].rotate_left(1);
+            changed = true;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    changed
+}
+
+#[inline]
+fn apply_chars_transform(
+    buf: &mut String,
+    chars: &mut Vec<char>,
+    f: fn(&mut [char]) -> bool,
+) {
+    chars.clear();
+    chars.extend(buf.chars());
+    if f(chars) {
+        buf.clear();
+        buf.extend(chars.iter().copied());
+    }
+}
+
+#[inline]
 fn apply_rule_list(
     rules: &[CompiledRule],
     buf: &mut String,
     scratch: &mut String,
+    chars: &mut Vec<char>,
     flags: &mut u32,
+    dup_flags: &mut u32,
 ) {
     for rule in rules {
         if (*flags & rule.required_flags) != rule.required_flags {
+            continue;
+        }
+        if rule.dup_only && (*dup_flags & rule.required_flags) != rule.required_flags {
             continue;
         }
         match &rule.kind {
@@ -1474,6 +1649,7 @@ fn apply_rule_list(
                 replacement,
             } => {
                 if replace_literal_in_place(buf, scratch, needle.as_str(), replacement.as_str()) {
+                    *dup_flags |= *flags & rule.produced_flags;
                     *flags |= rule.produced_flags;
                 }
             }
@@ -1483,29 +1659,47 @@ fn apply_rule_list(
             } => {
                 if buf.starts_with(prefix.as_str()) {
                     buf.replace_range(..prefix.len(), replacement.as_str());
+                    *dup_flags |= *flags & rule.produced_flags;
                     *flags |= rule.produced_flags;
                 }
             }
+            CompiledRuleKind::ReorderMAfterTraTta => {
+                apply_chars_transform(buf, chars, reorder_m_after_tra_tta_chars);
+            }
+            CompiledRuleKind::ReorderMBeforeNonUbp => {
+                apply_chars_transform(buf, chars, reorder_m_before_non_ubp_chars);
+            }
             CompiledRuleKind::ReorderShortI => {
-                reorder_short_i_in_place(buf, scratch);
+                apply_chars_transform(buf, chars, reorder_short_i_chars);
+            }
+            CompiledRuleKind::ReorderLbraceMatras => {
+                apply_chars_transform(buf, chars, reorder_lbrace_matras_chars);
+            }
+            CompiledRuleKind::ReorderLbraceHalantChain => {
+                if buf.contains("\u{094D}{") {
+                    apply_chars_transform(buf, chars, reorder_lbrace_halant_chain_chars);
+                }
+            }
+            CompiledRuleKind::ReorderPostMatraBeforeHalant => {
+                if buf.contains('\u{094D}') {
+                    apply_chars_transform(buf, chars, reorder_post_matra_before_halant_chars);
+                }
+            }
+            CompiledRuleKind::ReorderPostMatraAfterHalant => {
+                if buf.contains('\u{094D}') {
+                    apply_chars_transform(buf, chars, reorder_post_matra_after_halant_chars);
+                }
+            }
+            CompiledRuleKind::ReorderNasalBeforeMatra => {
+                apply_chars_transform(buf, chars, reorder_nasal_before_matra_chars);
             }
             CompiledRuleKind::Regex {
                 pattern,
                 replacement,
-                adjacency_guard,
             } => {
-                let pass_guard = match adjacency_guard {
-                    RegexAdjacencyGuard::None => true,
-                    RegexAdjacencyGuard::PostMatraBeforeHalant => {
-                        has_post_matra_before_halant(buf)
-                    }
-                    RegexAdjacencyGuard::PostMatraAfterHalant => has_post_matra_after_halant(buf),
-                };
-                if !pass_guard {
-                    continue;
-                }
                 if let Cow::Owned(next) = pattern.replace_all(buf, replacement.as_str()) {
                     *buf = next;
+                    *dup_flags |= *flags & rule.produced_flags;
                     *flags |= rule.produced_flags;
                 }
             }
@@ -1555,16 +1749,91 @@ fn uses_preeti_extended_glyphs(font: LegacyFont) -> bool {
     )
 }
 
+/// Compact 64-byte L1-friendly direct-mapped word cache slot (256 slots = 16 KiB).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct WordCacheSlot {
+    key: [u8; 15],
+    key_len: u8,
+    val: [u8; 46],
+    val_len: u8,
+    tag: u8,
+}
+
+impl WordCacheSlot {
+    const EMPTY: Self = Self {
+        key: [0; 15],
+        key_len: 0,
+        val: [0; 46],
+        val_len: 0,
+        tag: 0,
+    };
+}
+
+struct WordCache {
+    slots: Box<[WordCacheSlot; 256]>,
+}
+
+impl WordCache {
+    fn new() -> Self {
+        Self {
+            slots: Box::new([WordCacheSlot::EMPTY; 256]),
+        }
+    }
+
+    #[inline]
+    fn slot_idx(key: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in key {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h as usize) & 255
+    }
+
+    #[inline]
+    fn get(&self, key: &[u8], tag: u8) -> Option<&str> {
+        if key.is_empty() || key.len() > 15 {
+            return None;
+        }
+        let slot = &self.slots[Self::slot_idx(key)];
+        if slot.tag == tag && slot.key_len as usize == key.len() && &slot.key[..key.len()] == key {
+            // SAFETY-FREE UTF-8 conversion: we only store valid UTF-8 `&str` bytes in `slot.val`.
+            std::str::from_utf8(&slot.val[..slot.val_len as usize]).ok()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &[u8], val: &str, tag: u8) {
+        let vb = val.as_bytes();
+        if key.is_empty() || key.len() > 15 || vb.len() > 46 {
+            return;
+        }
+        let slot = &mut self.slots[Self::slot_idx(key)];
+        slot.key[..key.len()].copy_from_slice(key);
+        slot.key_len = key.len() as u8;
+        slot.val[..vb.len()].copy_from_slice(vb);
+        slot.val_len = vb.len() as u8;
+        slot.tag = tag;
+    }
+}
+
 struct WordScratch {
     buf: String,
     scratch: String,
+    chars: Vec<char>,
+    cache: Option<WordCache>,
 }
 
 impl WordScratch {
-    fn new() -> Self {
+    fn with_cache(enable: bool) -> Self {
         Self {
             buf: String::with_capacity(64),
             scratch: String::with_capacity(64),
+            chars: Vec::with_capacity(64),
+            cache: enable.then(WordCache::new),
         }
     }
 }
@@ -1573,12 +1842,19 @@ fn transcode_word_into(
     word_slice: &str,
     font: LegacyFont,
     rules: &CompiledFontRules,
-    eng: &TranscodeEngine,
     sanitize: bool,
     ws: &mut WordScratch,
     out: &mut String,
 ) {
-    let word_slice = if sanitize && is_digit_as_digit_font(font) {
+    let tag = ((font as u8) << 1) | u8::from(sanitize) | 0x80;
+    if let Some(cache) = ws.cache.as_ref()
+        && let Some(hit) = cache.get(word_slice.as_bytes(), tag)
+    {
+        out.push_str(hit);
+        return;
+    }
+
+    let word_slice_inner = if sanitize && is_digit_as_digit_font(font) {
         if let Some((dev_marker, remainder)) = try_extract_parenthesized_marker(word_slice) {
             out.push_str(&dev_marker);
             if remainder.is_empty() {
@@ -1592,25 +1868,38 @@ fn transcode_word_into(
         word_slice
     };
 
-    let mut pre_owned: Cow<'_, str> = Cow::Borrowed(word_slice);
+    let mut pre_owned: Cow<'_, str> = Cow::Borrowed(word_slice_inner);
     if !rules.pre_rules.is_empty() {
-        let mut pre_buf = word_slice.to_string();
+        let mut pre_buf = word_slice_inner.to_string();
         let mut pre_flags = str_flags(&pre_buf);
-        apply_rule_list(&rules.pre_rules, &mut pre_buf, &mut ws.scratch, &mut pre_flags);
+        let mut pre_dups = pre_flags;
+        apply_rule_list(
+            &rules.pre_rules,
+            &mut pre_buf,
+            &mut ws.scratch,
+            &mut ws.chars,
+            &mut pre_flags,
+            &mut pre_dups,
+        );
         pre_owned = Cow::Owned(pre_buf);
     }
     let word_str: &str = &pre_owned;
 
     ws.buf.clear();
     let mut flags = 0u32;
+    let mut dup_flags = 0u32;
     if word_str.is_ascii() {
         for &b in word_str.as_bytes() {
             if let Some(val) = rules.char_map.ascii[b as usize].as_ref() {
                 ws.buf.push_str(&val.text);
+                dup_flags |= flags & val.flags;
                 flags |= val.flags;
             } else {
-                ws.buf.push(b as char);
-                flags |= char_flags(b as char);
+                let c = b as char;
+                ws.buf.push(c);
+                let f = char_flags(c);
+                dup_flags |= flags & f;
+                flags |= f;
             }
         }
     } else {
@@ -1623,18 +1912,34 @@ fn transcode_word_into(
             };
             if let Some(val) = mapped {
                 ws.buf.push_str(&val.text);
+                dup_flags |= flags & val.flags;
                 flags |= val.flags;
             } else {
                 ws.buf.push(ch);
-                flags |= char_flags(ch);
+                let f = char_flags(ch);
+                dup_flags |= flags & f;
+                flags |= f;
             }
         }
     }
 
-    apply_rule_list(&rules.post_rules, &mut ws.buf, &mut ws.scratch, &mut flags);
+    apply_rule_list(
+        &rules.post_rules,
+        &mut ws.buf,
+        &mut ws.scratch,
+        &mut ws.chars,
+        &mut flags,
+        &mut dup_flags,
+    );
 
     if sanitize {
-        sanitize_word_in_place(&mut ws.buf, flags, eng);
+        sanitize_word_in_place(&mut ws.buf, &mut ws.chars, flags);
+    }
+
+    if let Some(cache) = ws.cache.as_mut()
+        && std::ptr::eq(word_slice_inner, word_slice)
+    {
+        cache.insert(word_slice.as_bytes(), &ws.buf, tag);
     }
 
     out.push_str(&ws.buf);
@@ -1647,12 +1952,12 @@ fn transcode_normalized_impl(normalized: &str, font: LegacyFont, sanitize: bool)
     };
 
     let mut out = String::with_capacity(normalized.len() * 3);
-    let mut ws = WordScratch::new();
+    let mut ws = WordScratch::with_cache(normalized.len() >= 512);
     for (tok, is_ws) in SplitWsRuns::new(normalized) {
         if is_ws {
             out.push_str(tok);
         } else {
-            transcode_word_into(tok, font, rules, eng, sanitize, &mut ws, &mut out);
+            transcode_word_into(tok, font, rules, sanitize, &mut ws, &mut out);
         }
     }
     out
@@ -1825,7 +2130,7 @@ fn transcode_tier1_pua_normalized(normalized: &str, font: LegacyFont) -> String 
     }
 
     let mut out = String::with_capacity(normalized.len() * 3);
-    let mut ws = WordScratch::new();
+    let mut ws = WordScratch::with_cache(normalized.len() >= 512);
     for (idx, &(tok, is_ws)) in tokens.iter().enumerate() {
         if is_ws || preserve[idx] {
             out.push_str(tok);
@@ -1835,7 +2140,7 @@ fn transcode_tier1_pua_normalized(normalized: &str, font: LegacyFont) -> String 
             } else {
                 Cow::Borrowed(tok)
             };
-            transcode_word_into(&pre, font, rules, eng, true, &mut ws, &mut out);
+            transcode_word_into(&pre, font, rules, true, &mut ws, &mut out);
         }
     }
     out
@@ -1872,7 +2177,7 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
         .collect();
 
     let mut out = String::with_capacity(normalized.len() * 3);
-    let mut ws = WordScratch::new();
+    let mut ws = WordScratch::with_cache(normalized.len() >= 512);
     for (idx, &(tok, is_ws)) in tokens.iter().enumerate() {
         if is_ws {
             out.push_str(tok);
@@ -1893,7 +2198,7 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
             } else {
                 Cow::Borrowed(tok)
             };
-            transcode_word_into(&pre, font, rules, eng, true, &mut ws, &mut out);
+            transcode_word_into(&pre, font, rules, true, &mut ws, &mut out);
         }
     }
     out
@@ -1966,56 +2271,167 @@ pub fn transcode_span(
     (unicode, resolution, report)
 }
 
+/// Same as [`transcode_span`], but skips computing a `ConfidenceReport` when the caller
+/// intends to lint only after merging spans into logical blocks.
+pub fn transcode_span_no_lint(
+    raw_text: &str,
+    raw_font_name: &str,
+    font_fingerprint: Option<&str>,
+    extra_fingerprints: Option<&HashMap<String, LegacyFont>>,
+) -> (String, FontResolution) {
+    if contains_devanagari(raw_text) {
+        return (
+            raw_text.to_string(),
+            FontResolution {
+                font: LegacyFont::Unicode,
+                tier: FontResolutionTier::AlreadyUnicode,
+            },
+        );
+    }
+
+    let clean = strip_subset_prefix(raw_font_name);
+    if let Some(sym_family) = detect_symbol_font(clean) {
+        return (
+            translate_symbol_pua(raw_text, sym_family),
+            FontResolution {
+                font: LegacyFont::Latin,
+                tier: FontResolutionTier::PreservedLatin,
+            },
+        );
+    }
+
+    let resolution = resolve_font(raw_font_name, font_fingerprint, raw_text, extra_fingerprints);
+    let unicode = match resolution.tier {
+        FontResolutionTier::HeuristicFallback => {
+            let normalized = normalize_pua_cow(raw_text);
+            transcode_mixed_pua_normalized(&normalized, resolution.font)
+        }
+        FontResolutionTier::FontNameMatch
+        | FontResolutionTier::FingerprintMatch
+        | FontResolutionTier::ManualOverride => {
+            if resolution.font.is_legacy_nepali() {
+                let normalized = normalize_pua_cow(raw_text);
+                transcode_tier1_pua_normalized(&normalized, resolution.font)
+            } else {
+                raw_text.to_string()
+            }
+        }
+        FontResolutionTier::AlreadyUnicode | FontResolutionTier::PreservedLatin => {
+            raw_text.to_string()
+        }
+    };
+    (unicode, resolution)
+}
+
 #[inline]
-fn sanitize_word_in_place(word: &mut String, flags: u32, eng: &TranscodeEngine) {
-    // 1. Collapse duplicate halants (`््+` -> `्`) and double subjoined ra (`्र्र` -> `्र`)
-    if (flags & FLAG_HALANT) != 0 {
-        if word.contains("\u{094D}\u{094D}")
-            && let Cow::Owned(next) = eng.dup_halant.replace_all(word, "\u{094D}")
-        {
-            *word = next;
+fn is_dev_nukta_consonant(c: char) -> bool {
+    ('\u{0915}'..='\u{0939}').contains(&c) || ('\u{0958}'..='\u{095F}').contains(&c)
+}
+
+#[inline]
+fn collapse_dup_halants_chars(chars: &mut Vec<char>) {
+    let mut write = 0usize;
+    let mut prev_halant = false;
+    for read in 0..chars.len() {
+        let c = chars[read];
+        let is_halant = c == '\u{094D}';
+        if is_halant && prev_halant {
+            continue;
+        }
+        chars[write] = c;
+        write += 1;
+        prev_halant = is_halant;
+    }
+    chars.truncate(write);
+}
+
+/// Zero-regex equivalent of `^\u{093F}((?:[क-हक़-य़]़?्)*[क-हक़-य़]़?)` -> `\1ि`.
+#[inline]
+fn reorder_leading_short_i_chars(chars: &mut [char]) -> bool {
+    let len = chars.len();
+    if len < 2 || chars[0] != '\u{093F}' {
+        return false;
+    }
+    let mut pos = 1usize;
+    let mut matched_end: Option<usize> = None;
+    while pos < len && is_dev_nukta_consonant(chars[pos]) {
+        pos += 1;
+        if pos < len && chars[pos] == '\u{093C}' {
+            pos += 1;
+        }
+        matched_end = Some(pos);
+        if pos < len && chars[pos] == '\u{094D}' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(end) = matched_end {
+        chars[..end].rotate_left(1);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn sanitize_word_in_place(word: &mut String, chars: &mut Vec<char>, flags: u32) {
+    let mut dirty_chars = false;
+    if (flags & FLAG_HALANT) != 0 && word.contains("\u{094D}\u{094D}") {
+        chars.clear();
+        chars.extend(word.chars());
+        collapse_dup_halants_chars(chars);
+        dirty_chars = true;
+    }
+
+    if (flags & FLAG_HALANT) != 0 && word.contains("\u{094D}\u{0930}\u{094D}\u{0930}") {
+        if dirty_chars {
+            word.clear();
+            word.extend(chars.iter().copied());
+            dirty_chars = false;
         }
         while word.contains("\u{094D}\u{0930}\u{094D}\u{0930}") {
             *word = word.replace("\u{094D}\u{0930}\u{094D}\u{0930}", "\u{094D}\u{0930}");
         }
     }
 
-    // 1b, 2, 3, 5: Leading short-i (`ि`) handling.
-    // `short_i_cluster` is anchored at `^\u{093F}`, so if the word doesn't start with `ि`,
-    // all leading-`ि` steps are guaranteed no-ops.
-    if (flags & FLAG_SHORT_I) != 0 && word.starts_with('\u{093F}') {
-        // Collapse accidental double leading `िि` -> `ि` before reordering
-        while word.starts_with("\u{093F}\u{093F}") {
-            word.remove(0);
+    if (flags & FLAG_SHORT_I) != 0 && (if dirty_chars { chars.first().copied() } else { word.chars().next() }) == Some('\u{093F}') {
+        if !dirty_chars {
+            chars.clear();
+            chars.extend(word.chars());
+            dirty_chars = true;
         }
-
-        // 2. Reorder any remaining `ि` sitting in front of a consonant cluster
-        //    (e.g. complex 3-consonant conjuncts where single-pass post-rules stopped early).
+        // Collapse accidental double leading `िि` -> `ि`
+        let mut lead = 0usize;
+        while lead + 1 < chars.len() && chars[lead] == '\u{093F}' && chars[lead + 1] == '\u{093F}' {
+            lead += 1;
+        }
+        if lead > 0 {
+            chars.drain(..lead);
+        }
         let mut reordered = false;
-        while word.starts_with('\u{093F}') {
-            match eng.short_i_cluster.replace_all(word, "${1}\u{093F}") {
-                Cow::Owned(next) if next != *word => {
-                    *word = next;
-                    reordered = true;
-                }
-                _ => break,
+        while chars.first().copied() == Some('\u{093F}') {
+            if reorder_leading_short_i_chars(chars) {
+                reordered = true;
+            } else {
+                break;
             }
         }
-
-        // 3. Re-collapse duplicate halants if any appeared adjacent after reordering
-        if reordered
-            && (flags & FLAG_HALANT) != 0
-            && word.contains("\u{094D}\u{094D}")
-            && let Cow::Owned(next) = eng.dup_halant.replace_all(word, "\u{094D}")
-        {
-            *word = next;
+        if reordered && (flags & FLAG_HALANT) != 0 {
+            collapse_dup_halants_chars(chars);
         }
-
-        // 5. Strip any truly orphaned leading `ि` (U+093F) at word start
-        //    (cannot attach to any base consonant).
-        while word.starts_with('\u{093F}') {
-            word.remove(0);
+        let mut orphan = 0usize;
+        while orphan < chars.len() && chars[orphan] == '\u{093F}' {
+            orphan += 1;
         }
+        if orphan > 0 {
+            chars.drain(..orphan);
+        }
+    }
+
+    if dirty_chars {
+        word.clear();
+        word.extend(chars.iter().copied());
     }
 
     // 4. Convert Preeti visarga-before-dash (`विवरणः–`) to colon (`विवरण:–`)
@@ -2036,9 +2452,9 @@ fn sanitize_word_in_place(word: &mut String, flags: u32, eng: &TranscodeEngine) 
 /// - Short *i* matra (`\u{093F}`) reordered across multi-consonant conjuncts.
 /// - No leading orphaned `\u{093F}` at word starts.
 pub fn sanitize_devanagari_ast(input: &str) -> String {
-    let eng = engine();
     let mut out = String::with_capacity(input.len());
     let mut word_buf = String::new();
+    let mut chars_buf = Vec::with_capacity(64);
 
     for (tok, is_ws) in SplitWsRuns::new(input) {
         if is_ws {
@@ -2057,7 +2473,7 @@ pub fn sanitize_devanagari_ast(input: &str) -> String {
 
         word_buf.clear();
         word_buf.push_str(tok);
-        sanitize_word_in_place(&mut word_buf, u32::MAX, eng);
+        sanitize_word_in_place(&mut word_buf, &mut chars_buf, u32::MAX);
         out.push_str(&word_buf);
     }
 
@@ -2900,19 +3316,32 @@ pub fn looks_like_preserved_english_token(tok: &str) -> bool {
 
     // Acronyms: capped at 2..=5 uppercase ASCII letters (or known 6+ letter banking/legal
     // acronyms) so long Preeti uppercase half-consonant runs are never skipped as English.
-    let alpha_only: String = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if alpha_only.len() >= 2
-        && alpha_only.chars().all(|c| c.is_ascii_uppercase())
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || matches!(c, '.' | ':' | '-' | '/'))
-    {
-        if (2..=5).contains(&alpha_only.len()) {
+    // Zero-allocation byte scan (avoids heap String allocation on every lowercase Preeti word).
+    let mut alpha_buf = [0u8; 16];
+    let mut alpha_len = 0usize;
+    let mut acronym_valid = true;
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_uppercase() {
+            if alpha_len < alpha_buf.len() {
+                alpha_buf[alpha_len] = b;
+            }
+            alpha_len += 1;
+        } else if !matches!(b, b'.' | b':' | b'-' | b'/') {
+            acronym_valid = false;
+            break;
+        }
+    }
+    if acronym_valid && alpha_len >= 2 {
+        if (2..=5).contains(&alpha_len) {
+            let slice = &alpha_buf[..alpha_len];
             // Guard against 2-letter Preeti half-letter clusters (`IF`, `OF`, `SF`)
-            if !matches!(alpha_only.as_str(), "IF" | "OF" | "SF") || alpha_only.len() >= 3 {
+            if !matches!(slice, b"IF" | b"OF" | b"SF") {
                 return true;
             }
-        } else if is_known_long_acronym(&alpha_only) {
+        } else if alpha_len <= alpha_buf.len()
+            && let Ok(alpha_str) = std::str::from_utf8(&alpha_buf[..alpha_len])
+            && is_known_long_acronym(alpha_str)
+        {
             return true;
         }
     }
