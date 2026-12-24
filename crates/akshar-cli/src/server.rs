@@ -1,5 +1,9 @@
 use crate::assets::{FontAssets, WebAssets, embedded_font_bytes};
 use crate::db::Database;
+use crate::jobs::{
+    DEFAULT_BACKOFF_SECS, DEFAULT_LEASE_SECS, EnqueueJobRequest, JobError, JobQueue, JobStats,
+    OcrJob,
+};
 use crate::local_llama::LocalLlamaManager;
 use akshar_llm::AksharLlmClient;
 use akshar_pdf::{
@@ -31,6 +35,7 @@ use uuid::Uuid;
 
 pub struct AppState {
     pub db: Database,
+    pub jobs: JobQueue,
     pub llama: LocalLlamaManager,
     pub data_dir: PathBuf,
     pub public_corpus: bool,
@@ -46,10 +51,13 @@ impl AppState {
         }
         std::fs::create_dir_all(data_dir.join("pdfs"))?;
         std::fs::create_dir_all(data_dir.join("cache"))?;
-        let db = Database::open(&data_dir.join("akshar.sqlite"))?;
+        let db_path = data_dir.join("akshar.sqlite");
+        let db = Database::open(&db_path)?;
+        let jobs = JobQueue::open(&db_path)?;
         let llama = LocalLlamaManager::new(&data_dir)?;
         Ok(Self {
             db,
+            jobs,
             llama,
             data_dir,
             public_corpus,
@@ -180,6 +188,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/arena/next", get(arena_next))
         .route("/api/arena/vote", post(arena_vote))
         .route("/api/arena/stats", get(arena_stats))
+        .route("/api/jobs", post(jobs_enqueue))
+        .route("/api/jobs/lease", post(jobs_lease))
+        .route("/api/jobs/stats", get(jobs_stats))
+        .route("/api/jobs/{id}/complete", post(jobs_complete))
+        .route("/api/jobs/{id}/fail", post(jobs_fail))
         .route("/assets/fonts/{*path}", get(serve_embedded_font))
         .fallback(serve_spa_asset)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REMOTE_PDF_BYTES))
@@ -1384,6 +1397,120 @@ async fn arena_stats(
     Ok(Json(stats))
 }
 
+#[derive(Deserialize)]
+struct LeaseJobPayload {
+    worker_id: String,
+    #[serde(default = "default_lease_secs")]
+    lease_secs: i64,
+}
+
+fn default_lease_secs() -> i64 {
+    DEFAULT_LEASE_SECS
+}
+
+#[derive(Deserialize)]
+struct CompleteJobPayload {
+    worker_id: String,
+    result_text: String,
+}
+
+#[derive(Deserialize)]
+struct FailJobPayload {
+    worker_id: String,
+    error: String,
+    #[serde(default = "default_backoff_secs")]
+    backoff_secs: i64,
+}
+
+fn default_backoff_secs() -> i64 {
+    DEFAULT_BACKOFF_SECS
+}
+
+fn now_epoch_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn map_job_err(err: JobError) -> (StatusCode, String) {
+    let status = match err {
+        JobError::NotFound(_) => StatusCode::NOT_FOUND,
+        JobError::WorkerMismatch { .. }
+        | JobError::LeaseExpired { .. }
+        | JobError::InvalidState { .. } => StatusCode::CONFLICT,
+        JobError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        JobError::Db(_) | JobError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, err.to_string())
+}
+
+async fn jobs_enqueue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<EnqueueJobRequest>,
+) -> Result<(StatusCode, Json<OcrJob>), (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let job = state
+        .jobs
+        .enqueue_job(&req, now_epoch_secs())
+        .map_err(map_job_err)?;
+    Ok((StatusCode::CREATED, Json(job)))
+}
+
+async fn jobs_lease(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LeaseJobPayload>,
+) -> Result<Json<Option<OcrJob>>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let job = state
+        .jobs
+        .lease_next_job(&req.worker_id, req.lease_secs, now_epoch_secs())
+        .map_err(map_job_err)?;
+    Ok(Json(job))
+}
+
+async fn jobs_complete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CompleteJobPayload>,
+) -> Result<Json<OcrJob>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let job = state
+        .jobs
+        .complete_job(&id, &req.worker_id, &req.result_text, now_epoch_secs())
+        .map_err(map_job_err)?;
+    Ok(Json(job))
+}
+
+async fn jobs_fail(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<FailJobPayload>,
+) -> Result<Json<OcrJob>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let job = state
+        .jobs
+        .fail_job(
+            &id,
+            &req.worker_id,
+            &req.error,
+            req.backoff_secs,
+            now_epoch_secs(),
+        )
+        .map_err(map_job_err)?;
+    Ok(Json(job))
+}
+
+async fn jobs_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<JobStats>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let stats = state.jobs.stats().map_err(map_job_err)?;
+    Ok(Json(stats))
+}
+
 async fn serve_embedded_font(AxumPath(path): AxumPath<String>) -> Response {
     let clean = path.trim_start_matches('/');
     match FontAssets::get(clean) {
@@ -1483,4 +1610,143 @@ fn safe_content_disposition(base_name: &str, suffix: &str) -> String {
 
 fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn jobs_routes_enforce_admin_auth_and_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::new(
+                dir.path().to_path_buf(),
+                true,
+                Some("secret-token".to_string()),
+            )
+            .unwrap(),
+        );
+        let app = build_router(state);
+
+        // Unauthenticated request in --public-corpus mode must be rejected with 403.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/jobs/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Enqueue with valid admin bearer token.
+        let enq_body = serde_json::json!({
+            "document_id": "doc-http-1",
+            "page_number": 1,
+            "backend": "tesseract",
+            "license_tag": "synthetic",
+            "max_attempts": 2
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(enq_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let created: OcrJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(created.status, crate::jobs::JobStatus::Pending);
+
+        // Lease the job.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/lease")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker_id": "w-http", "lease_secs": 60}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let leased: Option<OcrJob> = serde_json::from_slice(&bytes).unwrap();
+        let leased = leased.expect("expected leased job");
+        assert_eq!(leased.id, created.id);
+
+        // Wrong worker completion returns 409 Conflict.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/jobs/{}/complete", leased.id))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker_id": "other-worker", "result_text": "bad"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // Correct worker completion succeeds.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/jobs/{}/complete", leased.id))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker_id": "w-http", "result_text": "नेपाल"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Stats reflect completed job.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/jobs/stats")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let stats: JobStats = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stats.done, 1);
+        assert_eq!(stats.total, 1);
+    }
 }
