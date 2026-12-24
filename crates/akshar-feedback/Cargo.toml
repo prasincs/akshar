@@ -1,0 +1,17 @@
+[package]
+name = "akshar-feedback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Storage-agnostic feedback, consensus, trust, license gate, and split hygiene domain rules for akshar (native + wasm32)"
+
+[dependencies]
+akshar-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

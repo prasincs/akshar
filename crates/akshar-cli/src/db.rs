@@ -1,3 +1,7 @@
+use akshar_feedback::{
+    CONSENSUS_K, ConsensusState, DEFAULT_TRUST_SCORE, FeedbackError, TRUST_GATE_THRESHOLD,
+    update_annotator_trust,
+};
 use akshar_llm::LlmConfig;
 use akshar_pdf::ExtractedDocument;
 use akshar_transcode::{CompiledSearchQuery, SearchOptions};
@@ -11,7 +15,7 @@ use akshar_types::{
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -75,6 +79,7 @@ impl Database {
                 filename TEXT NOT NULL,
                 sha256 TEXT NOT NULL,
                 domain_tag TEXT NOT NULL DEFAULT 'private',
+                license_tag TEXT NOT NULL DEFAULT 'private',
                 is_gold_honeypot_doc INTEGER NOT NULL DEFAULT 0,
                 page_count INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'ingested',
@@ -163,9 +168,32 @@ impl Database {
 
         // Idempotent schema migrations for existing SQLite databases
         let _ = conn.execute("ALTER TABLE documents ADD COLUMN source_url TEXT", []);
+        if !table_has_column(&conn, "documents", "license_tag")? {
+            conn.execute(
+                "ALTER TABLE documents ADD COLUMN license_tag TEXT NOT NULL DEFAULT 'private'",
+                [],
+            )?;
+        }
         let _ = conn.execute("ALTER TABLE pages ADD COLUMN width_pt REAL NOT NULL DEFAULT 595.0", []);
         let _ = conn.execute("ALTER TABLE pages ADD COLUMN height_pt REAL NOT NULL DEFAULT 842.0", []);
         let _ = conn.execute("ALTER TABLE blocks ADD COLUMN style_json TEXT NOT NULL DEFAULT ''", []);
+
+        // Issue #42: safely deduplicate any pre-existing duplicate crowd votes (keeping the
+        // earliest vote per (block_id, session_hash)) before enforcing UNIQUE index.
+        conn.execute(
+            "DELETE FROM crowd_votes
+             WHERE rowid NOT IN (
+                 SELECT MIN(rowid)
+                 FROM crowd_votes
+                 GROUP BY block_id, session_hash
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_votes_unique_session
+             ON crowd_votes(block_id, session_hash)",
+            [],
+        )?;
 
         // Backfill inferred BlockStyle for existing blocks that have empty style_json
         backfill_missing_block_styles(&conn)?;
@@ -1424,19 +1452,22 @@ impl Database {
         query_next_arena_block(&conn, &session_hash, true)
     }
 
-    /// Record a crowd vote, update anonymous honey-pot trust score, and promote block to
-    /// `verified_gold` once `K = 2` trusted sessions agree on the exact UTF-8 string.
+    /// Record a crowd vote atomically inside a `BEGIN IMMEDIATE` SQLite transaction,
+    /// enforce `UNIQUE(block_id, session_hash)` and immutable `verified_gold`, update anonymous
+    /// honey-pot trust score, and promote block to `verified_gold` once `K = 2` trusted sessions
+    /// agree on the exact UTF-8 string.
     pub fn record_arena_vote(&self, req: &ArenaVoteRequest) -> Result<ArenaVoteResponse> {
         let session_hash = hash_session_token(&req.session_token);
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // Ensure annotator session exists
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO annotator_sessions
              (session_hash, honeypots_seen, honeypots_passed, trust_score, total_votes, last_active_at)
-             VALUES (?1, 0, 0, 0.85, 0, ?2)",
-            params![session_hash, now],
+             VALUES (?1, 0, 0, ?2, 0, ?3)",
+            params![session_hash, DEFAULT_TRUST_SCORE, now],
         )?;
 
         let (is_honeypot, honeypot_gold, current_text, cur_state): (
@@ -1444,7 +1475,7 @@ impl Database {
             Option<String>,
             String,
             String,
-        ) = conn
+        ) = tx
             .query_row(
                 "SELECT is_honeypot, honeypot_gold_text, current_unicode_text, verification_state
                  FROM blocks WHERE id = ?1",
@@ -1453,7 +1484,14 @@ impl Database {
             )
             .with_context(|| format!("block {} not found", req.block_id))?;
 
-        let (mut hp_seen, mut hp_passed, mut trust_score, total_votes): (i64, i64, f64, i64) = conn
+        let cur_consensus = ConsensusState::from_str_lossy(&cur_state);
+        if is_honeypot == 0 && cur_consensus.is_immutable() {
+            return Err(anyhow!(FeedbackError::ImmutableVerifiedGold {
+                block_id: req.block_id.clone(),
+            }));
+        }
+
+        let (mut hp_seen, mut hp_passed, mut trust_score, total_votes): (i64, i64, f64, i64) = tx
             .query_row(
                 "SELECT honeypots_seen, honeypots_passed, trust_score, total_votes
                  FROM annotator_sessions WHERE session_hash = ?1",
@@ -1465,7 +1503,7 @@ impl Database {
         let tags_json = serde_json::to_string(&req.failure_tags)?;
         let vote_id = Uuid::new_v4().to_string();
 
-        conn.execute(
+        if let Err(err) = tx.execute(
             "INSERT INTO crowd_votes
              (id, block_id, session_hash, candidate_chosen, proposed_text, font_override, failure_tags_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1479,20 +1517,30 @@ impl Database {
                 tags_json,
                 now,
             ],
-        )?;
+        ) {
+            if matches!(
+                err,
+                rusqlite::Error::SqliteFailure(sqlite_err, _)
+                    if sqlite_err.code == ErrorCode::ConstraintViolation
+            ) {
+                return Err(anyhow!(FeedbackError::DuplicateVote {
+                    block_id: req.block_id.clone(),
+                    session_hash,
+                }));
+            }
+            return Err(err.into());
+        }
 
         if is_honeypot != 0 {
             hp_seen += 1;
             let expected = honeypot_gold.as_deref().unwrap_or(&current_text).trim();
-            if proposed_trimmed == expected {
+            let passed = proposed_trimmed == expected;
+            if passed {
                 hp_passed += 1;
-                trust_score = (trust_score + 0.10).min(1.0);
-            } else {
-                // Penalize spam/incorrect honey-pot answers heavily below the 0.65 trust gate
-                trust_score = (trust_score - 0.50).max(0.05);
             }
+            trust_score = update_annotator_trust(trust_score, passed);
 
-            conn.execute(
+            tx.execute(
                 "UPDATE annotator_sessions
                  SET honeypots_seen = ?2, honeypots_passed = ?3, trust_score = ?4, total_votes = ?5, last_active_at = ?6
                  WHERE session_hash = ?1",
@@ -1506,6 +1554,7 @@ impl Database {
                 ],
             )?;
 
+            tx.commit()?;
             return Ok(ArenaVoteResponse {
                 accepted: true,
                 promoted_to_gold: false,
@@ -1516,30 +1565,50 @@ impl Database {
         }
 
         // Update vote count for non-honeypot vote
-        conn.execute(
+        tx.execute(
             "UPDATE annotator_sessions
              SET total_votes = ?2, last_active_at = ?3
              WHERE session_hash = ?1",
             params![session_hash, total_votes + 1, now],
         )?;
 
-        // Count distinct trusted sessions (trust_score >= 0.65) agreeing on exact proposed_text
-        let agreement_count: i64 = conn.query_row(
+        // Count distinct trusted sessions (trust_score >= TRUST_GATE_THRESHOLD) agreeing on exact proposed_text
+        let agreement_count: i64 = tx.query_row(
             "SELECT COUNT(DISTINCT v.session_hash)
              FROM crowd_votes v
              JOIN annotator_sessions s ON s.session_hash = v.session_hash
              WHERE v.block_id = ?1
                AND v.proposed_text = ?2
-               AND s.trust_score >= 0.65",
-            params![req.block_id, proposed_trimmed],
+               AND s.trust_score >= ?3",
+            params![req.block_id, proposed_trimmed, TRUST_GATE_THRESHOLD],
             |r| r.get(0),
         )?;
 
         let mut promoted = false;
-        let new_state = if agreement_count >= 2 {
+        let new_state = if agreement_count as usize >= CONSENSUS_K {
+            let staged = if matches!(
+                cur_consensus,
+                ConsensusState::Unverified | ConsensusState::NeedsReview
+            ) {
+                if !cur_consensus.can_transition_to(ConsensusState::ConsensusPending) {
+                    return Err(anyhow!(FeedbackError::InvalidTransition {
+                        from: cur_consensus,
+                        to: ConsensusState::ConsensusPending,
+                    }));
+                }
+                ConsensusState::ConsensusPending
+            } else {
+                cur_consensus
+            };
+            if !staged.can_transition_to(ConsensusState::VerifiedGold) {
+                return Err(anyhow!(FeedbackError::InvalidTransition {
+                    from: staged,
+                    to: ConsensusState::VerifiedGold,
+                }));
+            }
             promoted = true;
             let rev_id = Uuid::new_v4().to_string();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO revisions (id, block_id, previous_text, new_text, font_override, reason, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'arena_consensus_k2', ?6)",
                 params![
@@ -1552,29 +1621,35 @@ impl Database {
                 ],
             )?;
 
-            let existing_en: Option<String> = conn.query_row(
+            let existing_en: Option<String> = tx.query_row(
                 "SELECT english_text FROM blocks WHERE id = ?1",
                 params![req.block_id],
                 |r| r.get(0),
             )?;
 
-            conn.execute(
+            tx.execute(
                 "UPDATE blocks
                  SET current_unicode_text = ?2, verification_state = 'verified_gold', confidence_score = 1.0
                  WHERE id = ?1",
                 params![req.block_id, proposed_trimmed],
             )?;
-            sync_fts(&conn, &req.block_id, &proposed_trimmed, existing_en.as_deref())?;
+            sync_fts(&tx, &req.block_id, &proposed_trimmed, existing_en.as_deref())?;
             VerificationState::VerifiedGold
-        } else if cur_state != "verified_gold" {
-            conn.execute(
+        } else {
+            if !cur_consensus.can_transition_to(ConsensusState::ConsensusPending) {
+                return Err(anyhow!(FeedbackError::InvalidTransition {
+                    from: cur_consensus,
+                    to: ConsensusState::ConsensusPending,
+                }));
+            }
+            tx.execute(
                 "UPDATE blocks SET verification_state = 'proposed' WHERE id = ?1",
                 params![req.block_id],
             )?;
             VerificationState::Proposed
-        } else {
-            VerificationState::VerifiedGold
         };
+
+        tx.commit()?;
 
         Ok(ArenaVoteResponse {
             accepted: true,
@@ -1740,6 +1815,18 @@ pub fn hash_session_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for col in cols {
+        if col? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn normalize_search_text(input: &str) -> String {
@@ -2534,5 +2621,417 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rolled.verification_state, VerificationState::Unverified);
+    }
+
+    fn insert_single_block_doc(db: &Database, sha: &str, text: &str) -> (String, String) {
+        let page = akshar_pdf::ExtractedPage {
+            page_number: 1,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            extraction_mode: "native".to_string(),
+            font_audit: vec![],
+            raw_spans: vec![],
+            blocks: vec![akshar_pdf::ExtractedBlock {
+                block_order: 0,
+                bbox: akshar_types::BBox::clamped(0.1, 0.1, 0.8, 0.2),
+                raw_text: "g]kfn".to_string(),
+                font_name: "Preeti".to_string(),
+                font_fingerprint: "fp-issue42".to_string(),
+                resolved_font: akshar_types::LegacyFont::Preeti,
+                resolution_tier: akshar_types::FontResolutionTier::FontNameMatch,
+                transcoded_text: text.to_string(),
+                confidence: akshar_types::ConfidenceReport {
+                    score: 0.4,
+                    issues: vec![],
+                    needs_review: true,
+                },
+                style: akshar_types::BlockStyle::default(),
+            }],
+        };
+        let extracted = akshar_pdf::ExtractedDocument {
+            page_count: 1,
+            pages: vec![page],
+            bs_dates: vec![],
+        };
+        let summary = db
+            .insert_extracted_document("issue42.pdf", sha, DomainTag::Rajpatra, false, "", &extracted)
+            .unwrap();
+        let blk_id = db.get_document_detail(&summary.id).unwrap().unwrap().pages[0].blocks[0]
+            .id
+            .clone();
+        (summary.id, blk_id)
+    }
+
+    #[test]
+    fn issue42_unique_vote_constraint_rejects_double_vote_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("issue42_unique.sqlite")).unwrap();
+        let (doc_id, blk_id) = insert_single_block_doc(&db, "sha-unique", "नेपाल");
+
+        // Fresh documents default to fail-closed 'private' license_tag.
+        let license: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT license_tag FROM documents WHERE id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(license, "private");
+
+        let req = ArenaVoteRequest {
+            block_id: blk_id.clone(),
+            session_token: "sess-alpha".to_string(),
+            candidate_chosen: ArenaCandidateChoice::CustomEdit,
+            proposed_text: "नेपाल सरकार".to_string(),
+            font_override: None,
+            failure_tags: vec![],
+        };
+        let first = db.record_arena_vote(&req).unwrap();
+        assert!(first.accepted);
+        assert_eq!(first.new_verification_state, VerificationState::Proposed);
+        assert_eq!(first.agreement_count, 1);
+
+        // Second vote from the exact same session must fail and not mutate vote count or state.
+        let dup_err = db.record_arena_vote(&req).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate vote"),
+            "expected duplicate vote error, got: {dup_err}"
+        );
+        let stats = db.arena_stats().unwrap();
+        assert_eq!(stats.total_votes, 1);
+        let total_votes: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT total_votes FROM annotator_sessions WHERE session_hash = ?1",
+                params![hash_session_token("sess-alpha")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_votes, 1);
+    }
+
+    #[test]
+    fn issue42_migration_dedupes_existing_votes_and_adds_private_license_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_issue42.sqlite");
+
+        // Create a legacy schema without documents.license_tag and without idx_votes_unique_session.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE documents (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    domain_tag TEXT NOT NULL DEFAULT 'private',
+                    is_gold_honeypot_doc INTEGER NOT NULL DEFAULT 0,
+                    page_count INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'ingested',
+                    bs_dates_json TEXT NOT NULL DEFAULT '[]',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT '',
+                    pdf_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE pages (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL,
+                    extraction_mode TEXT NOT NULL DEFAULT 'native_spans',
+                    font_audit_json TEXT NOT NULL DEFAULT '[]',
+                    approved INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE blocks (
+                    id TEXT PRIMARY KEY,
+                    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+                    block_order INTEGER NOT NULL,
+                    bbox_json TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    font_name TEXT NOT NULL,
+                    font_fingerprint TEXT NOT NULL DEFAULT '',
+                    transcoded_text TEXT NOT NULL,
+                    vision_ocr_text TEXT,
+                    current_unicode_text TEXT NOT NULL,
+                    english_text TEXT,
+                    confidence_score REAL NOT NULL DEFAULT 1.0,
+                    verification_state TEXT NOT NULL DEFAULT 'unverified',
+                    is_honeypot INTEGER NOT NULL DEFAULT 0,
+                    honeypot_gold_text TEXT
+                );
+                CREATE TABLE annotator_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    honeypots_seen INTEGER NOT NULL DEFAULT 0,
+                    honeypots_passed INTEGER NOT NULL DEFAULT 0,
+                    trust_score REAL NOT NULL DEFAULT 0.85,
+                    total_votes INTEGER NOT NULL DEFAULT 0,
+                    last_active_at TEXT NOT NULL
+                );
+                CREATE TABLE crowd_votes (
+                    id TEXT PRIMARY KEY,
+                    block_id TEXT NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+                    session_hash TEXT NOT NULL REFERENCES annotator_sessions(session_hash),
+                    candidate_chosen TEXT NOT NULL,
+                    proposed_text TEXT NOT NULL,
+                    font_override TEXT,
+                    failure_tags_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO documents VALUES ('d1','old.pdf','sha1','rajpatra',0,1,'ingested','[]','[]','','','2026-01-01','2026-01-01');
+                INSERT INTO pages VALUES ('p1','d1',1,'native','[]',0);
+                INSERT INTO blocks VALUES ('b1','p1',0,'{"x0":0,"y0":0,"x1":1,"y1":1}','raw','Preeti','fp','नेपाल',NULL,'नेपाल',NULL,0.5,'needs_arena',0,NULL);
+                INSERT INTO annotator_sessions VALUES ('s1',0,0,0.85,2,'2026-01-01');
+                INSERT INTO crowd_votes VALUES ('v1','b1','s1','custom_edit','प्रथम',NULL,'[]','2026-01-01T00:00:00Z');
+                INSERT INTO crowd_votes VALUES ('v2','b1','s1','custom_edit','द्वितीय',NULL,'[]','2026-01-01T00:01:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Re-opening through Database::open must dedupe (keeping earliest vote 'v1'),
+        // create the unique index, and add license_tag defaulting to 'private'.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let votes: Vec<(String, String)> = conn
+            .prepare("SELECT id, proposed_text FROM crowd_votes")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(votes, vec![("v1".to_string(), "प्रथम".to_string())]);
+
+        let license: String = conn
+            .query_row("SELECT license_tag FROM documents WHERE id = 'd1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(license, "private");
+
+        // Index must now reject direct duplicate SQL inserts too.
+        let dup_insert = conn.execute(
+            "INSERT INTO crowd_votes VALUES ('v3','b1','s1','custom_edit','तृतीय',NULL,'[]','2026-01-01T00:02:00Z')",
+            [],
+        );
+        assert!(dup_insert.is_err());
+    }
+
+    #[test]
+    fn issue42_transactional_consensus_and_immutable_verified_gold() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("issue42_consensus.sqlite")).unwrap();
+        let (_, blk_id) = insert_single_block_doc(&db, "sha-consensus", "नेपाल");
+
+        // Vote 1 from trusted session A -> Proposed
+        let r1 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: blk_id.clone(),
+                session_token: "sess-a".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल सरकार".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert!(!r1.promoted_to_gold);
+        assert_eq!(r1.new_verification_state, VerificationState::Proposed);
+
+        // Vote 2 from trusted session B agreeing -> VerifiedGold + revision + FTS updated
+        let r2 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: blk_id.clone(),
+                session_token: "sess-b".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल सरकार".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert!(r2.promoted_to_gold);
+        assert_eq!(r2.new_verification_state, VerificationState::VerifiedGold);
+        assert_eq!(r2.agreement_count, 2);
+        assert_eq!(db.list_revisions(&blk_id).unwrap().len(), 1);
+
+        // Vote 3 from session C against immutable VerifiedGold must be rejected with zero side effects.
+        let err = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: blk_id.clone(),
+                session_token: "sess-c".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "गलत पाठ".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("immutable verified_gold"),
+            "expected immutable verified_gold error, got: {err}"
+        );
+        assert_eq!(db.arena_stats().unwrap().total_votes, 2);
+        assert_eq!(db.list_revisions(&blk_id).unwrap().len(), 1);
+        let (text, state): (String, String) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT current_unicode_text, verification_state FROM blocks WHERE id = ?1",
+                params![blk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "नेपाल सरकार");
+        assert_eq!(state, "verified_gold");
+    }
+
+    #[test]
+    fn issue42_honeypot_trust_score_clamped_and_excludes_untrusted_from_consensus() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("issue42_honeypot.sqlite")).unwrap();
+        let (_, hp1) = insert_single_block_doc(&db, "sha-hp1", "संविधान");
+        let (_, hp2) = insert_single_block_doc(&db, "sha-hp2", "ऐन");
+        let (_, target) = insert_single_block_doc(&db, "sha-target", "नेपाल");
+
+        db.set_block_honeypot(&hp1, "संविधान").unwrap();
+        db.set_block_honeypot(&hp2, "ऐन").unwrap();
+
+        // Wrong answer on honeypot (marked verified_gold + is_honeypot=1) is accepted for calibration
+        // and drops trust from 0.85 -> 0.35 (below 0.65 trust gate).
+        let fail1 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: hp1.clone(),
+                session_token: "spammer".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "गलत".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert!(fail1.accepted);
+        assert!((fail1.session_trust_score - 0.35).abs() < 1e-5);
+
+        // Duplicate honeypot vote from same session is rejected without changing trust_score.
+        assert!(
+            db.record_arena_vote(&ArenaVoteRequest {
+                block_id: hp1,
+                session_token: "spammer".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "संविधान".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .is_err()
+        );
+
+        // Second wrong honeypot clamps trust score strictly at MIN_TRUST_SCORE (0.1).
+        let fail2 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: hp2,
+                session_token: "spammer".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "गलत".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert!((fail2.session_trust_score - 0.1).abs() < 1e-5);
+
+        // One trusted vote + one untrusted spammer vote must NOT reach consensus K=2.
+        let trusted_vote = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: target.clone(),
+                session_token: "trusted".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल राजपत्र".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert_eq!(trusted_vote.agreement_count, 1);
+        assert!(!trusted_vote.promoted_to_gold);
+
+        let spammer_vote = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: target,
+                session_token: "spammer".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल राजपत्र".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert_eq!(spammer_vote.agreement_count, 1);
+        assert!(!spammer_vote.promoted_to_gold);
+        assert_eq!(spammer_vote.new_verification_state, VerificationState::Proposed);
+    }
+
+    #[test]
+    fn issue42_demoted_block_with_prior_vote_reaches_consensus_without_wedge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("issue42_demoted.sqlite")).unwrap();
+        let (_, blk_id) = insert_single_block_doc(&db, "sha-demoted", "नेपाल");
+
+        // Vote 1 from trusted session A -> Proposed
+        let r1 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: blk_id.clone(),
+                session_token: "sess-a".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल सरकार".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert_eq!(r1.new_verification_state, VerificationState::Proposed);
+        assert!(!r1.promoted_to_gold);
+
+        // Explicit Workbench DemoteToUnverified resets verification_state = 'unverified'
+        // while leaving the prior crowd_votes row intact.
+        let demoted = db
+            .update_block(
+                &blk_id,
+                &UpdateBlockRequest {
+                    current_unicode_text: "नेपाल".to_string(),
+                    english_text: None,
+                    font_override: None,
+                    reason: Some("demote".to_string()),
+                    mark_verified: None,
+                    verification_action: Some(akshar_types::VerificationAction::DemoteToUnverified),
+                    style: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(demoted.verification_state, VerificationState::Unverified);
+
+        // Agreeing Vote 2 from trusted session B must step Unverified -> ConsensusPending -> VerifiedGold
+        // instead of wedging with InvalidTransition.
+        let r2 = db
+            .record_arena_vote(&ArenaVoteRequest {
+                block_id: blk_id.clone(),
+                session_token: "sess-b".to_string(),
+                candidate_chosen: ArenaCandidateChoice::CustomEdit,
+                proposed_text: "नेपाल सरकार".to_string(),
+                font_override: None,
+                failure_tags: vec![],
+            })
+            .unwrap();
+        assert!(r2.promoted_to_gold);
+        assert_eq!(r2.new_verification_state, VerificationState::VerifiedGold);
+        assert_eq!(r2.agreement_count, 2);
+
+        // Once promoted to VerifiedGold, subsequent ordinary votes are rejected again.
+        let r3 = db.record_arena_vote(&ArenaVoteRequest {
+            block_id: blk_id,
+            session_token: "sess-c".to_string(),
+            candidate_chosen: ArenaCandidateChoice::CustomEdit,
+            proposed_text: "अन्य पाठ".to_string(),
+            font_override: None,
+            failure_tags: vec![],
+        });
+        assert!(r3.unwrap_err().to_string().contains("immutable verified_gold"));
     }
 }
