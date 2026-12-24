@@ -685,7 +685,9 @@ fn export_layout_preserving_pdf(
 
         let mut pages_cmds: Vec<Vec<DrawCommand>> = vec![Vec::new()];
         let mut last_baseline_y: f32 = 0.0;
+        let mut last_source_orig_y: f32 = 0.0;
         let mut last_line_x1: f32 = 0.0;
+        let mut overflowed_to_new_page = false;
 
         for blk in sorted {
             let text = blk.nepali.trim();
@@ -718,12 +720,15 @@ fn export_layout_preserving_pdf(
             let orig_y =
                 (bbox.y0 * page_h + font_size * 0.88).clamp(24.0, page_h - margin_bottom);
 
-            let same_row_right_col =
-                (orig_y - last_baseline_y).abs() < line_h * 0.55 && base_left_x > last_line_x1 + 8.0;
+            let same_row_right_col = last_baseline_y > 0.0
+                && (orig_y - last_source_orig_y).abs() < line_h * 0.55
+                && base_left_x > last_line_x1 + 8.0;
 
             let mut cur_y = if same_row_right_col {
                 last_baseline_y
-            } else if last_baseline_y > 0.0 && orig_y < last_baseline_y + line_h * 0.82 {
+            } else if overflowed_to_new_page
+                || (last_baseline_y > 0.0 && orig_y < last_baseline_y + line_h * 0.82)
+            {
                 last_baseline_y + line_h * 0.92
             } else {
                 orig_y
@@ -734,6 +739,7 @@ fn export_layout_preserving_pdf(
                 if cur_y > page_h - margin_bottom {
                     pages_cmds.push(Vec::new());
                     cur_y = 42.0;
+                    overflowed_to_new_page = true;
                 }
                 let right_x = (page_w * 0.54).max(base_left_x + 180.0);
                 let left_measured = fonts.plan_and_measure(left_col, style.bold, font_size);
@@ -758,6 +764,7 @@ fn export_layout_preserving_pdf(
                     segments: right_measured.segments,
                 });
                 last_baseline_y = cur_y;
+                last_source_orig_y = orig_y;
                 last_line_x1 = page_w - margin_right;
                 continue;
             }
@@ -774,6 +781,7 @@ fn export_layout_preserving_pdf(
                 if cur_y > page_h - margin_bottom {
                     pages_cmds.push(Vec::new());
                     cur_y = 42.0;
+                    overflowed_to_new_page = true;
                 }
                 let line_w = line.width_pt;
                 let draw_x = match style.align {
@@ -791,6 +799,7 @@ fn export_layout_preserving_pdf(
                     segments: line.segments,
                 });
                 last_baseline_y = cur_y;
+                last_source_orig_y = orig_y;
                 last_line_x1 = (draw_x + line_w).min(page_w - margin_right);
                 cur_y += line_h;
             }
@@ -1209,4 +1218,77 @@ fn wrap_lines_by_width(
 #[allow(dead_code)]
 fn _keep_dev_import_used(s: &str) -> bool {
     contains_devanagari(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::extract_document_from_bytes;
+    use std::path::PathBuf;
+
+    fn load_bundled_fonts() -> EmbeddedFontBytes {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        EmbeddedFontBytes {
+            devanagari_regular: Arc::new(
+                std::fs::read(dir.join("NotoSansDevanagari-Regular.ttf")).unwrap(),
+            ),
+            devanagari_bold: Arc::new(
+                std::fs::read(dir.join("NotoSansDevanagari-Bold.ttf")).unwrap(),
+            ),
+            latin_regular: Arc::new(std::fs::read(dir.join("NotoSans-Regular.ttf")).unwrap()),
+            latin_bold: Arc::new(std::fs::read(dir.join("NotoSans-Bold.ttf")).unwrap()),
+        }
+    }
+
+    #[test]
+    fn issue39_overflow_y_cursor_does_not_jump_to_page_bottom() {
+        let fonts = load_bundled_fonts();
+        let long_text = "नेपाल सरकारको आधिकारिक सूचना तथा निर्देशिका ".repeat(20);
+        let blocks = vec![
+            ExportPdfBlock {
+                page_number: 1,
+                nepali: long_text,
+                english: None,
+                bbox: Some(BBox::clamped(0.10, 0.88, 0.90, 0.93)),
+                page_width_pt: Some(595.0),
+                page_height_pt: Some(842.0),
+                style: Some(BlockStyle {
+                    font_size_pt: 12.0,
+                    line_spacing: 1.4,
+                    ..Default::default()
+                }),
+            },
+            ExportPdfBlock {
+                page_number: 1,
+                nepali: "अन्तिम हरफ निरन्तरता".to_string(),
+                english: None,
+                bbox: Some(BBox::clamped(0.10, 0.92, 0.90, 0.95)),
+                page_width_pt: Some(595.0),
+                page_height_pt: Some(842.0),
+                style: Some(BlockStyle {
+                    font_size_pt: 12.0,
+                    line_spacing: 1.4,
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let pdf = export_unicode_pdf("overflow", &blocks, ExportPdfMode::Nepali, &fonts).unwrap();
+        let extracted = extract_document_from_bytes(&pdf, None).unwrap();
+        assert!(
+            extracted.pages.len() >= 2,
+            "expected overflow onto page 2, got {} page(s)",
+            extracted.pages.len()
+        );
+        let tail_block = extracted.pages[1]
+            .blocks
+            .iter()
+            .find(|b| b.transcoded_text.contains("अन्तिम"))
+            .expect("overflow continuation block should exist on page 2");
+        let y0 = tail_block.bbox.y0;
+        assert!(
+            y0 < 0.45,
+            "overflow block should flow near top of page 2 (got y0={y0:.3})"
+        );
+    }
 }
