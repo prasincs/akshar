@@ -1,6 +1,12 @@
+pub mod active_sampler;
+pub mod char_bm25;
 pub mod fuzzy;
 pub mod reverse;
 pub mod romanized;
+pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
+pub use char_bm25::{
+    CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
+};
 pub use fuzzy::{
     CompiledFuzzyQuery, CompiledSearchQuery, FuzzyMatch, FuzzyMatchKind, SearchOptions,
     fuzzy_match_block, nepali_orthographic_fold, phonetic_skeleton,
