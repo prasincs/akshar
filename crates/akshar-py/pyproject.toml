@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "akshar-native"
+version = "0.1.0"
+description = "Direct in-process pure-Rust Nepali PDF & TTF transcoder library for Python (zero HTTP / zero server)."
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "akshar contributors" }]
+
+[tool.maturin]
+module-name = "akshar_native"
+features = ["pyo3/extension-module", "pyo3/abi3-py311"]

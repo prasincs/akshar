@@ -1,0 +1,84 @@
+name: Python Bindings Drift & PyO3 Check
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/akshar-types/**"
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-py/**"
+      - "bindings/python/**"
+      - "scripts/gen_python_sdk.py"
+      - ".github/workflows/bindings-drift-python.yml"
+  pull_request:
+    paths:
+      - "crates/akshar-types/**"
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-py/**"
+      - "bindings/python/**"
+      - "scripts/gen_python_sdk.py"
+      - ".github/workflows/bindings-drift-python.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-bindings-drift:
+    name: Python (schemars + mypy) Drift
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Export Draft-07 JSON Schema from Rust DTOs
+        run: cargo test -p akshar-types --features schema-export
+
+      - name: Regenerate Python TypedDict models
+        run: uv run --script scripts/gen_python_sdk.py
+
+      - name: Fail if bindings/python generated files drifted
+        run: |
+          if [ -n "$(git status --porcelain -- bindings/python/schema bindings/python/akshar_sdk/models.py)" ]; then
+            echo "::error::Python bindings drifted from crates/akshar-types. Run 'cargo test -p akshar-types --features schema-export && uv run --script scripts/gen_python_sdk.py' and commit the changes."
+            git status --short -- bindings/python/schema bindings/python/akshar_sdk/models.py
+            git diff -- bindings/python/schema bindings/python/akshar_sdk/models.py
+            exit 1
+          fi
+
+      - name: Verify PEP 561 py.typed and strict mypy typing
+        run: |
+          test -f bindings/python/akshar_sdk/py.typed
+          uv run --no-project --with mypy mypy --strict --python-version 3.11 bindings/python/akshar_sdk
+
+  akshar-py-clippy:
+    name: Direct Library (PyO3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (PyO3 abi3-py311 target)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check akshar-py (default + pdf)
+        run: |
+          cargo clippy --manifest-path crates/akshar-py/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/akshar-py/Cargo.toml --features pdf --all-targets -- -D warnings

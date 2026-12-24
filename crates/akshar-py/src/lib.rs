@@ -1,0 +1,168 @@
+//! Direct in-process PyO3 Python extension for `akshar`.
+//!
+//! Exposes `akshar-types`, `akshar-transcode`, and (with `--features pdf`) `akshar-pdf`
+//! directly to Python with zero HTTP, zero server, and zero outbound calls.
+
+use akshar_transcode::{
+    GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
+    lint_unicode_confidence as rs_lint_unicode_confidence,
+    romanized_to_devanagari as rs_romanized_to_devanagari, transcode as rs_transcode,
+    transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
+};
+use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+fn parse_font(label: &str) -> PyResult<LegacyFont> {
+    LegacyFont::from_label(label)
+        .ok_or_else(|| PyValueError::new_err(format!("Unknown legacy font: {label}")))
+}
+
+fn parse_grammar_mode(label: &str) -> PyResult<GrammarMode> {
+    GrammarMode::from_label(label)
+        .ok_or_else(|| PyValueError::new_err(format!("Unknown grammar mode: {label}")))
+}
+
+#[pyfunction]
+fn version() -> &'static str {
+    BUILD_VERSION
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, font = "Preeti"))]
+fn transcode(text: &str, font: &str) -> PyResult<String> {
+    Ok(rs_transcode(text, parse_font(font)?))
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, font = "Preeti"))]
+fn transcode_mixed(text: &str, font: &str) -> PyResult<String> {
+    Ok(rs_transcode_mixed(text, parse_font(font)?))
+}
+
+#[pyfunction]
+fn unicode_to_preeti(text: &str) -> String {
+    rs_unicode_to_preeti(text)
+}
+
+#[pyfunction]
+fn romanized_to_devanagari(text: &str) -> String {
+    rs_romanized_to_devanagari(text)
+}
+
+#[pyfunction]
+fn lint_unicode_confidence_json(text: &str) -> PyResult<String> {
+    serde_json::to_string(&rs_lint_unicode_confidence(text))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, mode = "editorial"))]
+fn check_nepali_grammar_json(text: &str, mode: &str) -> PyResult<String> {
+    let m = parse_grammar_mode(mode)?;
+    serde_json::to_string(&rs_check_nepali_grammar(text, m))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn extract_bs_dates_json(text: &str) -> PyResult<String> {
+    serde_json::to_string(&rs_extract_bs_dates(text))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn has_pdf_support() -> bool {
+    cfg!(feature = "pdf")
+}
+
+#[pyfunction]
+fn extract_pdf_json(pdf_bytes: &[u8]) -> PyResult<String> {
+    #[cfg(feature = "pdf")]
+    {
+        #[derive(serde::Serialize)]
+        struct PyBlock<'a> {
+            block_order: usize,
+            bbox: &'a akshar_types::BBox,
+            raw_text: &'a str,
+            font_name: &'a str,
+            font_fingerprint: &'a str,
+            resolved_font: &'a LegacyFont,
+            resolution_tier: &'a akshar_types::FontResolutionTier,
+            transcoded_text: &'a str,
+            confidence: &'a akshar_types::ConfidenceReport,
+            style: &'a akshar_types::BlockStyle,
+        }
+        #[derive(serde::Serialize)]
+        struct PyPage<'a> {
+            page_number: usize,
+            width_pt: f32,
+            height_pt: f32,
+            extraction_mode: &'a str,
+            font_audit: &'a [akshar_types::FontAuditEntry],
+            blocks: Vec<PyBlock<'a>>,
+        }
+        #[derive(serde::Serialize)]
+        struct PyDocument<'a> {
+            page_count: usize,
+            pages: Vec<PyPage<'a>>,
+            bs_dates: &'a [akshar_types::BsDateMention],
+        }
+
+        let doc = akshar_pdf::extract_document_from_bytes(pdf_bytes, None)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out = PyDocument {
+            page_count: doc.page_count,
+            pages: doc
+                .pages
+                .iter()
+                .map(|p| PyPage {
+                    page_number: p.page_number,
+                    width_pt: p.width_pt,
+                    height_pt: p.height_pt,
+                    extraction_mode: &p.extraction_mode,
+                    font_audit: &p.font_audit,
+                    blocks: p
+                        .blocks
+                        .iter()
+                        .map(|b| PyBlock {
+                            block_order: b.block_order,
+                            bbox: &b.bbox,
+                            raw_text: &b.raw_text,
+                            font_name: &b.font_name,
+                            font_fingerprint: &b.font_fingerprint,
+                            resolved_font: &b.resolved_font,
+                            resolution_tier: &b.resolution_tier,
+                            transcoded_text: &b.transcoded_text,
+                            confidence: &b.confidence,
+                            style: &b.style,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            bs_dates: &doc.bs_dates,
+        };
+        serde_json::to_string(&out).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = pdf_bytes;
+        Err(PyValueError::new_err(
+            "akshar_native was built without the `pdf` feature. Rebuild with `maturin develop --features pdf`.",
+        ))
+    }
+}
+
+#[pymodule]
+fn akshar_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(transcode, m)?)?;
+    m.add_function(wrap_pyfunction!(transcode_mixed, m)?)?;
+    m.add_function(wrap_pyfunction!(unicode_to_preeti, m)?)?;
+    m.add_function(wrap_pyfunction!(romanized_to_devanagari, m)?)?;
+    m.add_function(wrap_pyfunction!(lint_unicode_confidence_json, m)?)?;
+    m.add_function(wrap_pyfunction!(check_nepali_grammar_json, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_bs_dates_json, m)?)?;
+    m.add_function(wrap_pyfunction!(has_pdf_support, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_pdf_json, m)?)?;
+    Ok(())
+}

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "akshar-sdk"
+version = "0.1.0"
+description = "Zero-dependency typed Python client for the akshar serve HTTP API (models generated from Rust via schemars + datamodel-code-generator)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "akshar contributors" }]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/prasincs/akshar"
+
+[tool.hatch.build.targets.wheel]
+packages = ["akshar_sdk"]

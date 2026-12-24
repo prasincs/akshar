@@ -1,0 +1,1859 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "akshar-types",
+  "description": "Generated JSON Schema for akshar-types DTOs (single source of truth for Python SDK models).",
+  "definitions": {
+    "ApiFormat": {
+      "description": "Wire protocol format for AI model endpoints (no hardcoded vendor presets).",
+      "oneOf": [
+        {
+          "description": "Standard OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`): works with OpenAI, Together AI, OpenRouter, Groq, vLLM, SGLang, Ollama, and local `llama.cpp`.",
+          "type": "string",
+          "enum": [
+            "openai_compatible"
+          ]
+        },
+        {
+          "description": "Native Anthropic Messages API (`/v1/messages`, `/v1/models`) for Claude.",
+          "type": "string",
+          "enum": [
+            "anthropic_messages"
+          ]
+        }
+      ]
+    },
+    "AppConfigDto": {
+      "type": "object",
+      "required": [
+        "llm_configured",
+        "public_corpus",
+        "version"
+      ],
+      "properties": {
+        "llm_base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "llm_configured": {
+          "type": "boolean"
+        },
+        "llm_format": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "public_corpus": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "ArenaCandidateChoice": {
+      "type": "string",
+      "enum": [
+        "transcode",
+        "vision_ocr",
+        "custom_edit"
+      ]
+    },
+    "ArenaStatsDto": {
+      "type": "object",
+      "required": [
+        "active_sessions",
+        "needs_arena",
+        "proposed",
+        "total_blocks",
+        "total_votes",
+        "verified_gold"
+      ],
+      "properties": {
+        "active_sessions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "needs_arena": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "proposed": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "total_blocks": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "total_votes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "verified_gold": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ArenaTaskDto": {
+      "type": "object",
+      "required": [
+        "bbox",
+        "block_id",
+        "candidate_a_transcode",
+        "confidence_score",
+        "crop_url",
+        "current_unicode_text",
+        "document_filename",
+        "document_id",
+        "domain_tag",
+        "font_fingerprint",
+        "font_name",
+        "page_number",
+        "raw_text"
+      ],
+      "properties": {
+        "bbox": {
+          "$ref": "#/definitions/BBox"
+        },
+        "block_id": {
+          "type": "string"
+        },
+        "candidate_a_transcode": {
+          "type": "string"
+        },
+        "candidate_b_vision_ocr": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence_score": {
+          "type": "number",
+          "format": "float"
+        },
+        "crop_url": {
+          "type": "string"
+        },
+        "current_unicode_text": {
+          "type": "string"
+        },
+        "document_filename": {
+          "type": "string"
+        },
+        "document_id": {
+          "type": "string"
+        },
+        "domain_tag": {
+          "$ref": "#/definitions/DomainTag"
+        },
+        "font_fingerprint": {
+          "type": "string"
+        },
+        "font_name": {
+          "type": "string"
+        },
+        "page_number": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "raw_text": {
+          "type": "string"
+        }
+      }
+    },
+    "ArenaVoteRequest": {
+      "type": "object",
+      "required": [
+        "block_id",
+        "candidate_chosen",
+        "failure_tags",
+        "proposed_text",
+        "session_token"
+      ],
+      "properties": {
+        "block_id": {
+          "type": "string"
+        },
+        "candidate_chosen": {
+          "$ref": "#/definitions/ArenaCandidateChoice"
+        },
+        "failure_tags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FailureTag"
+          }
+        },
+        "font_override": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposed_text": {
+          "type": "string"
+        },
+        "session_token": {
+          "type": "string"
+        }
+      }
+    },
+    "ArenaVoteResponse": {
+      "type": "object",
+      "required": [
+        "accepted",
+        "agreement_count",
+        "new_verification_state",
+        "promoted_to_gold",
+        "session_trust_score"
+      ],
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "agreement_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "new_verification_state": {
+          "$ref": "#/definitions/VerificationState"
+        },
+        "promoted_to_gold": {
+          "type": "boolean"
+        },
+        "session_trust_score": {
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "AutoCropMode": {
+      "description": "Strategy for automatic parseable-area detection on uploaded scan photos.",
+      "oneOf": [
+        {
+          "description": "Detect the full physical paper sheet, excluding dark scanner mats, rulers, and color cards.",
+          "type": "string",
+          "enum": [
+            "sheet"
+          ]
+        },
+        {
+          "description": "Crop tightly around dark ink/text inside the detected paper sheet (with small margin).",
+          "type": "string",
+          "enum": [
+            "tight_text"
+          ]
+        },
+        {
+          "description": "Keep the full uploaded image without cropping.",
+          "type": "string",
+          "enum": [
+            "full"
+          ]
+        }
+      ]
+    },
+    "AvailableModelDto": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "context_length": {
+          "description": "Optional context window size in tokens (e.g. 131072 -> \"128K ctx\").",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "id": {
+          "type": "string"
+        },
+        "input_cost_per_mtok": {
+          "description": "Input cost in USD per 1M tokens (0.0 for local endpoints, None if unknown).",
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "is_local": {
+          "default": false,
+          "type": "boolean"
+        },
+        "output_cost_per_mtok": {
+          "description": "Output cost in USD per 1M tokens (0.0 for local endpoints, None if unknown).",
+          "default": null,
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "owned_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pricing_estimated": {
+          "description": "True when cost came from reference pricing table rather than live API metadata.",
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_text": {
+          "default": true,
+          "type": "boolean"
+        },
+        "supports_vision": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "BBox": {
+      "description": "Normalized bounding box in page space (`0.0..=1.0`, top-left origin).",
+      "type": "object",
+      "required": [
+        "x0",
+        "x1",
+        "y0",
+        "y1"
+      ],
+      "properties": {
+        "x0": {
+          "type": "number",
+          "format": "float"
+        },
+        "x1": {
+          "type": "number",
+          "format": "float"
+        },
+        "y0": {
+          "type": "number",
+          "format": "float"
+        },
+        "y1": {
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "BlockDto": {
+      "type": "object",
+      "required": [
+        "bbox",
+        "block_order",
+        "confidence_score",
+        "current_unicode_text",
+        "font_fingerprint",
+        "font_name",
+        "id",
+        "is_honeypot",
+        "page_id",
+        "raw_text",
+        "transcoded_text",
+        "verification_state"
+      ],
+      "properties": {
+        "bbox": {
+          "$ref": "#/definitions/BBox"
+        },
+        "block_order": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "confidence_score": {
+          "type": "number",
+          "format": "float"
+        },
+        "current_unicode_text": {
+          "type": "string"
+        },
+        "english_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_fingerprint": {
+          "type": "string"
+        },
+        "font_name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "is_honeypot": {
+          "type": "boolean"
+        },
+        "page_id": {
+          "type": "string"
+        },
+        "raw_text": {
+          "type": "string"
+        },
+        "style": {
+          "default": {
+            "align": "left",
+            "bold": false,
+            "font_size_pt": 10.5,
+            "indent_pt": 0.0,
+            "italic": false,
+            "line_spacing": 1.350000023841858,
+            "underline": false
+          },
+          "$ref": "#/definitions/BlockStyle"
+        },
+        "transcoded_text": {
+          "type": "string"
+        },
+        "verification_state": {
+          "$ref": "#/definitions/VerificationState"
+        },
+        "vision_ocr_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "BlockStyle": {
+      "description": "Editable per-block typographic formatting preserved across extraction, Workbench sidebar, and layout-preserving PDF exports (both Unicode TTF and Original-TTF).",
+      "type": "object",
+      "properties": {
+        "align": {
+          "default": "left",
+          "$ref": "#/definitions/TextAlign"
+        },
+        "bold": {
+          "default": false,
+          "type": "boolean"
+        },
+        "font_size_pt": {
+          "default": 10.5,
+          "type": "number",
+          "format": "float"
+        },
+        "indent_pt": {
+          "default": 0.0,
+          "type": "number",
+          "format": "float"
+        },
+        "italic": {
+          "default": false,
+          "type": "boolean"
+        },
+        "line_spacing": {
+          "default": 1.350000023841858,
+          "type": "number",
+          "format": "float"
+        },
+        "underline": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "BsDateMention": {
+      "description": "Extracted Bikram Sambat date with Gregorian (AD) conversion via `nepdate`.",
+      "type": "object",
+      "required": [
+        "ad_iso",
+        "bs_day",
+        "bs_month",
+        "bs_year",
+        "raw_bs"
+      ],
+      "properties": {
+        "ad_iso": {
+          "type": "string"
+        },
+        "bs_day": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "bs_month": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "bs_year": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "raw_bs": {
+          "type": "string"
+        }
+      }
+    },
+    "CmapHealth": {
+      "description": "Health status of a PDF font's `/ToUnicode` CMap during extraction.",
+      "oneOf": [
+        {
+          "description": "Simple font or healthy Type0 `/ToUnicode` CMap requiring no repair.",
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "Type0 CIDFont lacked `/ToUnicode` and was fully recovered from its embedded TTF.",
+          "type": "string",
+          "enum": [
+            "missing_to_unicode_repaired"
+          ]
+        },
+        {
+          "description": "Type0 CIDFont had an incomplete/corrupted `/ToUnicode` and missing CIDs were recovered from its embedded TTF.",
+          "type": "string",
+          "enum": [
+            "partial_to_unicode_repaired"
+          ]
+        },
+        {
+          "description": "One or more CIDs could not be decoded even after embedded-TTF CMap recovery (`\\u{FFFD}` emitted).",
+          "type": "string",
+          "enum": [
+            "unresolved_cids"
+          ]
+        }
+      ]
+    },
+    "ConfidenceIssue": {
+      "type": "object",
+      "required": [
+        "kind",
+        "message",
+        "penalty"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/ConfidenceIssueKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "penalty": {
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "ConfidenceIssueKind": {
+      "type": "string",
+      "enum": [
+        "orphaned_matra",
+        "script_thrashing",
+        "high_unmapped_ratio",
+        "duplicate_halant",
+        "unresolved_pua",
+        "unresolved_cid",
+        "empty_output"
+      ]
+    },
+    "ConfidenceReport": {
+      "type": "object",
+      "required": [
+        "issues",
+        "needs_review",
+        "score"
+      ],
+      "properties": {
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ConfidenceIssue"
+          }
+        },
+        "needs_review": {
+          "type": "boolean"
+        },
+        "score": {
+          "description": "Overall quality score in `0.0..=1.0`.",
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "CorpusManifest": {
+      "type": "object",
+      "required": [
+        "description",
+        "documents",
+        "schema_version"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "documents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CorpusManifestEntry"
+          }
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "CorpusManifestEntry": {
+      "type": "object",
+      "required": [
+        "domain_tag",
+        "id",
+        "is_gold_honeypot_doc",
+        "notes",
+        "pdf_url",
+        "source_url",
+        "title"
+      ],
+      "properties": {
+        "domain_tag": {
+          "$ref": "#/definitions/DomainTag"
+        },
+        "id": {
+          "type": "string"
+        },
+        "is_gold_honeypot_doc": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "pdf_url": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "CropRect": {
+      "description": "Normalized crop rectangle (`0.0..=1.0`, top-left origin).",
+      "type": "object",
+      "required": [
+        "x0",
+        "x1",
+        "y0",
+        "y1"
+      ],
+      "properties": {
+        "x0": {
+          "type": "number",
+          "format": "float"
+        },
+        "x1": {
+          "type": "number",
+          "format": "float"
+        },
+        "y0": {
+          "type": "number",
+          "format": "float"
+        },
+        "y1": {
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "DocumentDetail": {
+      "type": "object",
+      "required": [
+        "document",
+        "pages"
+      ],
+      "properties": {
+        "document": {
+          "$ref": "#/definitions/DocumentSummary"
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PageDetail"
+          }
+        }
+      }
+    },
+    "DocumentFontInfo": {
+      "description": "Aggregated exact PDF font & encoding provenance summary for display in Library and Workbench views.",
+      "type": "object",
+      "required": [
+        "display_name",
+        "encoding",
+        "raw_font_name",
+        "resolved_font",
+        "tier"
+      ],
+      "properties": {
+        "cmap_health": {
+          "description": "Worst CMap repair/health status observed across pages.",
+          "default": "ok",
+          "$ref": "#/definitions/CmapHealth"
+        },
+        "display_name": {
+          "description": "Exact font name with any 6-letter PDF subset prefix stripped (e.g. `Kalimati`, `Preeti`).",
+          "type": "string"
+        },
+        "encoding": {
+          "description": "Source encoding provenance (`legacy_ascii`, `unicode`, `latin`, `unknown`).",
+          "$ref": "#/definitions/FontEncodingKind"
+        },
+        "raw_font_name": {
+          "description": "Original PDF `/BaseFont` name (e.g. `ABCDEE+Kalimati`).",
+          "type": "string"
+        },
+        "recovered_cid_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "resolved_font": {
+          "description": "Resolved font family / transcoding rule (`Preeti`, `Unicode`, `Latin`, etc.).",
+          "$ref": "#/definitions/LegacyFont"
+        },
+        "span_count": {
+          "description": "Total spans using this font across pages.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "tier": {
+          "description": "Resolution tier that classified this font.",
+          "$ref": "#/definitions/FontResolutionTier"
+        },
+        "unresolved_cid_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DocumentSummary": {
+      "type": "object",
+      "required": [
+        "bs_dates",
+        "created_at",
+        "domain_tag",
+        "filename",
+        "fonts",
+        "id",
+        "is_gold_honeypot_doc",
+        "notes",
+        "page_count",
+        "sha256",
+        "status",
+        "tags",
+        "total_blocks",
+        "updated_at",
+        "verified_blocks"
+      ],
+      "properties": {
+        "bs_dates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BsDateMention"
+          }
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "domain_tag": {
+          "$ref": "#/definitions/DomainTag"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "font_provenance": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DocumentFontInfo"
+          }
+        },
+        "fonts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "has_pdf": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "is_gold_honeypot_doc": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "page_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "source_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "total_blocks": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "verified_blocks": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DomainTag": {
+      "type": "string",
+      "enum": [
+        "rajpatra",
+        "supreme_court_nkp",
+        "civil_code",
+        "nrb_directive",
+        "malpot_template",
+        "private"
+      ]
+    },
+    "DownloadLocalModelRequest": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "filename": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "FailureTag": {
+      "type": "string",
+      "enum": [
+        "wrong_font",
+        "broken_conjunct",
+        "mangled_english",
+        "ocr_typo",
+        "wrong_digit"
+      ]
+    },
+    "FetchModelsRequest": {
+      "type": "object",
+      "properties": {
+        "api_format": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FetchModelsResponse": {
+      "type": "object",
+      "required": [
+        "models"
+      ],
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AvailableModelDto"
+          }
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FontAuditEntry": {
+      "type": "object",
+      "required": [
+        "font_fingerprint",
+        "raw_font_name",
+        "resolved_font",
+        "span_count",
+        "tier"
+      ],
+      "properties": {
+        "cmap_health": {
+          "default": "ok",
+          "$ref": "#/definitions/CmapHealth"
+        },
+        "font_fingerprint": {
+          "type": "string"
+        },
+        "raw_font_name": {
+          "type": "string"
+        },
+        "recovered_cid_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "resolved_font": {
+          "$ref": "#/definitions/LegacyFont"
+        },
+        "span_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "tier": {
+          "$ref": "#/definitions/FontResolutionTier"
+        },
+        "unresolved_cid_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "FontEncodingKind": {
+      "description": "Encoding provenance of a PDF font — whether its glyphs were stored as native Unicode, remapped via a legacy ASCII/non-Unicode Nepali TTF encoding, or plain Latin.",
+      "oneOf": [
+        {
+          "description": "Legacy ASCII-mapped Nepali TTF (`Preeti`, `Kantipur`, `FONTASY_HIMALI_TT`, `Sagarmatha`, `Kanchan`, `PCS NEPALI`, `Siddhi`).",
+          "type": "string",
+          "enum": [
+            "legacy_ascii"
+          ]
+        },
+        {
+          "description": "Native Unicode Devanagari OpenType font (`Kalimati`, `NotoSansDevanagari`, `Mukta`, `Mangal`, etc.).",
+          "type": "string",
+          "enum": [
+            "unicode"
+          ]
+        },
+        {
+          "description": "Standard Latin / English font (`Helvetica`, `Times`, `Calibri`, etc.).",
+          "type": "string",
+          "enum": [
+            "latin"
+          ]
+        },
+        {
+          "description": "Unclassified font.",
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        }
+      ]
+    },
+    "FontResolutionTier": {
+      "description": "Which tier of the 3-tier font resolution pipeline resolved a span.",
+      "type": "string",
+      "enum": [
+        "font_name_match",
+        "fingerprint_match",
+        "heuristic_fallback",
+        "already_unicode",
+        "preserved_latin",
+        "manual_override"
+      ]
+    },
+    "HfPreferenceRecord": {
+      "description": "Hugging Face multimodal preference record exported by `akshar export-feedback --target hf-preference`.",
+      "type": "object",
+      "required": [
+        "annotator_agreement",
+        "chosen_text",
+        "doc_domain",
+        "failure_tags",
+        "image_path",
+        "normalized_edit_distance",
+        "prompt",
+        "raw_pdf_span",
+        "rejected_text"
+      ],
+      "properties": {
+        "annotator_agreement": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "chosen_text": {
+          "type": "string"
+        },
+        "doc_domain": {
+          "$ref": "#/definitions/DomainTag"
+        },
+        "failure_tags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FailureTag"
+          }
+        },
+        "image_path": {
+          "type": "string"
+        },
+        "normalized_edit_distance": {
+          "type": "number",
+          "format": "float"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "raw_pdf_span": {
+          "type": "string"
+        },
+        "rejected_text": {
+          "type": "string"
+        }
+      }
+    },
+    "ImportUrlRequest": {
+      "description": "Request payload for `POST /api/documents/import-url` and PDF URL attachment.",
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "domain_tag": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DomainTag"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "LegacyFont": {
+      "description": "Supported legacy Nepali TTF encodings and script classifications.",
+      "type": "string",
+      "enum": [
+        "preeti",
+        "kantipur",
+        "fontasy_himali_tt",
+        "sagarmatha",
+        "kanchan",
+        "pcs_nepali",
+        "siddhi",
+        "unicode",
+        "latin",
+        "unknown"
+      ]
+    },
+    "LlmActionResponse": {
+      "type": "object",
+      "required": [
+        "block_id",
+        "text",
+        "used_llm"
+      ],
+      "properties": {
+        "block_id": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "used_llm": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LocalLlamaStatus": {
+      "type": "object",
+      "required": [
+        "llama_server_found",
+        "models",
+        "running"
+      ],
+      "properties": {
+        "active_mmproj": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "llama_server_found": {
+          "type": "boolean"
+        },
+        "llama_server_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LocalModelInfo"
+          }
+        },
+        "running": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LocalModelInfo": {
+      "type": "object",
+      "required": [
+        "filename",
+        "is_mmproj",
+        "path",
+        "size_bytes"
+      ],
+      "properties": {
+        "filename": {
+          "type": "string"
+        },
+        "is_mmproj": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PageDetail": {
+      "type": "object",
+      "required": [
+        "blocks",
+        "page"
+      ],
+      "properties": {
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BlockDto"
+          }
+        },
+        "page": {
+          "$ref": "#/definitions/PageSummary"
+        }
+      }
+    },
+    "PageSummary": {
+      "type": "object",
+      "required": [
+        "approved",
+        "document_id",
+        "extraction_mode",
+        "font_audit",
+        "id",
+        "page_number"
+      ],
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "document_id": {
+          "type": "string"
+        },
+        "extraction_mode": {
+          "type": "string"
+        },
+        "font_audit": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FontAuditEntry"
+          }
+        },
+        "height_pt": {
+          "default": 842.0,
+          "type": "number",
+          "format": "float"
+        },
+        "id": {
+          "type": "string"
+        },
+        "page_number": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "width_pt": {
+          "default": 595.0,
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "PortableBlockState": {
+      "type": "object",
+      "required": [
+        "bbox",
+        "block_order",
+        "current_unicode_text"
+      ],
+      "properties": {
+        "bbox": {
+          "$ref": "#/definitions/BBox"
+        },
+        "block_order": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "confidence": {
+          "default": 1.0,
+          "type": "number",
+          "format": "float"
+        },
+        "current_unicode_text": {
+          "type": "string"
+        },
+        "edited": {
+          "default": false,
+          "type": "boolean"
+        },
+        "english_text": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_fingerprint": {
+          "default": "",
+          "type": "string"
+        },
+        "font_name": {
+          "default": "",
+          "type": "string"
+        },
+        "raw_text": {
+          "default": "",
+          "type": "string"
+        },
+        "style": {
+          "default": {
+            "align": "left",
+            "bold": false,
+            "font_size_pt": 10.5,
+            "indent_pt": 0.0,
+            "italic": false,
+            "line_spacing": 1.350000023841858,
+            "underline": false
+          },
+          "$ref": "#/definitions/BlockStyle"
+        },
+        "transcoded_text": {
+          "default": "",
+          "type": "string"
+        },
+        "verification_state": {
+          "default": "unverified",
+          "$ref": "#/definitions/VerificationState"
+        }
+      }
+    },
+    "PortableDocumentState": {
+      "description": "Versioned portable document state (`.akshar.json`) for exporting, sharing, and overlaying edited Devanagari blocks, styles, notes, tags, and page approvals across browser & native instances.",
+      "type": "object",
+      "required": [
+        "filename"
+      ],
+      "properties": {
+        "domain_tag": {
+          "default": "private",
+          "type": "string"
+        },
+        "exported_at": {
+          "default": "",
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "notes": {
+          "default": "",
+          "type": "string"
+        },
+        "pages": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PortablePageState"
+          }
+        },
+        "schema_version": {
+          "default": 1,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sha256": {
+          "default": "",
+          "type": "string"
+        },
+        "source_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "default": "ingested",
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PortablePageState": {
+      "type": "object",
+      "required": [
+        "page_number"
+      ],
+      "properties": {
+        "approved": {
+          "default": false,
+          "type": "boolean"
+        },
+        "blocks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PortableBlockState"
+          }
+        },
+        "extraction_mode": {
+          "default": "native_spans",
+          "type": "string"
+        },
+        "font_audit": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FontAuditEntry"
+          }
+        },
+        "height_pt": {
+          "default": 842.0,
+          "type": "number",
+          "format": "float"
+        },
+        "page_number": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "width_pt": {
+          "default": 595.0,
+          "type": "number",
+          "format": "float"
+        }
+      }
+    },
+    "RegressionRecord": {
+      "description": "Deterministic regression record exported by `akshar export-feedback --target rust-tests`.",
+      "type": "object",
+      "required": [
+        "expected_unicode",
+        "failure_tags",
+        "font_name",
+        "raw_text"
+      ],
+      "properties": {
+        "expected_unicode": {
+          "type": "string"
+        },
+        "failure_tags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FailureTag"
+          }
+        },
+        "font_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_name": {
+          "type": "string"
+        },
+        "raw_text": {
+          "type": "string"
+        }
+      }
+    },
+    "RevisionDto": {
+      "type": "object",
+      "required": [
+        "block_id",
+        "created_at",
+        "id",
+        "new_text",
+        "previous_text",
+        "reason"
+      ],
+      "properties": {
+        "block_id": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "font_override": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "new_text": {
+          "type": "string"
+        },
+        "previous_text": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "SearchHitDto": {
+      "type": "object",
+      "required": [
+        "block_id",
+        "document_id",
+        "domain_tag",
+        "filename",
+        "page_number",
+        "snippet_nepali"
+      ],
+      "properties": {
+        "bbox": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BBox"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "block_id": {
+          "type": "string"
+        },
+        "document_id": {
+          "type": "string"
+        },
+        "domain_tag": {
+          "$ref": "#/definitions/DomainTag"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "page_number": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "snippet_english": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snippet_nepali": {
+          "type": "string"
+        }
+      }
+    },
+    "SettingsDto": {
+      "type": "object",
+      "required": [
+        "api_format",
+        "openai_api_key_set",
+        "openai_base_url",
+        "text_model",
+        "vision_model"
+      ],
+      "properties": {
+        "api_format": {
+          "$ref": "#/definitions/ApiFormat"
+        },
+        "openai_api_key_set": {
+          "type": "boolean"
+        },
+        "openai_base_url": {
+          "type": "string"
+        },
+        "text_model": {
+          "type": "string"
+        },
+        "vision_model": {
+          "type": "string"
+        }
+      }
+    },
+    "StartLocalLlamaRequest": {
+      "type": "object",
+      "required": [
+        "model_filename"
+      ],
+      "properties": {
+        "mmproj_filename": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_filename": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        }
+      }
+    },
+    "TestLlmResponse": {
+      "type": "object",
+      "required": [
+        "api_format",
+        "message",
+        "ok"
+      ],
+      "properties": {
+        "api_format": {
+          "$ref": "#/definitions/ApiFormat"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    },
+    "TextAlign": {
+      "type": "string",
+      "enum": [
+        "left",
+        "center",
+        "right",
+        "justify"
+      ]
+    },
+    "UpdateBlockRequest": {
+      "type": "object",
+      "required": [
+        "current_unicode_text"
+      ],
+      "properties": {
+        "current_unicode_text": {
+          "type": "string"
+        },
+        "english_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_override": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mark_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "style": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlockStyle"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verification_action": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/VerificationAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "UpdateDocumentMetaRequest": {
+      "type": "object",
+      "properties": {
+        "domain_tag": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DomainTag"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "filename": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "UpdatePageRequest": {
+      "type": "object",
+      "required": [
+        "approved"
+      ],
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UpdateSettingsRequest": {
+      "type": "object",
+      "properties": {
+        "api_format": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openai_api_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "openai_base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vision_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "VerificationAction": {
+      "description": "Explicit verification state transition requested when updating a block. Keeps native SQLite and static-Wasm IndexedDB backends strictly consistent.",
+      "oneOf": [
+        {
+          "description": "Keep the block's existing `verification_state` unchanged (default for Save/formatting).",
+          "type": "string",
+          "enum": [
+            "preserve"
+          ]
+        },
+        {
+          "description": "Promote the block to `VerificationState::VerifiedGold`.",
+          "type": "string",
+          "enum": [
+            "mark_verified"
+          ]
+        },
+        {
+          "description": "Demote the block back to `VerificationState::Unverified` (used by `rollback_revision`).",
+          "type": "string",
+          "enum": [
+            "demote_to_unverified"
+          ]
+        }
+      ]
+    },
+    "VerificationState": {
+      "type": "string",
+      "enum": [
+        "unverified",
+        "needs_arena",
+        "proposed",
+        "verified_gold"
+      ]
+    }
+  }
+}

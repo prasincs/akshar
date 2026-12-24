@@ -47,6 +47,7 @@ pub fn build_commit_url() -> Option<String> {
 /// remapped via a legacy ASCII/non-Unicode Nepali TTF encoding, or plain Latin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum FontEncodingKind {
@@ -97,6 +98,7 @@ pub fn clean_pdf_font_name(raw: &str) -> &str {
 /// Supported legacy Nepali TTF encodings and script classifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum LegacyFont {
@@ -202,6 +204,7 @@ impl fmt::Display for LegacyFont {
 /// Which tier of the 3-tier font resolution pipeline resolved a span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum FontResolutionTier {
@@ -228,6 +231,7 @@ impl FontResolutionTier {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum ConfidenceIssueKind {
@@ -242,6 +246,7 @@ pub enum ConfidenceIssueKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ConfidenceIssue {
     pub kind: ConfidenceIssueKind,
@@ -251,6 +256,7 @@ pub struct ConfidenceIssue {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ConfidenceReport {
     /// Overall quality score in `0.0..=1.0`.
@@ -272,6 +278,7 @@ impl ConfidenceReport {
 /// Normalized bounding box in page space (`0.0..=1.0`, top-left origin).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct BBox {
     pub x0: f32,
@@ -297,6 +304,7 @@ impl BBox {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum DomainTag {
@@ -334,6 +342,7 @@ impl DomainTag {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationState {
@@ -365,6 +374,7 @@ impl VerificationState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum FailureTag {
@@ -409,6 +419,7 @@ impl FailureTag {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum ArenaCandidateChoice {
@@ -430,6 +441,7 @@ impl ArenaCandidateChoice {
 /// Extracted Bikram Sambat date with Gregorian (AD) conversion via `nepdate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct BsDateMention {
     pub raw_bs: String,
@@ -597,6 +609,7 @@ fn try_parse_bs_date_at(
 /// Health status of a PDF font's `/ToUnicode` CMap during extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum CmapHealth {
@@ -633,6 +646,7 @@ impl CmapHealth {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct FontAuditEntry {
     pub raw_font_name: String,
@@ -651,6 +665,7 @@ pub struct FontAuditEntry {
 /// Aggregated exact PDF font & encoding provenance summary for display in Library and Workbench views.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct DocumentFontInfo {
     /// Exact font name with any 6-letter PDF subset prefix stripped (e.g. `Kalimati`, `Preeti`).
@@ -802,6 +817,7 @@ pub fn aggregate_document_fonts<'a>(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct DocumentSummary {
     pub id: String,
@@ -829,6 +845,7 @@ pub struct DocumentSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct PageSummary {
     pub id: String,
@@ -853,6 +870,7 @@ fn default_page_height() -> f32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
@@ -878,6 +896,7 @@ impl TextAlign {
 /// and layout-preserving PDF exports (both Unicode TTF and Original-TTF).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct BlockStyle {
     #[serde(default = "default_font_size_pt")]
@@ -1011,6 +1030,7 @@ impl BlockStyle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct BlockDto {
     pub id: String,
@@ -1033,6 +1053,7 @@ pub struct BlockDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct PageDetail {
     pub page: PageSummary,
@@ -1041,6 +1062,7 @@ pub struct PageDetail {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct DocumentDetail {
     pub document: DocumentSummary,
@@ -1049,6 +1071,7 @@ pub struct DocumentDetail {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct RevisionDto {
     pub id: String,
@@ -1064,6 +1087,7 @@ pub struct RevisionDto {
 /// Keeps native SQLite and static-Wasm IndexedDB backends strictly consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationAction {
@@ -1078,6 +1102,7 @@ pub enum VerificationAction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct UpdateBlockRequest {
     pub current_unicode_text: String,
@@ -1108,6 +1133,7 @@ impl UpdateBlockRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct UpdateDocumentMetaRequest {
     pub filename: Option<String>,
@@ -1122,6 +1148,7 @@ pub struct UpdateDocumentMetaRequest {
 /// Request payload for `POST /api/documents/import-url` and PDF URL attachment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ImportUrlRequest {
     pub url: String,
@@ -1161,6 +1188,7 @@ fn default_verification_state() -> VerificationState {
 /// edited Devanagari blocks, styles, notes, tags, and page approvals across browser & native instances.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct PortableDocumentState {
     #[serde(default = "default_portable_schema_version")]
@@ -1186,6 +1214,7 @@ pub struct PortableDocumentState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct PortablePageState {
     pub page_number: usize,
@@ -1205,6 +1234,7 @@ pub struct PortablePageState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct PortableBlockState {
     pub block_order: usize,
@@ -1281,6 +1311,7 @@ impl PortableDocumentState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct UpdatePageRequest {
     pub approved: bool,
@@ -1288,6 +1319,7 @@ pub struct UpdatePageRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct SearchHitDto {
     pub document_id: String,
@@ -1303,6 +1335,7 @@ pub struct SearchHitDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ArenaTaskDto {
     pub block_id: String,
@@ -1323,6 +1356,7 @@ pub struct ArenaTaskDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ArenaVoteRequest {
     pub block_id: String,
@@ -1335,6 +1369,7 @@ pub struct ArenaVoteRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ArenaVoteResponse {
     pub accepted: bool,
@@ -1346,6 +1381,7 @@ pub struct ArenaVoteResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct ArenaStatsDto {
     pub total_blocks: usize,
@@ -1359,6 +1395,7 @@ pub struct ArenaStatsDto {
 /// Wire protocol format for AI model endpoints (no hardcoded vendor presets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 #[serde(rename_all = "snake_case")]
 pub enum ApiFormat {
@@ -1401,6 +1438,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct AvailableModelDto {
     pub id: String,
@@ -1483,6 +1521,7 @@ fn format_usd(v: f64) -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct FetchModelsRequest {
     pub api_format: Option<ApiFormat>,
@@ -1492,6 +1531,7 @@ pub struct FetchModelsRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct FetchModelsResponse {
     pub models: Vec<AvailableModelDto>,
@@ -1500,6 +1540,7 @@ pub struct FetchModelsResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct SettingsDto {
     pub api_format: ApiFormat,
@@ -1511,6 +1552,7 @@ pub struct SettingsDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct UpdateSettingsRequest {
     pub api_format: Option<ApiFormat>,
@@ -1522,6 +1564,7 @@ pub struct UpdateSettingsRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct TestLlmResponse {
     pub ok: bool,
@@ -1531,6 +1574,7 @@ pub struct TestLlmResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct LocalModelInfo {
     pub filename: String,
@@ -1554,6 +1598,7 @@ pub enum LocalLlamaRunState<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct LocalLlamaStatus {
     pub llama_server_found: bool,
@@ -1588,6 +1633,7 @@ impl LocalLlamaStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct DownloadLocalModelRequest {
     pub url: String,
@@ -1596,6 +1642,7 @@ pub struct DownloadLocalModelRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct StartLocalLlamaRequest {
     pub model_filename: String,
@@ -1615,6 +1662,7 @@ pub enum LlmEndpointState<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct AppConfigDto {
     pub public_corpus: bool,
@@ -1643,6 +1691,7 @@ impl AppConfigDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct LlmActionResponse {
     pub block_id: String,
@@ -1653,6 +1702,7 @@ pub struct LlmActionResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct CorpusManifest {
     pub schema_version: u32,
@@ -1662,6 +1712,7 @@ pub struct CorpusManifest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct CorpusManifestEntry {
     pub id: String,
@@ -1677,6 +1728,7 @@ pub struct CorpusManifestEntry {
 /// Deterministic regression record exported by `akshar export-feedback --target rust-tests`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct RegressionRecord {
     pub raw_text: String,
@@ -1689,6 +1741,7 @@ pub struct RegressionRecord {
 /// Hugging Face multimodal preference record exported by `akshar export-feedback --target hf-preference`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../bindings/ts/generated/"))]
 pub struct HfPreferenceRecord {
     pub image_path: String,
