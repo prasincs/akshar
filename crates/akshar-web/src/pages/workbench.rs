@@ -255,6 +255,8 @@ pub fn WorkbenchPage(
     let input_mode = RwSignal::new(load_input_mode());
     let block_cmd = RwSignal::new(Option::<(u64, String, &'static str)>::None);
     let cmd_seq = StoredValue::new_local(0u64);
+    let load_doc_seq = StoredValue::new_local(0u64);
+    let page_img_seq = StoredValue::new_local(0u64);
     let vim_prefix = RwSignal::new(VimPrefixState::default());
     let prefix_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
 
@@ -330,7 +332,13 @@ pub fn WorkbenchPage(
     let doc_notes = RwSignal::new(String::new());
     let last_saved_notes = RwSignal::new(String::new());
 
-    let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
+    let admin_token_ctx = use_context::<crate::AdminTokenSignal>();
+    let can_edit = move || {
+        !app_config.get().public_corpus
+            || admin_token_ctx
+                .map(|sig| sig.0.get().is_some())
+                .unwrap_or_else(|| api::get_admin_token().is_some())
+    };
 
     // Sync jump-to-page input whenever current_page changes
     Effect::new(move |_| {
@@ -548,9 +556,13 @@ pub fn WorkbenchPage(
         if id.is_empty() {
             return;
         }
+        let req_id = load_doc_seq.get_value().wrapping_add(1);
+        load_doc_seq.set_value(req_id);
         // Reset per-document transient UI state so switching /doc/A -> /doc/B never leaks state
         loading.set(true);
         detail.set(None);
+        page_img_src.set(String::new());
+        page_img_loading.set(false);
         highlight_sel.set(None);
         editing_block_id.set(None);
         editing_title.set(false);
@@ -563,7 +575,11 @@ pub fn WorkbenchPage(
         active_block_id.set(None);
 
         spawn_local(async move {
-            match api::fetch_document(&id).await {
+            let res = api::fetch_document(&id).await;
+            if load_doc_seq.get_value() != req_id {
+                return;
+            }
+            match res {
                 Ok(d) => {
                     let max_pages = d.document.page_count.max(1);
                     let target_page = initial_page.unwrap_or(1).clamp(1, max_pages);
@@ -712,28 +728,37 @@ pub fn WorkbenchPage(
                 show_issue_report.set(false);
                 return;
             }
-            if show_search.get_untracked() {
-                show_search.set(false);
-                doc_search_query.set(String::new());
-            }
-            if show_export_menu.get_untracked() {
-                show_export_menu.set(false);
-            }
-            if show_share_popover.get_untracked() {
-                show_share_popover.set(false);
-            }
-            if highlight_sel.get_untracked().is_some() {
-                highlight_sel.set(None);
+            if editing_title.get_untracked() {
+                editing_title.set(false);
+                return;
             }
             if editing_block_id.get_untracked().is_some() {
                 editing_block_id.set(None);
+                return;
             }
-            if editing_title.get_untracked() {
-                editing_title.set(false);
+            if highlight_sel.get_untracked().is_some() {
+                highlight_sel.set(None);
+                return;
+            }
+            if show_share_popover.get_untracked() {
+                show_share_popover.set(false);
+                return;
+            }
+            if show_export_menu.get_untracked() {
+                show_export_menu.set(false);
+                return;
+            }
+            if show_search.get_untracked() {
+                show_search.set(false);
+                doc_search_query.set(String::new());
+                return;
             }
             return;
         }
-        if show_issue_report.get_untracked() || a11y::is_any_dialog_open() {
+        if show_issue_report.get_untracked()
+            || editing_block_id.get_untracked().is_some()
+            || a11y::is_any_dialog_open()
+        {
             return;
         }
         // Standard Cmd+F / Ctrl+F opens cross-page PDF Find instead of single-page browser find
@@ -1051,8 +1076,8 @@ pub fn WorkbenchPage(
     });
     on_cleanup(move || click_handle.remove());
 
-    // Register WebMCP Workbench tools for E2E automation & AI agents
-    webmcp::register_sync_tool(
+    // Register WebMCP Workbench tools with owner tokens so rapid remounts never delete newer tools
+    let mcp_get_owner = webmcp::register_sync_tool_owned(
         "akshar_workbench_get_state",
         "Get current workbench document ID, page number, page count, input mode, active block, and current page block previews.",
         json!({ "type": "object", "properties": {} }),
@@ -1100,7 +1125,7 @@ pub fn WorkbenchPage(
         },
     );
 
-    webmcp::register_sync_tool(
+    let mcp_page_owner = webmcp::register_sync_tool_owned(
         "akshar_workbench_go_to_page",
         "Navigate the workbench viewer to a specific 1-based page number.",
         json!({
@@ -1118,7 +1143,7 @@ pub fn WorkbenchPage(
         },
     );
 
-    webmcp::register_sync_tool(
+    let mcp_mode_owner = webmcp::register_sync_tool_owned(
         "akshar_workbench_set_input_mode",
         "Switch workbench keyboard input mode between `romanized` and `unicode`.",
         json!({
@@ -1138,7 +1163,7 @@ pub fn WorkbenchPage(
         },
     );
 
-    webmcp::register_sync_tool(
+    let mcp_hl_owner = webmcp::register_sync_tool_owned(
         "akshar_workbench_select_highlight",
         "Programmatically highlight a substring within a block on the active page to open the highlight-and-replace bar.",
         json!({
@@ -1186,11 +1211,11 @@ pub fn WorkbenchPage(
         },
     );
 
-    on_cleanup(|| {
-        webmcp::unregister_tool("akshar_workbench_get_state");
-        webmcp::unregister_tool("akshar_workbench_go_to_page");
-        webmcp::unregister_tool("akshar_workbench_set_input_mode");
-        webmcp::unregister_tool("akshar_workbench_select_highlight");
+    on_cleanup(move || {
+        webmcp::unregister_tool_owned("akshar_workbench_get_state", mcp_get_owner);
+        webmcp::unregister_tool_owned("akshar_workbench_go_to_page", mcp_page_owner);
+        webmcp::unregister_tool_owned("akshar_workbench_set_input_mode", mcp_mode_owner);
+        webmcp::unregister_tool_owned("akshar_workbench_select_highlight", mcp_hl_owner);
     });
 
     // Stable shell memo so block/metadata edits NEVER unmount the toolbar, PDF <img>, or sibling blocks
@@ -1210,6 +1235,8 @@ pub fn WorkbenchPage(
         let shell = doc_shell.get();
         let has_pdf = doc_has_pdf.get();
         let pnum = current_page.get();
+        let req_id = page_img_seq.get_value().wrapping_add(1);
+        page_img_seq.set_value(req_id);
         let Some((d_id, _)) = shell else {
             page_img_src.set(String::new());
             page_img_loading.set(false);
@@ -1225,21 +1252,17 @@ pub fn WorkbenchPage(
             page_img_loading.set(false);
             return;
         }
+        // Clear previous page's PNG immediately so stale scans never show under new page bboxes.
+        page_img_src.set(String::new());
         page_img_loading.set(true);
         spawn_local(async move {
-            match api::load_page_image_src(&d_id, pnum).await {
-                Ok(src) => {
-                    let still_same = doc_shell
-                        .get_untracked()
-                        .is_some_and(|(cur_id, _)| cur_id == d_id)
-                        && current_page.get_untracked() == pnum;
-                    if still_same {
-                        page_img_src.set(src);
-                    }
-                }
-                Err(e) => {
-                    toast.set(Some(format!("Page render failed: {e}")));
-                }
+            let res = api::load_page_image_src(&d_id, pnum).await;
+            if page_img_seq.get_value() != req_id {
+                return;
+            }
+            match res {
+                Ok(src) => page_img_src.set(src),
+                Err(e) => toast.set(Some(format!("Page render failed: {e}"))),
             }
             page_img_loading.set(false);
         });
@@ -3285,8 +3308,10 @@ fn ProseBlockItem(
     });
 
     let unicode_val = RwSignal::new(block.current_unicode_text.clone());
+    let saved_unicode_val = RwSignal::new(block.current_unicode_text.clone());
     let is_modified = move || unicode_val.get().trim() != orig_transcoded_sv.get_value().trim();
     let english_val = RwSignal::new(block.english_text.clone().unwrap_or_default());
+    let saved_english_val = RwSignal::new(block.english_text.clone().unwrap_or_default());
     let ver_state_sig = RwSignal::new(block.verification_state);
     let style_sig = RwSignal::new(block.style.clone());
 
@@ -3306,7 +3331,13 @@ fn ProseBlockItem(
     let revisions = RwSignal::new(Vec::<RevisionDto>::new());
     let preview_font = RwSignal::new(initial_preview_font);
 
-    let can_edit = move || !app_config.get().public_corpus || api::get_admin_token().is_some();
+    let admin_token_ctx = use_context::<crate::AdminTokenSignal>();
+    let can_edit = move || {
+        !app_config.get().public_corpus
+            || admin_token_ctx
+                .map(|sig| sig.0.get().is_some())
+                .unwrap_or_else(|| api::get_admin_token().is_some())
+    };
 
     let is_highlighted_here = move || {
         highlight_sel
@@ -3316,6 +3347,19 @@ fn ProseBlockItem(
     let is_full_editing = move || {
         editing_block_id.get().as_deref() == Some(block_id_sv.get_value().as_str())
     };
+
+    // Revert unsaved drafts whenever the inline editor closes via Escape, Done, or block switch.
+    // Successful saves update `saved_*` inside `apply_updated_block` before closing.
+    let was_editing = StoredValue::new_local(false);
+    Effect::new(move |_| {
+        let now_editing = is_full_editing();
+        if was_editing.get_value() && !now_editing {
+            unicode_val.set(saved_unicode_val.get_untracked());
+            english_val.set(saved_english_val.get_untracked());
+            romanized_line_buf.set(String::new());
+        }
+        was_editing.set_value(now_editing);
+    });
 
     // Programmatically focus the highlight replacement input whenever this block's highlight bar mounts
     Effect::new(move |_| {
@@ -3335,8 +3379,11 @@ fn ProseBlockItem(
     };
 
     let apply_updated_block = move |updated: BlockDto| {
+        let eng = updated.english_text.clone().unwrap_or_default();
+        saved_unicode_val.set(updated.current_unicode_text.clone());
+        saved_english_val.set(eng.clone());
         unicode_val.set(updated.current_unicode_text.clone());
-        english_val.set(updated.english_text.clone().unwrap_or_default());
+        english_val.set(eng);
         font_name_sig.set(updated.font_name.clone());
         ver_state_sig.set(updated.verification_state);
         style_sig.set(updated.style.clone());
@@ -3568,12 +3615,13 @@ fn ProseBlockItem(
         });
     };
 
-    // React to Vim normal-mode commands dispatched to this active block
+    // React to Vim normal-mode commands dispatched to this active block (one-shot consume).
     let pending_focus = RwSignal::new(Option::<&'static str>::None);
     Effect::new(move |_| {
         if let Some((_seq, target_id, action)) = block_cmd.get()
             && target_id == block_id_sv.get_value()
         {
+            block_cmd.set(None);
             match action {
                 "verify" => persist_text(unicode_val.get_untracked(), true, None, true),
                 "clean-typos" => run_ai_improve("clean-typos"),

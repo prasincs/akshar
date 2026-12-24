@@ -28,6 +28,18 @@ pub fn is_any_dialog_open() -> bool {
         .is_some()
 }
 
+/// Returns true if an inline block editor (`INSERT` mode) is currently mounted in the DOM.
+pub fn is_block_editor_open() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| {
+            d.query_selector("[data-testid=\"inline-editor-textarea\"]")
+                .ok()
+        })
+        .flatten()
+        .is_some()
+}
+
 /// Collect visible, keyboard-focusable elements within `container` in DOM order.
 pub fn focusable_elements_in(container: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
     let Ok(list) = container.query_selector_all(FOCUSABLE_SELECTOR) else {

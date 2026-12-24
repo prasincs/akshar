@@ -3,7 +3,7 @@
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -14,15 +14,28 @@ use wasm_bindgen_futures::future_to_promise;
 type ToolHandler = Rc<dyn Fn(Value) -> Promise>;
 
 struct RegisteredTool {
+    owner: u64,
     name: String,
     description: String,
     input_schema: Value,
     handler: ToolHandler,
+    // Keep the native `navigator.modelContext` execute closure alive only while this tool
+    // registration owns the name, preventing `Closure::forget()` leaks on remounts.
+    _mc_exec: Option<Closure<dyn Fn(JsValue) -> Promise>>,
 }
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<String, RegisteredTool>> = RefCell::new(HashMap::new());
     static BRIDGE_INSTALLED: RefCell<bool> = const { RefCell::new(false) };
+    static NEXT_OWNER_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_owner_id() -> u64 {
+    NEXT_OWNER_ID.with(|id| {
+        let cur = id.get();
+        id.set(cur.wrapping_add(1).max(1));
+        cur
+    })
 }
 
 /// Ensure `window.__aksharWebMcp` is installed once on startup.
@@ -100,12 +113,18 @@ fn has_navigator_model_context(win: &web_sys::Window) -> bool {
 }
 
 /// Register a synchronous tool into `window.__aksharWebMcp` AND (when supported by Chrome)
-/// into `navigator.modelContext.registerTool(...)`.
-pub fn register_sync_tool<F>(name: &str, description: &str, input_schema: Value, handler: F)
+/// into `navigator.modelContext.registerTool(...)`, returning an owner token for safe cleanup.
+pub fn register_sync_tool_owned<F>(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    handler: F,
+) -> u64
 where
     F: Fn(Value) -> Result<Value, String> + 'static,
 {
     init_bridge();
+    let owner = next_owner_id();
     let handler_rc = Rc::new(handler);
     let async_handler: ToolHandler = Rc::new(move |args: Value| {
         let h = handler_rc.clone();
@@ -119,6 +138,7 @@ where
     });
 
     // Also register with native WebMCP `navigator.modelContext` if available in the browser
+    let mut mc_exec = None;
     if let Some(win) = web_sys::window()
         && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
         && !mc.is_undefined()
@@ -142,27 +162,64 @@ where
             h_clone(args_val)
         });
         let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
-        exec.forget();
         let _ = func.call1(&mc, &tool_obj);
+        mc_exec = Some(exec);
     }
 
     REGISTRY.with(|reg| {
         reg.borrow_mut().insert(
             name.to_string(),
             RegisteredTool {
+                owner,
                 name: name.to_string(),
                 description: description.to_string(),
                 input_schema,
                 handler: async_handler,
+                _mc_exec: mc_exec,
             },
         );
     });
+    owner
+}
+
+/// Register a global synchronous tool into `window.__aksharWebMcp` and `navigator.modelContext`.
+pub fn register_sync_tool<F>(name: &str, description: &str, input_schema: Value, handler: F)
+where
+    F: Fn(Value) -> Result<Value, String> + 'static,
+{
+    let _ = register_sync_tool_owned(name, description, input_schema, handler);
+}
+
+/// Unregister `name` only if `owner` still owns the active registration.
+/// Prevents an unmounting component's cleanup from deleting a newly mounted replacement's tool.
+pub fn unregister_tool_owned(name: &str, owner: u64) {
+    let removed = REGISTRY.with(|reg| {
+        let mut map = reg.borrow_mut();
+        if map.get(name).is_some_and(|t| t.owner == owner) {
+            map.remove(name).is_some()
+        } else {
+            false
+        }
+    });
+    if !removed {
+        return;
+    }
+    if let Some(win) = web_sys::window()
+        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
+        && !mc.is_undefined()
+        && !mc.is_null()
+        && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
+        && let Ok(func) = unreg_fn.dyn_into::<Function>()
+    {
+        let _ = func.call1(&mc, &JsValue::from_str(name));
+    }
 }
 
 pub fn unregister_tool(name: &str) {
-    REGISTRY.with(|reg| {
-        reg.borrow_mut().remove(name);
-    });
+    let removed = REGISTRY.with(|reg| reg.borrow_mut().remove(name).is_some());
+    if !removed {
+        return;
+    }
     if let Some(win) = web_sys::window()
         && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
         && !mc.is_undefined()

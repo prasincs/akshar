@@ -42,6 +42,10 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::time::Duration;
 
+/// Reactive context wrapper for the admin bearer token so child views update when saved/cleared.
+#[derive(Clone, Copy)]
+pub struct AdminTokenSignal(pub RwSignal<Option<String>>);
+
 fn detect_router_base() -> Cow<'static, str> {
     let base = api::app_base_path();
     if base.is_empty() {
@@ -70,6 +74,7 @@ pub fn App() -> impl IntoView {
     let prev_focus_picker = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
+    provide_context(AdminTokenSignal(admin_token));
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
     let api_format = RwSignal::new(ApiFormat::OpenAiCompatible);
@@ -261,18 +266,26 @@ pub fn App() -> impl IntoView {
 
     let refresh_local_models = move || {
         spawn_local(async move {
-            if let Ok(st) = api::fetch_local_models().await {
-                if selected_local_model.get_untracked().is_empty()
-                    && let Some(first) = st.models.iter().find(|m| !m.is_mmproj)
-                {
-                    selected_local_model.set(first.filename.clone());
+            match api::fetch_local_models().await {
+                Ok(st) => {
+                    if selected_local_model.get_untracked().is_empty()
+                        && let Some(first) = st.models.iter().find(|m| !m.is_mmproj)
+                    {
+                        selected_local_model.set(first.filename.clone());
+                    }
+                    if selected_local_mmproj.get_untracked().is_empty()
+                        && let Some(active_mm) = st.active_mmproj.clone()
+                    {
+                        selected_local_mmproj.set(active_mm);
+                    }
+                    local_status.set(Some(st));
                 }
-                if selected_local_mmproj.get_untracked().is_empty()
-                    && let Some(active_mm) = st.active_mmproj.clone()
-                {
-                    selected_local_mmproj.set(active_mm);
+                Err(e) => {
+                    local_busy.set(false);
+                    if !api::IS_STATIC_WASM {
+                        toast.set(Some(format!("Failed to load local models: {e}")));
+                    }
                 }
-                local_status.set(Some(st));
             }
         });
     };
@@ -396,11 +409,21 @@ pub fn App() -> impl IntoView {
         admin_token.set(api::get_admin_token());
         let req = build_settings_req();
         spawn_local(async move {
-            if let Ok(saved) = api::save_settings(&req).await {
-                api_key_saved.set(saved.openai_api_key_set);
-                api_key.set(String::new());
-                if let Ok(cfg) = api::fetch_app_config().await {
-                    app_config.set(cfg);
+            match api::save_settings(&req).await {
+                Ok(saved) => {
+                    api_key_saved.set(saved.openai_api_key_set);
+                    api_key.set(String::new());
+                    if let Ok(cfg) = api::fetch_app_config().await {
+                        app_config.set(cfg);
+                    }
+                }
+                Err(e) => {
+                    test_status.set(Some((
+                        false,
+                        format!("Failed to save settings before connection test: {e}"),
+                    )));
+                    testing_llm.set(false);
+                    return;
                 }
             }
             match api::test_settings().await {
@@ -1893,7 +1916,12 @@ fn GlobalVimChords() -> impl IntoView {
     });
 
     let handle = window_event_listener(ev::keydown, move |ev| {
-        if a11y::is_any_dialog_open() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+        if a11y::is_any_dialog_open()
+            || a11y::is_block_editor_open()
+            || ev.ctrl_key()
+            || ev.meta_key()
+            || ev.alt_key()
+        {
             return;
         }
         if let Some(target) = ev.target()
