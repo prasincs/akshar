@@ -1279,6 +1279,60 @@ pub fn WorkbenchPage(
         })
     });
 
+    // Grammar check mode & block filter for flagging impossible/corrupted Devanagari sequences
+    let grammar_mode = RwSignal::new(akshar_transcode::GrammarMode::Editorial);
+    let grammar_filter = RwSignal::new("all".to_string());
+
+    let page_grammar_reports = Memo::new(move |_| {
+        let pnum = current_page.get();
+        let mode = grammar_mode.get();
+        let mut map = std::collections::HashMap::<String, akshar_transcode::GrammarReport>::new();
+        if mode == akshar_transcode::GrammarMode::Off {
+            return map;
+        }
+        detail.with(|d| {
+            if let Some(p) = d
+                .as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.page.page_number == pnum))
+            {
+                for b in &p.blocks {
+                    let rep = akshar_transcode::check_nepali_grammar(&b.current_unicode_text, mode);
+                    map.insert(b.id.clone(), rep);
+                }
+            }
+        });
+        map
+    });
+
+    let grammar_counts = Memo::new(move |_| {
+        let total = page_block_ids.get().len();
+        let flagged = page_grammar_reports
+            .get()
+            .values()
+            .filter(|r| !r.clean)
+            .count();
+        (total, flagged, total.saturating_sub(flagged))
+    });
+
+    let visible_block_ids = Memo::new(move |_| {
+        let ids = page_block_ids.get();
+        let filt = grammar_filter.get();
+        if grammar_mode.get() == akshar_transcode::GrammarMode::Off || filt == "all" {
+            return ids;
+        }
+        let reports = page_grammar_reports.get();
+        ids.into_iter()
+            .filter(|id| {
+                let is_clean = reports.get(id).is_none_or(|r| r.clean);
+                match filt.as_str() {
+                    "flagged" => !is_clean,
+                    "clean" => is_clean,
+                    _ => true,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+
     let active_page_approved = Memo::new(move |_| {
         let pnum = current_page.get();
         detail.with(|d| {
@@ -3090,13 +3144,72 @@ pub fn WorkbenchPage(
                                         </div>
                                     </Show>
 
+                                    // Grammar & Orthotactics Filter Bar (client-side Wasm, legal-doc safe)
+                                    <div
+                                        class="row"
+                                        data-testid="grammar-filter-bar"
+                                        style="gap: 0.45rem; flex-wrap: wrap; margin-bottom: 0.65rem; font-size: 0.8rem;"
+                                    >
+                                        <label for="wb-grammar-mode" style="font-weight: 700; color: var(--ink-muted);">"Grammar:"</label>
+                                        <select
+                                            id="wb-grammar-mode"
+                                            class="select"
+                                            style="width: auto; padding: 0.2rem 0.45rem; font-size: 0.78rem;"
+                                            data-testid="wb-grammar-mode"
+                                            prop:value=move || grammar_mode.get().as_str()
+                                            on:change=move |ev| {
+                                                if let Some(m) = akshar_transcode::GrammarMode::from_label(&api::event_target_value(&ev)) {
+                                                    grammar_mode.set(m);
+                                                }
+                                            }
+                                        >
+                                            <option value="editorial">"Editorial"</option>
+                                            <option value="strict">"Strict"</option>
+                                            <option value="off">"Off"</option>
+                                        </select>
+                                        <Show when=move || grammar_mode.get() != akshar_transcode::GrammarMode::Off>
+                                            <div class="segmented" role="group" aria-label="Grammar block filter">
+                                                <button
+                                                    type="button"
+                                                    data-testid="grammar-filter-all"
+                                                    class=move || if grammar_filter.get() == "all" { "active" } else { "" }
+                                                    on:click=move |_| grammar_filter.set("all".to_string())
+                                                >
+                                                    {move || format!("All ({})", grammar_counts.get().0)}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    data-testid="grammar-filter-flagged"
+                                                    class=move || if grammar_filter.get() == "flagged" { "active" } else { "" }
+                                                    on:click=move |_| grammar_filter.set("flagged".to_string())
+                                                >
+                                                    {move || format!("Flagged ({})", grammar_counts.get().1)}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    data-testid="grammar-filter-clean"
+                                                    class=move || if grammar_filter.get() == "clean" { "active" } else { "" }
+                                                    on:click=move |_| grammar_filter.set("clean".to_string())
+                                                >
+                                                    {move || format!("Clean ({})", grammar_counts.get().2)}
+                                                </button>
+                                            </div>
+                                        </Show>
+                                    </div>
+
                                     <Show
-                                        when=move || !page_block_ids.get().is_empty()
-                                        fallback=|| view! { <p style="color: var(--ink-muted);">"No text blocks on this page."</p> }
+                                        when=move || !visible_block_ids.get().is_empty()
+                                        fallback=move || {
+                                            if page_block_ids.get().is_empty() {
+                                                view! { <p style="color: var(--ink-muted);">"No text blocks on this page."</p> }.into_any()
+                                            } else {
+                                                view! { <p style="color: var(--ink-muted);">"No blocks match the active grammar filter."</p> }.into_any()
+                                            }
+                                        }
                                     >
                                         <div>
                                             <For
-                                                each=move || page_block_ids.get()
+                                                each=move || visible_block_ids.get()
                                                 key=|id| id.clone()
                                                 children=move |bid| {
                                                     let pnum = current_page.get_untracked();
@@ -3106,9 +3219,33 @@ pub fn WorkbenchPage(
                                                             .and_then(|p| p.blocks.iter().find(|b| b.id == bid))
                                                             .cloned()
                                                     });
+                                                    let bid_flag = bid.clone();
                                                     match initial_block {
                                                         Some(block) => view! {
-                                                            <ProseBlockItem
+                                                            <div>
+                                                                {move || {
+                                                                    let maybe_rep = page_grammar_reports.with(|m| m.get(&bid_flag).cloned());
+                                                                    maybe_rep.filter(|r| !r.clean).map(|rep| {
+                                                                        view! {
+                                                                            <div class="row" data-testid="block-grammar-flags" style="gap: 0.3rem; margin: 0.15rem 0 0.1rem; flex-wrap: wrap;">
+                                                                                {rep.issues.into_iter().map(|i| {
+                                                                                    let cls = match i.severity {
+                                                                                        akshar_transcode::GrammarSeverity::Error => "badge badge-red",
+                                                                                        akshar_transcode::GrammarSeverity::Ambiguous => "badge badge-warn",
+                                                                                        akshar_transcode::GrammarSeverity::Variant => "badge badge-blue",
+                                                                                    };
+                                                                                    let sug = i.suggestion.as_deref().map(|s| format!(" → {s}")).unwrap_or_default();
+                                                                                    view! {
+                                                                                        <span class=cls title=i.message style="font-size: 0.72rem;">
+                                                                                            {format!("{}: {}{}", i.category, i.token, sug)}
+                                                                                        </span>
+                                                                                    }
+                                                                                }).collect_view()}
+                                                                            </div>
+                                                                        }
+                                                                    })
+                                                                }}
+                                                                <ProseBlockItem
                                                                 block=block
                                                                 detail=detail
                                                                 active_block_id=active_block_id
@@ -3120,11 +3257,12 @@ pub fn WorkbenchPage(
                                                                 matched_block_ids=matched_block_ids
                                                                 app_config=app_config
                                                                 toast=toast
-                                                                on_report_issue=Callback::new(move |bid: String| {
-                                                                    issue_report_block_id.set(Some(bid));
-                                                                    show_issue_report.set(true);
-                                                                })
-                                                            />
+                                                                    on_report_issue=Callback::new(move |bid: String| {
+                                                                        issue_report_block_id.set(Some(bid));
+                                                                        show_issue_report.set(true);
+                                                                    })
+                                                                />
+                                                            </div>
                                                         }.into_any(),
                                                         None => view! { <div /> }.into_any(),
                                                     }

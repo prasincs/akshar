@@ -1,6 +1,7 @@
 use crate::api;
 use akshar_transcode::{
-    lint_unicode_confidence, romanized_to_devanagari, transcode, transcode_mixed,
+    GrammarMode, GrammarSeverity, check_nepali_grammar, lint_unicode_confidence,
+    romanized_to_devanagari, transcode, transcode_mixed,
 };
 use akshar_types::LegacyFont;
 use leptos::prelude::*;
@@ -41,6 +42,8 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
     });
 
     let confidence = Memo::new(move |_| lint_unicode_confidence(&unicode_output.get()));
+    let grammar_mode = RwSignal::new(GrammarMode::Editorial);
+    let grammar_report = Memo::new(move |_| check_nepali_grammar(&unicode_output.get(), grammar_mode.get()));
 
     view! {
         <div class="container">
@@ -180,6 +183,48 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                 rep.issues.into_iter().map(|i| view! {
                                     <span class="badge badge-red">{i.message}</span>
                                 }).collect_view().into_any()
+                            }}
+                        </div>
+
+                        <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
+                            <strong>"Grammar Check:"</strong>
+                            <select
+                                aria-label="Grammar check mode"
+                                data-testid="scratchpad-grammar-mode"
+                                class="select"
+                                style="width: auto;"
+                                prop:value=move || grammar_mode.get().as_str()
+                                on:change=move |ev| {
+                                    if let Some(m) = GrammarMode::from_label(&api::event_target_value(&ev)) {
+                                        grammar_mode.set(m);
+                                    }
+                                }
+                            >
+                                <option value="editorial">"Editorial (Legal-safe)"</option>
+                                <option value="strict">"Strict"</option>
+                                <option value="off">"Off"</option>
+                            </select>
+                            {move || {
+                                let gr = grammar_report.get();
+                                if gr.mode == GrammarMode::Off {
+                                    view! { <span style="color: var(--ink-muted); font-size: 0.85rem;">"Disabled"</span> }.into_any()
+                                } else if gr.clean {
+                                    view! { <span class="badge badge-gold" data-testid="scratchpad-grammar-clean">"Clean"</span> }.into_any()
+                                } else {
+                                    gr.issues.into_iter().map(|i| {
+                                        let cls = match i.severity {
+                                            GrammarSeverity::Error => "badge badge-red",
+                                            GrammarSeverity::Ambiguous => "badge badge-warn",
+                                            GrammarSeverity::Variant => "badge badge-blue",
+                                        };
+                                        let sug = i.suggestion.as_deref().map(|s| format!(" → {s}")).unwrap_or_default();
+                                        view! {
+                                            <span class=cls title=i.message data-testid="scratchpad-grammar-issue">
+                                                {format!("{}: {}{}", i.category, i.token, sug)}
+                                            </span>
+                                        }
+                                    }).collect_view().into_any()
+                                }
                             }}
                         </div>
 

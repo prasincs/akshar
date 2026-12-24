@@ -7,9 +7,11 @@ use akshar_pdf::{
     DocumentVisualReport, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
     VisualVerifyConfig, export_unicode_pdf, extract_document_from_bytes, verify_document_visually,
 };
+use akshar_transcode::{GrammarMode, GrammarReport, check_nepali_grammar};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +92,43 @@ enum Commands {
         #[arg(long)]
         report_html: Option<PathBuf>,
     },
+    /// Filter and flag Nepali orthotactic and grammar defects in a PDF, text file, or stdin (`-`)
+    CheckGrammar {
+        /// Input PDF, text/markdown file path, or `-` to read UTF-8 text from stdin
+        input: PathBuf,
+        /// Strictness mode: editorial (legal-doc safe default) or strict
+        #[arg(long, value_enum, default_value_t = GrammarModeArg::Editorial)]
+        mode: GrammarModeArg,
+        /// Filter output items: all, flagged, clean, or errors
+        #[arg(long, value_enum, default_value_t = GrammarFilterArg::Flagged)]
+        filter: GrammarFilterArg,
+        /// Output format: text or json
+        #[arg(long, value_enum, default_value_t = GrammarFormatArg::Text)]
+        format: GrammarFormatArg,
+        /// Exit non-zero if any `Error`-severity defect is found
+        #[arg(long, default_value_t = false)]
+        fail_on_error: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GrammarModeArg {
+    Editorial,
+    Strict,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GrammarFilterArg {
+    All,
+    Flagged,
+    Clean,
+    Errors,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GrammarFormatArg {
+    Text,
+    Json,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -389,6 +428,141 @@ async fn main() -> Result<()> {
                         min_score
                     );
                 }
+            }
+        }
+        Commands::CheckGrammar {
+            input,
+            mode,
+            filter,
+            format,
+            fail_on_error,
+        } => {
+            #[derive(serde::Serialize)]
+            struct GrammarItem {
+                page: Option<usize>,
+                block: usize,
+                text: String,
+                report: GrammarReport,
+            }
+
+            let gmode = match mode {
+                GrammarModeArg::Editorial => GrammarMode::Editorial,
+                GrammarModeArg::Strict => GrammarMode::Strict,
+            };
+
+            let items: Vec<GrammarItem> = if input.as_os_str() == "-" {
+                let mut raw = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut raw)
+                    .context("failed to read stdin")?;
+                raw.lines()
+                    .enumerate()
+                    .filter(|(_, l)| !l.trim().is_empty())
+                    .map(|(idx, line)| GrammarItem {
+                        page: None,
+                        block: idx + 1,
+                        text: line.to_string(),
+                        report: check_nepali_grammar(line, gmode),
+                    })
+                    .collect()
+            } else if input
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                let pdf_bytes = fs::read(&input)
+                    .with_context(|| format!("failed to read {}", input.display()))?;
+                let extracted = extract_document_from_bytes(&pdf_bytes, None)?;
+                let mut out = Vec::new();
+                for page in extracted.pages {
+                    for blk in page.blocks {
+                        let report = check_nepali_grammar(&blk.transcoded_text, gmode);
+                        out.push(GrammarItem {
+                            page: Some(page.page_number),
+                            block: blk.block_order,
+                            text: blk.transcoded_text,
+                            report,
+                        });
+                    }
+                }
+                out
+            } else {
+                let raw = fs::read_to_string(&input)
+                    .with_context(|| format!("failed to read {}", input.display()))?;
+                raw.lines()
+                    .enumerate()
+                    .filter(|(_, l)| !l.trim().is_empty())
+                    .map(|(idx, line)| GrammarItem {
+                        page: None,
+                        block: idx + 1,
+                        text: line.to_string(),
+                        report: check_nepali_grammar(line, gmode),
+                    })
+                    .collect()
+            };
+
+            let total_items = items.len();
+            let flagged_items = items.iter().filter(|it| !it.report.clean).count();
+            let total_errors: usize = items.iter().map(|it| it.report.error_count).sum();
+            let total_amb: usize = items.iter().map(|it| it.report.ambiguous_count).sum();
+            let total_var: usize = items.iter().map(|it| it.report.variant_count).sum();
+
+            let filtered: Vec<&GrammarItem> = items
+                .iter()
+                .filter(|it| match filter {
+                    GrammarFilterArg::All => true,
+                    GrammarFilterArg::Flagged => !it.report.clean,
+                    GrammarFilterArg::Clean => it.report.clean,
+                    GrammarFilterArg::Errors => it.report.error_count > 0,
+                })
+                .collect();
+
+            match format {
+                GrammarFormatArg::Json => {
+                    println!("{}", serde_json::to_string_pretty(&filtered)?);
+                }
+                GrammarFormatArg::Text => {
+                    println!(
+                        "Grammar Check [{}]: items={total_items} flagged={flagged_items} clean={} | errors={total_errors} ambiguous={total_amb} variants={total_var}",
+                        gmode.as_str(),
+                        total_items.saturating_sub(flagged_items),
+                    );
+                    for it in &filtered {
+                        let loc = match it.page {
+                            Some(p) => format!("p.{p}#{}", it.block),
+                            None => format!("L{}", it.block),
+                        };
+                        let status = if it.report.clean {
+                            "CLEAN"
+                        } else if it.report.error_count > 0 {
+                            "ERROR"
+                        } else if it.report.ambiguous_count > 0 {
+                            "AMBIGUOUS"
+                        } else {
+                            "VARIANT"
+                        };
+                        println!("  [{status}] {loc}: {}", it.text);
+                        for iss in &it.report.issues {
+                            let sug = iss
+                                .suggestion
+                                .as_deref()
+                                .map(|s| format!(" -> {s}"))
+                                .unwrap_or_default();
+                            println!(
+                                "    - ({}/{}) {}{}: {}",
+                                iss.severity.as_str(),
+                                iss.category,
+                                iss.token,
+                                sug,
+                                iss.message
+                            );
+                        }
+                    }
+                }
+            }
+
+            if fail_on_error && total_errors > 0 {
+                bail!("grammar check found {total_errors} error-severity defect(s)");
             }
         }
     }
