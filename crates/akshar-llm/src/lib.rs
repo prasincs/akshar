@@ -68,6 +68,7 @@ impl LlmConfig {
         };
 
         let base_url = akshar_base
+            .clone()
             .or_else(|| {
                 if api_format == ApiFormat::AnthropicMessages {
                     Some("https://api.anthropic.com".to_string())
@@ -81,12 +82,29 @@ impl LlmConfig {
             })
             .unwrap_or_default();
 
-        let api_key = akshar_key
-            .or(match api_format {
-                ApiFormat::AnthropicMessages => anthropic_key,
-                ApiFormat::OpenAiCompatible => together_key.or(openai_key),
-            })
-            .unwrap_or_default();
+        let base_is_anthropic = akshar_base
+            .as_deref()
+            .is_none_or(|b| b.to_ascii_lowercase().contains("anthropic.com"));
+        let base_is_together = akshar_base
+            .as_deref()
+            .is_none_or(|b| b.to_ascii_lowercase().contains("together.xyz"));
+        let base_is_openai = akshar_base
+            .as_deref()
+            .is_none_or(|b| b.to_ascii_lowercase().contains("openai.com"));
+        let scoped_env_key = match api_format {
+            ApiFormat::AnthropicMessages if base_is_anthropic => anthropic_key,
+            ApiFormat::OpenAiCompatible => {
+                if base_is_together && together_key.is_some() {
+                    together_key
+                } else if base_is_openai {
+                    openai_key
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let api_key = akshar_key.or(scoped_env_key).unwrap_or_default();
 
         let vision_model = std::env::var("AKSHAR_VISION_MODEL").unwrap_or_default();
         let text_model = std::env::var("AKSHAR_TEXT_MODEL").unwrap_or_default();
@@ -466,11 +484,12 @@ impl AksharLlmClient {
 
     async fn call_openai_compat(&self, payload: Value) -> Result<String> {
         let client = self.build_openai_client();
-        match client
-            .chat()
-            .create_byot::<Value, OpenAiChatResponse>(payload.clone())
+        let chat = client.chat();
+        let req_fut = chat.create_byot::<Value, OpenAiChatResponse>(payload.clone());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), req_fut)
             .await
-        {
+            .map_err(|_| anyhow::anyhow!("OpenAI-compatible /v1/chat/completions request timed out after 120s"))?;
+        match outcome {
             Ok(resp) => Ok(resp
                 .choices
                 .into_iter()
@@ -481,8 +500,7 @@ impl AksharLlmClient {
                 .to_string()),
             Err(err) => {
                 let msg = err.to_string();
-                let lower = msg.to_ascii_lowercase();
-                if lower.contains("stream") || lower.contains("streaming_required") {
+                if is_streaming_required_error(&msg) {
                     return self.call_openai_compat_stream(payload).await;
                 }
                 Err(anyhow::anyhow!(msg))
@@ -516,7 +534,10 @@ impl AksharLlmClient {
             .await
             .with_context(|| format!("streaming POST {url} failed"))?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("failed to read streaming response body from {url}"))?;
         if !status.is_success() {
             bail!("Streaming /v1/chat/completions returned HTTP {status}: {body}");
         }
@@ -935,22 +956,44 @@ fn infer_model_capabilities_and_pricing(id: &str) -> (bool, bool, Option<(f64, f
     (false, true, text_pricing)
 }
 
+/// Returns `true` only when an OpenAI-compatible error message explicitly indicates the model
+/// requires `"stream": true` (avoiding spurious retries on unrelated HTTP/2 stream resets).
+pub fn is_streaming_required_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("streaming_required")
+        || lower.contains("only supports streaming")
+        || lower.contains("must be streamed")
+        || lower.contains("set \"stream\": true")
+        || lower.contains("requires streaming")
+}
+
 /// Parse an OpenAI-compatible Server-Sent Events (`text/event-stream`) response body or
 /// fall back to standard non-streaming JSON if the server ignored `stream: true`.
+/// Propagates mid-stream `{"error": ...}` frames as errors.
 pub fn parse_openai_sse_or_json(body: &str) -> Result<String> {
     let trimmed = body.trim();
     // Direct JSON fallback
-    if trimmed.starts_with('{')
-        && let Ok(parsed) = serde_json::from_str::<OpenAiChatResponse>(trimmed)
-    {
-        return Ok(parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .unwrap_or_default()
-            .trim()
-            .to_string());
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(err) = val.get("error")
+        {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| err.to_string());
+            bail!("OpenAI-compatible error response: {msg}");
+        }
+        if let Ok(parsed) = serde_json::from_str::<OpenAiChatResponse>(trimmed) {
+            return Ok(parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.content)
+                .unwrap_or_default()
+                .trim()
+                .to_string());
+        }
     }
 
     let mut acc = String::new();
@@ -963,22 +1006,31 @@ pub fn parse_openai_sse_or_json(body: &str) -> Result<String> {
         if data.is_empty() || data == "[DONE]" {
             continue;
         }
-        if let Ok(chunk) = serde_json::from_str::<Value>(data)
-            && let Some(choices) = chunk.get("choices").and_then(|c| c.as_array())
-            && let Some(first) = choices.first()
-        {
-            if let Some(delta_text) = first
-                .get("delta")
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
+        if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+            if let Some(err) = chunk.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                bail!("OpenAI-compatible SSE error frame: {msg}");
+            }
+            if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array())
+                && let Some(first) = choices.first()
             {
-                acc.push_str(delta_text);
-            } else if let Some(msg_text) = first
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                acc.push_str(msg_text);
+                if let Some(delta_text) = first
+                    .get("delta")
+                    .and_then(|d| d.get("content"))
+                    .and_then(|c| c.as_str())
+                {
+                    acc.push_str(delta_text);
+                } else if let Some(msg_text) = first
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                {
+                    acc.push_str(msg_text);
+                }
             }
         }
     }
@@ -1087,5 +1139,25 @@ mod tests {
             "data: [DONE]\n"
         );
         assert_eq!(parse_openai_sse_or_json(sse).unwrap(), "नेपाल सरकार");
+    }
+
+    #[test]
+    fn issue36_sse_error_frames_and_narrow_streaming_retry() {
+        let sse_err = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"context length exceeded\"}}\n\n"
+        );
+        let err = parse_openai_sse_or_json(sse_err).unwrap_err();
+        assert!(err.to_string().contains("context length exceeded"));
+
+        let json_err = r#"{"error":{"message":"invalid model"}}"#;
+        assert!(parse_openai_sse_or_json(json_err).unwrap_err().to_string().contains("invalid model"));
+
+        assert!(is_streaming_required_error(
+            "400 Bad Request: This model only supports streaming. Set \"stream\": true. (code: streaming_required)"
+        ));
+        assert!(!is_streaming_required_error(
+            "error sending request: http2 stream closed unexpectedly"
+        ));
     }
 }
