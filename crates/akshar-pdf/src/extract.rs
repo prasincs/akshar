@@ -737,8 +737,8 @@ pub fn extract_document_from_bytes(
         }
 
         let blocks = group_spans_into_blocks(&transcoded_spans, width_pt, height_pt);
-        for b in &blocks {
-            all_unicode.push_str(&b.transcoded_text);
+        for idx in reading_order_block_indices(&blocks) {
+            all_unicode.push_str(&blocks[idx].transcoded_text);
             all_unicode.push('\n');
         }
 
@@ -1011,8 +1011,17 @@ fn blocks_tj_split(
         || prev_decoded.contains(REPH_MARK);
     let next_first = next_decoded.trim_start().chars().next();
     // Allow real word spaces after visible halant (`विद्युत् प्राधिकरण`, `संसद् Secretariat`,
-    // `छन् र`) when the TJ offset is clearly word-sized (`<= -220`).
-    let allow_halant_break = adj_f <= -220.0;
+    // `छन् र`) when the TJ offset is clearly word-sized. Require a stricter threshold (`<= -280`)
+    // between two Devanagari spans so narrow half-form GPOS kerning (`विष्` + `णु` at `-240`)
+    // does not split words.
+    let next_is_dev = next_first.is_some_and(|c| {
+        is_devanagari(c) || c == PRE_I_MARK || c == REPH_MARK
+    });
+    let allow_halant_break = if next_is_dev {
+        adj_f <= -280.0
+    } else {
+        adj_f <= -220.0
+    };
     if has_dev {
         blocks_synthetic_space(prev_decoded, next_decoded, allow_halant_break)
     } else {
@@ -1411,6 +1420,74 @@ fn group_spans_into_blocks(
     }
 
     blocks
+}
+
+/// Compute column-major reading order indices for `all_unicode` while keeping `page.blocks`
+/// in visual row-major order. Contiguous bands of 2-column prose rows sharing a clean vertical
+/// gutter (`0.35..=0.65`) emit left column top-to-bottom then right column top-to-bottom;
+/// headers, footers, and 3+-column tables stay strictly in original order.
+fn reading_order_block_indices(blocks: &[ExtractedBlock]) -> Vec<usize> {
+    if blocks.len() < 4 {
+        return (0..blocks.len()).collect();
+    }
+
+    // Group consecutive blocks into visual rows by `y0` proximity.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for (idx, b) in blocks.iter().enumerate() {
+        if let Some(last_row) = rows.last_mut() {
+            let anchor_y = blocks[last_row[0]].bbox.y0;
+            if (b.bbox.y0 - anchor_y).abs() < 0.015 {
+                last_row.push(idx);
+                continue;
+            }
+        }
+        rows.push(vec![idx]);
+    }
+
+    let mut order = Vec::with_capacity(blocks.len());
+    let mut r = 0usize;
+    while r < rows.len() {
+        if rows[r].len() != 2 {
+            order.extend_from_slice(&rows[r]);
+            r += 1;
+            continue;
+        }
+        // Scan contiguous 2-block rows sharing a clean center vertical gutter.
+        let mut band_end = r;
+        let mut max_left_x1 = 0.0f32;
+        let mut min_right_x0 = 1.0f32;
+        let mut left_char_sum = 0usize;
+        while band_end < rows.len() && rows[band_end].len() == 2 {
+            let li = rows[band_end][0];
+            let ri = rows[band_end][1];
+            let lb = blocks[li].bbox;
+            let rb = blocks[ri].bbox;
+            let next_max_l = max_left_x1.max(lb.x1);
+            let next_min_r = min_right_x0.min(rb.x0);
+            if next_max_l >= next_min_r - 0.02 || next_max_l > 0.65 || next_min_r < 0.35 {
+                break;
+            }
+            max_left_x1 = next_max_l;
+            min_right_x0 = next_min_r;
+            left_char_sum += blocks[li].transcoded_text.chars().count();
+            band_end += 1;
+        }
+        let band_rows = band_end - r;
+        let avg_left_chars = left_char_sum.checked_div(band_rows).unwrap_or(0);
+        if band_rows >= 2 && avg_left_chars >= 12 {
+            for row in &rows[r..band_end] {
+                order.push(row[0]);
+            }
+            for row in &rows[r..band_end] {
+                order.push(row[1]);
+            }
+            r = band_end;
+        } else {
+            order.extend_from_slice(&rows[r]);
+            r += 1;
+        }
+    }
+    order
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4289,5 +4366,51 @@ endcmap
         let ext_bold6 = extract_document_from_bytes(&bold6, None).expect("extract 6 Tr PDF");
         assert_eq!(ext_bold6.pages[0].blocks.len(), 1);
         assert!(ext_bold6.pages[0].blocks[0].style.bold);
+    }
+
+    #[test]
+    fn tj_halant_split_protects_narrow_devanagari_kerning() {
+        // Devanagari-to-Devanagari narrow GPOS kerning (`-240`) after halant must stay joined
+        assert!(blocks_tj_split("विष्", "णु", -240.0, None));
+        // Real Devanagari word gap (`-350`) after visible halant must still split
+        assert!(!blocks_tj_split("संसद्", "नेपाल", -350.0, None));
+        // Devanagari-to-ASCII transition (`-220`) after visible halant still splits
+        assert!(!blocks_tj_split("संसद्", "Secretariat", -220.0, None));
+    }
+
+    #[test]
+    fn reading_order_block_indices_reorders_two_column_prose_only() {
+        let mk = |order: usize, x0: f32, y0: f32, x1: f32, y1: f32, text: &str| ExtractedBlock {
+            block_order: order,
+            bbox: BBox::clamped(x0, y0, x1, y1),
+            raw_text: text.to_string(),
+            font_name: "Kalimati".to_string(),
+            font_fingerprint: String::new(),
+            resolved_font: LegacyFont::Unicode,
+            resolution_tier: FontResolutionTier::AlreadyUnicode,
+            transcoded_text: text.to_string(),
+            confidence: ConfidenceReport::perfect(),
+            style: BlockStyle::default(),
+        };
+
+        // Full-width header + 2 prose rows x 2 columns + full-width footer
+        let prose = vec![
+            mk(0, 0.1, 0.05, 0.9, 0.08, "शीर्षक नेपाल राजपत्र"),
+            mk(1, 0.08, 0.15, 0.46, 0.18, "दफा एक पहिलो पंक्ति बायाँ"),
+            mk(2, 0.54, 0.15, 0.92, 0.18, "दफा दुई पहिलो पंक्ति दायाँ"),
+            mk(3, 0.08, 0.20, 0.46, 0.23, "दफा एक दोस्रो पंक्ति बायाँ"),
+            mk(4, 0.54, 0.20, 0.92, 0.23, "दफा दुई दोस्रो पंक्ति दायाँ"),
+            mk(5, 0.1, 0.90, 0.9, 0.93, "पृष्ठ १ समाप्त"),
+        ];
+        assert_eq!(reading_order_block_indices(&prose), vec![0, 1, 3, 2, 4, 5]);
+
+        // Short 2-column key-value table stays row-major (`L1, R1, L2, R2`)
+        let table = vec![
+            mk(0, 0.08, 0.15, 0.40, 0.18, "कुल आय"),
+            mk(1, 0.60, 0.15, 0.80, 0.18, "१०००"),
+            mk(2, 0.08, 0.20, 0.40, 0.23, "कुल खर्च"),
+            mk(3, 0.60, 0.20, 0.80, 0.23, "८००"),
+        ];
+        assert_eq!(reading_order_block_indices(&table), vec![0, 1, 2, 3]);
     }
 }

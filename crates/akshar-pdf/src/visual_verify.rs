@@ -2227,6 +2227,28 @@ fn classify_akshara_error_chars(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
     merged
 }
 
+/// Check whether `a[i-4..i]` and `b[j-4..j]` swap an intact Devanagari *reph* pair `['र', '्']`
+/// with a 2-char matra-bearing syllable `[C, M]` (e.g., `पर्ने` <-> `पनेर्`, `कार्यालय` <-> `कायार्लय`).
+#[inline]
+fn is_reph_syllable_swap(a: &[char], b: &[char], i: usize, j: usize) -> bool {
+    if i < 4 || j < 4 {
+        return false;
+    }
+    let a_reph_first = is_reph_at(a, i - 4)
+        && is_reph_at(b, j - 2)
+        && a[i - 2] == b[j - 4]
+        && a[i - 1] == b[j - 3]
+        && is_devanagari_letter(a[i - 2])
+        && is_devanagari_matra(a[i - 1]);
+    let b_reph_first = is_reph_at(b, j - 4)
+        && is_reph_at(a, i - 2)
+        && b[j - 2] == a[i - 4]
+        && b[j - 1] == a[i - 3]
+        && is_devanagari_letter(b[j - 2])
+        && is_devanagari_matra(b[j - 1]);
+    a_reph_first || b_reph_first
+}
+
 fn classify_akshara_error_chunk(a: &[char], b: &[char]) -> AksharaErrorTaxonomy {
     let mut tax = AksharaErrorTaxonomy::default();
     let m = a.len();
@@ -2258,6 +2280,9 @@ fn classify_akshara_error_chunk(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
             {
                 best = best.min(dp[(i - 2) * stride + (j - 2)] + 1);
             }
+            if is_reph_syllable_swap(a, b, i, j) {
+                best = best.min(dp[(i - 4) * stride + (j - 4)] + 2);
+            }
             dp[i * stride + j] = best;
         }
     }
@@ -2274,7 +2299,13 @@ fn classify_akshara_error_chunk(a: &[char], b: &[char]) -> AksharaErrorTaxonomy 
         }
         let cur = dp[i * stride + j];
         let ws_mismatch = i > 0 && j > 0 && (a[i - 1].is_whitespace() != b[j - 1].is_whitespace());
-        if i >= 2
+        if is_reph_syllable_swap(a, b, i, j) && cur == dp[(i - 4) * stride + (j - 4)] + 2 {
+            // Exact parity with `कार्य` <-> `कायर्` (2 `RephR` edits instead of 4 diagonal `Sub`s).
+            ops.push(EditOp::Sub(AksharaErrorKind::RephR));
+            ops.push(EditOp::Sub(AksharaErrorKind::RephR));
+            i -= 4;
+            j -= 4;
+        } else if i >= 2
             && j >= 2
             && a[i - 1] == b[j - 2]
             && a[i - 2] == b[j - 1]

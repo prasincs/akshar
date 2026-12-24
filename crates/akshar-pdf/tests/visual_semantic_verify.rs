@@ -849,4 +849,14 @@ fn patience_hirschberg_and_taxonomy_carbon_regressions() {
     assert_eq!(m4_tie.conjunct_halant, 1, "M4 tie: {m4_tie:?}");
     assert_eq!(m4_tie.whitespace_split, 1, "M4 tie: {m4_tie:?}");
     assert_eq!(m4_tie.dominant_kind, Some(AksharaErrorKind::ConjunctHalant), "M4 tie: {m4_tie:?}");
+
+    // [M3.3] Matra-bearing syllable reph migration (`पर्ने` <-> `पनेर्`, `कार्यालय` <-> `कायार्लय`)
+    // counts as 2 RephR edits (exact parity with `कार्य` <-> `कायर्`), not 4 diagonal Subs.
+    for (exp, got) in [("पर्ने", "पनेर्"), ("गर्ने", "गनेर्"), ("कार्यालय", "कायार्लय")] {
+        let reph_tax = classify_akshara_errors(exp, got);
+        assert_eq!(reph_tax.total_edits, 2, "M3.3 {exp}->{got}: {reph_tax:?}");
+        assert_eq!(reph_tax.reph_r, 2, "M3.3 {exp}->{got}: {reph_tax:?}");
+        assert_eq!(reph_tax.dominant_kind, Some(AksharaErrorKind::RephR));
+        assert_taxonomy_invariant(&reph_tax);
+    }
 }
