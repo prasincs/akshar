@@ -324,6 +324,7 @@ Before opening a Pull Request, read **[`AGENTS.md`](AGENTS.md)** — the authori
 - **100% Human Ownership:** AI coding assistants are welcome as productivity tools, never as an excuse, shield, or co-owner. You own every line you submit, must be able to explain it in review, and must personally run all required verification checks (`cargo clippy`, `cargo test --workspace`, and `uv run --script tests/e2e_chrome_webmcp.py` for UI changes).
 - **Mandatory Signed Git Commits (`git commit -S`):** Every commit in a Pull Request must be cryptographically signed (SSH or GPG) and verified on GitHub (`Verified`), enforced automatically in CI. See [`AGENTS.md`](AGENTS.md#2-mandatory-signed-git-commits-git-commit--s) for quick SSH and GPG setup steps.
 - **Privacy & Pure-Rust Standards:** Activate `git config core.hooksPath .githooks`, use synthetic/public-domain fixtures only, and keep production crates 100% pure Rust (Python tooling via `uv` only for tests, E2E, and hooks).
+- **Roadmap & Research:** Track upcoming milestones (Track A hybrid PDF/OCR paper, Akshara error taxonomy, and the standalone feedback & auto-research proposal) in [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/research/`](docs/research/README.md).
 
 ---
 
