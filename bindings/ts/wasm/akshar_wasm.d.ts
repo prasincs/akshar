@@ -3,6 +3,8 @@
 
 export function checkNepaliGrammarJson(text: string, mode?: string | null): string;
 
+export function detectFontJson(text: string, font_name?: string | null): string;
+
 export function extractBsDatesJson(text: string): string;
 
 export function lintUnicodeConfidenceJson(text: string): string;
@@ -22,6 +24,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly checkNepaliGrammarJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly detectFontJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly extractBsDatesJson: (a: number, b: number) => [number, number, number, number];
     readonly lintUnicodeConfidenceJson: (a: number, b: number) => [number, number, number, number];
     readonly romanizedToDevanagari: (a: number, b: number) => [number, number];

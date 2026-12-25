@@ -6,10 +6,11 @@ Rust remains the **single source of truth**: no hand-maintained duplicate DTOs, 
 
 ## Install Prebuilt Packages (Zero Rust — Recommended for Google Colab)
 
-Every GitHub Release attaches prebuilt `abi3-py311` wheels (Linux `x86_64`/`aarch64` + macOS `arm64`, with `--features pdf` included) and a PEP 503 `pip-links.html` index:
+Every GitHub Release attaches prebuilt `abi3-py311` wheels (Linux `x86_64`/`aarch64` + macOS `arm64`, with `--features pdf` included) and a SHA256-verified PEP 503 `pip-links.html` index:
 
 ```bash
-pip install --find-links https://github.com/prasincs/akshar/releases/latest/download/pip-links.html akshar-native akshar-sdk
+curl -fsSL https://github.com/prasincs/akshar/releases/latest/download/pip-links.html -o /tmp/akshar-links.html
+pip install --only-binary=:all: --find-links /tmp/akshar-links.html akshar-native akshar-sdk
 ```
 
 Works directly in Google Colab and Python 3.11+ environments with **no Rust toolchain required**.
@@ -74,7 +75,10 @@ uv tool run maturin develop --manifest-path crates/akshar-py/Cargo.toml --featur
 ```python
 from akshar_sdk import direct
 
-print(direct.transcode_mixed("g]kfn ;/sf/ — Writ No. 079-WO-1024", "Preeti"))
+# Font is auto-detected by default (and can be explicitly overridden, e.g. font="Fontasy Himali TT")
+print(direct.detect_font("g]kfn ;/sf/ — Writ No. 079-WO-1024"))
+print(direct.transcode_mixed("g]kfn ;/sf/ — Writ No. 079-WO-1024"))
+print(direct.transcode_mixed("g]kfn ;/sf/", font="Preeti"))  # explicit override
 print(direct.romanized_to_devanagari("nepaal sarakaar 2081/04/15"))
 print(direct.extract_bs_dates("२०८१/०४/१५"))
 print(direct.lint_unicode_confidence("नेपाल सरकार"))

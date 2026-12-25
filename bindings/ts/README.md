@@ -49,6 +49,7 @@ Call `akshar` directly inside Node.js, Deno, Bun, Vite, or any browser via `crat
 ```ts
 import {
   initAkshar,
+  detectFont,
   transcodeMixed,
   romanizedToDevanagari,
   checkNepaliGrammar,
@@ -57,7 +58,10 @@ import {
 
 await initAkshar(); // or pass Wasm bytes/URL in Node.js
 
-console.log(transcodeMixed("g]kfn ;/sf/ — Writ No. 079-WO-1024", "Preeti"));
+// Auto-detects legacy font (or preserves Unicode/English) by default; pass font to override
+console.log(detectFont("g]kfn ;/sf/ — Writ No. 079-WO-1024"));
+console.log(transcodeMixed("g]kfn ;/sf/ — Writ No. 079-WO-1024"));
+console.log(transcodeMixed("g]kfn ;/sf/", "Preeti")); // explicit override
 console.log(romanizedToDevanagari("nepaal sarakaar 2081/04/15"));
 console.log(extractBsDates("२०८१/०४/१५"));
 console.log(checkNepaliGrammar("अाज अिधकार पनेर्", "editorial"));

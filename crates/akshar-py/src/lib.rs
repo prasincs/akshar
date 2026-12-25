@@ -5,7 +5,7 @@
 
 use akshar_transcode::{
     GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
-    lint_unicode_confidence as rs_lint_unicode_confidence,
+    lint_unicode_confidence as rs_lint_unicode_confidence, resolve_font as rs_resolve_font,
     romanized_to_devanagari as rs_romanized_to_devanagari, transcode as rs_transcode,
     transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
 };
@@ -13,9 +13,15 @@ use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-fn parse_font(label: &str) -> PyResult<LegacyFont> {
-    LegacyFont::from_label(label)
-        .ok_or_else(|| PyValueError::new_err(format!("Unknown legacy font: {label}")))
+fn resolve_or_parse_font(text: &str, font: Option<&str>) -> PyResult<LegacyFont> {
+    match font.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(rs_resolve_font("", None, text, None).font),
+        Some(label) if label.eq_ignore_ascii_case("auto") => {
+            Ok(rs_resolve_font("", None, text, None).font)
+        }
+        Some(label) => LegacyFont::from_label(label)
+            .ok_or_else(|| PyValueError::new_err(format!("Unknown legacy font: {label}"))),
+    }
 }
 
 fn parse_grammar_mode(label: &str) -> PyResult<GrammarMode> {
@@ -29,15 +35,26 @@ fn version() -> &'static str {
 }
 
 #[pyfunction]
-#[pyo3(signature = (text, font = "Preeti"))]
-fn transcode(text: &str, font: &str) -> PyResult<String> {
-    Ok(rs_transcode(text, parse_font(font)?))
+#[pyo3(signature = (text, font_name = None))]
+fn detect_font_json(text: &str, font_name: Option<&str>) -> PyResult<String> {
+    let res = rs_resolve_font(font_name.unwrap_or(""), None, text, None);
+    serde_json::to_string(&serde_json::json!({
+        "font": res.font,
+        "tier": res.tier,
+    }))
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
-#[pyo3(signature = (text, font = "Preeti"))]
-fn transcode_mixed(text: &str, font: &str) -> PyResult<String> {
-    Ok(rs_transcode_mixed(text, parse_font(font)?))
+#[pyo3(signature = (text, font = None))]
+fn transcode(text: &str, font: Option<&str>) -> PyResult<String> {
+    Ok(rs_transcode(text, resolve_or_parse_font(text, font)?))
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, font = None))]
+fn transcode_mixed(text: &str, font: Option<&str>) -> PyResult<String> {
+    Ok(rs_transcode_mixed(text, resolve_or_parse_font(text, font)?))
 }
 
 #[pyfunction]
@@ -155,6 +172,7 @@ fn extract_pdf_json(pdf_bytes: &[u8]) -> PyResult<String> {
 #[pymodule]
 fn akshar_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_font_json, m)?)?;
     m.add_function(wrap_pyfunction!(transcode, m)?)?;
     m.add_function(wrap_pyfunction!(transcode_mixed, m)?)?;
     m.add_function(wrap_pyfunction!(unicode_to_preeti, m)?)?;

@@ -1,6 +1,16 @@
-import type { BsDateMention, ConfidenceReport, LegacyFont } from "../generated/index.ts";
+import type {
+  BsDateMention,
+  ConfidenceReport,
+  FontResolutionTier,
+  LegacyFont,
+} from "../generated/index.ts";
 
 export type GrammarMode = "off" | "editorial" | "strict";
+
+export interface DetectedFont {
+  font: LegacyFont;
+  tier: FontResolutionTier;
+}
 
 export interface GrammarIssue {
   span: [number, number];
@@ -26,8 +36,9 @@ export function initAkshar(
   moduleOrPath?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
 ): Promise<void>;
 export function version(): string;
-export function transcode(text: string, font?: LegacyFont | string): string;
-export function transcodeMixed(text: string, font?: LegacyFont | string): string;
+export function detectFont(text: string, fontName?: string): DetectedFont;
+export function transcode(text: string, font?: LegacyFont | "auto" | string): string;
+export function transcodeMixed(text: string, font?: LegacyFont | "auto" | string): string;
 export function unicodeToPreeti(text: string): string;
 export function romanizedToDevanagari(text: string): string;
 export function lintUnicodeConfidence(text: string): ConfidenceReport;
