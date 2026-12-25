@@ -85,6 +85,7 @@ print(direct.lint_unicode_confidence("नेपाल सरकार"))
 print(direct.check_nepali_grammar("अाज अिधकार पनेर्", mode="editorial"))
 
 if direct.has_pdf_support():
+    print(direct.classify_akshara_errors("नेपाल सरकार", "नपाल सरकार"))
     with open("sample.pdf", "rb") as f:
         extracted = direct.extract_pdf(f.read())
 ```
