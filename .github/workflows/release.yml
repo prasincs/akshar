@@ -188,7 +188,7 @@ jobs:
             target: aarch64
             manylinux: "2_28"
           - label: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             manylinux: "auto"
     steps:
@@ -221,6 +221,8 @@ jobs:
 
       - name: Build abi3-py311 wheel with PDF support
         uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
