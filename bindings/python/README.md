@@ -6,10 +6,13 @@ Rust remains the **single source of truth**: no hand-maintained duplicate DTOs, 
 
 ## Install Prebuilt Packages (Zero Rust — Recommended for Google Colab)
 
-Every GitHub Release attaches prebuilt `abi3-py311` wheels (Linux `x86_64`/`aarch64` + macOS `arm64`, with `--features pdf` included) and a PEP 503 `pip-links.html` index:
+Every GitHub Release attaches prebuilt `abi3-py311` wheels (Linux `x86_64`/`aarch64` + macOS `arm64`, with `--features pdf` included) and a SHA256-verified PEP 503 `pip-links.html` index:
 
 ```bash
-pip install --find-links https://github.com/prasincs/akshar/releases/latest/download/pip-links.html akshar-native akshar-sdk
+# Download the latest release index locally (GitHub Releases serves assets as application/octet-stream,
+# which pip skips over HTTPS; passing the local file to --find-links verifies SHA256 and picks the right wheel)
+curl -fsSL https://github.com/prasincs/akshar/releases/latest/download/pip-links.html -o /tmp/akshar-links.html
+pip install --only-binary=:all: --find-links /tmp/akshar-links.html akshar-native akshar-sdk
 ```
 
 Works directly in Google Colab and Python 3.11+ environments with **no Rust toolchain required**.
