@@ -2200,7 +2200,14 @@ fn transcode_mixed_pua_normalized(normalized: &str, font: LegacyFont) -> String 
         let is_connector_between_english = prev_en && next_en && is_english_connector(tok);
         let is_paren_between_english = is_paren_marker[idx] && prev_en && next_en;
 
-        if is_english_token[idx] || is_connector_between_english || is_paren_between_english {
+        // Guard against Preeti standalone `5` (`छ`), one of the most common Nepali clause endings
+        // (e.g. `clgjfo{ 5 .` -> `अनिवार्य छ ।`). When NOT adjacent to an English token and NOT
+        // using a digit-as-digit font like PCS NEPALI, transcode bare `5` as Devanagari `छ`.
+        let is_preeti_standalone_chha = !digit_as_digit && tok == "5" && !prev_en && !next_en;
+
+        if !is_preeti_standalone_chha
+            && (is_english_token[idx] || is_connector_between_english || is_paren_between_english)
+        {
             out.push_str(tok);
         } else {
             let pre = if normalize_preeti_ext {
@@ -3802,6 +3809,26 @@ mod tests {
         assert!(!looks_like_preserved_english_token("STGKDHL"));
         assert!(!looks_like_preserved_english_token("@)*!"));
         assert!(!looks_like_preserved_english_token("!@%"));
+    }
+
+    #[test]
+    fn preeti_standalone_5_transcodes_to_chha_outside_english() {
+        assert_eq!(
+            transcode_mixed("clgjfo{ 5 .", LegacyFont::Preeti),
+            "अनिवार्य छ ।"
+        );
+        assert_eq!(
+            transcode_mixed("Joj:yf 5 .", LegacyFont::Preeti),
+            "व्यवस्था छ ।"
+        );
+        assert_eq!(
+            transcode_mixed("Section 5 .", LegacyFont::Preeti),
+            "Section 5 ।"
+        );
+        assert_eq!(
+            transcode_mixed("CAR 5%", LegacyFont::Preeti),
+            "CAR 5%"
+        );
     }
 
     #[test]
