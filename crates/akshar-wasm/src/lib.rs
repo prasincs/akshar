@@ -6,16 +6,22 @@
 
 use akshar_transcode::{
     GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
-    lint_unicode_confidence as rs_lint_unicode_confidence,
+    lint_unicode_confidence as rs_lint_unicode_confidence, resolve_font as rs_resolve_font,
     romanized_to_devanagari as rs_romanized_to_devanagari, transcode as rs_transcode,
     transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
 use wasm_bindgen::prelude::*;
 
-fn parse_font(label: &str) -> Result<LegacyFont, JsValue> {
-    LegacyFont::from_label(label)
-        .ok_or_else(|| JsValue::from_str(&format!("Unknown legacy font: {label}")))
+fn resolve_or_parse_font(text: &str, font: Option<&str>) -> Result<LegacyFont, JsValue> {
+    match font.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(rs_resolve_font("", None, text, None).font),
+        Some(label) if label.eq_ignore_ascii_case("auto") => {
+            Ok(rs_resolve_font("", None, text, None).font)
+        }
+        Some(label) => LegacyFont::from_label(label)
+            .ok_or_else(|| JsValue::from_str(&format!("Unknown legacy font: {label}"))),
+    }
 }
 
 fn parse_grammar_mode(label: &str) -> Result<GrammarMode, JsValue> {
@@ -28,15 +34,25 @@ pub fn version() -> String {
     BUILD_VERSION.to_string()
 }
 
+#[wasm_bindgen(js_name = detectFontJson)]
+pub fn detect_font_json(text: &str, font_name: Option<String>) -> Result<String, JsValue> {
+    let res = rs_resolve_font(font_name.as_deref().unwrap_or(""), None, text, None);
+    serde_json::to_string(&serde_json::json!({
+        "font": res.font,
+        "tier": res.tier,
+    }))
+    .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 #[wasm_bindgen]
 pub fn transcode(text: &str, font: Option<String>) -> Result<String, JsValue> {
-    let f = parse_font(font.as_deref().unwrap_or("Preeti"))?;
+    let f = resolve_or_parse_font(text, font.as_deref())?;
     Ok(rs_transcode(text, f))
 }
 
 #[wasm_bindgen(js_name = transcodeMixed)]
 pub fn transcode_mixed(text: &str, font: Option<String>) -> Result<String, JsValue> {
-    let f = parse_font(font.as_deref().unwrap_or("Preeti"))?;
+    let f = resolve_or_parse_font(text, font.as_deref())?;
     Ok(rs_transcode_mixed(text, f))
 }
 

@@ -25,18 +25,30 @@ export function version() {
 }
 
 /**
+ * Auto-detect legacy Nepali font (or Unicode/Latin) using akshar's 3-tier resolver.
  * @param {string} text
- * @param {import("../generated/index.ts").LegacyFont | string} [font]
+ * @param {string} [fontName] Optional font-name hint (e.g. from PDF/DOCX metadata)
+ * @returns {{ font: import("../generated/index.ts").LegacyFont, tier: import("../generated/index.ts").FontResolutionTier }}
  */
-export function transcode(text, font = "Preeti") {
+export function detectFont(text, fontName) {
+  return JSON.parse(wasm.detectFontJson(text, fontName));
+}
+
+/**
+ * Transcode legacy Nepali TTF text to Unicode. Auto-detects font when `font` is omitted or `"auto"`.
+ * @param {string} text
+ * @param {import("../generated/index.ts").LegacyFont | "auto" | string} [font]
+ */
+export function transcode(text, font) {
   return wasm.transcode(text, font);
 }
 
 /**
+ * Transcode mixed legacy Nepali + English text. Auto-detects font when `font` is omitted or `"auto"`.
  * @param {string} text
- * @param {import("../generated/index.ts").LegacyFont | string} [font]
+ * @param {import("../generated/index.ts").LegacyFont | "auto" | string} [font]
  */
-export function transcodeMixed(text, font = "Preeti") {
+export function transcodeMixed(text, font) {
   return wasm.transcodeMixed(text, font);
 }
 

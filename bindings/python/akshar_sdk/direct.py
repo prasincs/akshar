@@ -11,11 +11,16 @@ Build & install the native extension with:
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 
 from . import models
 
 GrammarMode = Literal["off", "editorial", "strict"]
+
+
+class DetectedFont(TypedDict):
+    font: models.LegacyFont
+    tier: models.FontResolutionTier
 
 
 def _load_native() -> Any:
@@ -33,11 +38,19 @@ def version() -> str:
     return cast(str, _load_native().version())
 
 
-def transcode(text: str, font: models.LegacyFont | str = "Preeti") -> str:
+def detect_font(text: str, font_name: str | None = None) -> DetectedFont:
+    """Auto-detect legacy Nepali font (or Unicode/Latin) using akshar's 3-tier resolver."""
+    raw = cast(str, _load_native().detect_font_json(text, font_name))
+    return cast(DetectedFont, json.loads(raw))
+
+
+def transcode(text: str, font: models.LegacyFont | str | None = None) -> str:
+    """Transcode legacy Nepali TTF text to Unicode. Auto-detects font when `font=None`."""
     return cast(str, _load_native().transcode(text, font))
 
 
-def transcode_mixed(text: str, font: models.LegacyFont | str = "Preeti") -> str:
+def transcode_mixed(text: str, font: models.LegacyFont | str | None = None) -> str:
+    """Transcode mixed legacy Nepali + English text. Auto-detects font when `font=None`."""
     return cast(str, _load_native().transcode_mixed(text, font))
 
 
