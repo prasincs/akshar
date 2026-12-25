@@ -93,6 +93,22 @@ fn has_pdf_support() -> bool {
 }
 
 #[pyfunction]
+fn classify_akshara_errors_json(expected: &str, parsed: &str) -> PyResult<String> {
+    #[cfg(feature = "pdf")]
+    {
+        let report = akshar_pdf::classify_akshara_errors(expected, parsed);
+        serde_json::to_string(&report).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = (expected, parsed);
+        Err(PyValueError::new_err(
+            "akshar_native was built without the `pdf` feature. Rebuild with `maturin develop --features pdf`.",
+        ))
+    }
+}
+
+#[pyfunction]
 fn extract_pdf_json(pdf_bytes: &[u8]) -> PyResult<String> {
     #[cfg(feature = "pdf")]
     {
@@ -181,6 +197,7 @@ fn akshar_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_nepali_grammar_json, m)?)?;
     m.add_function(wrap_pyfunction!(extract_bs_dates_json, m)?)?;
     m.add_function(wrap_pyfunction!(has_pdf_support, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_akshara_errors_json, m)?)?;
     m.add_function(wrap_pyfunction!(extract_pdf_json, m)?)?;
     Ok(())
 }

@@ -23,6 +23,34 @@ class DetectedFont(TypedDict):
     tier: models.FontResolutionTier
 
 
+AksharaErrorKind = Literal[
+    "whitespace_split",
+    "matra_order",
+    "conjunct_halant",
+    "reph_r",
+    "nukta_bindu",
+    "digit_script",
+    "latin_mistranscode",
+    "consonant_vowel",
+    "punctuation_other",
+]
+
+
+class AksharaErrorTaxonomy(TypedDict):
+    total_edits: int
+    whitespace_split: int
+    matra_order: int
+    conjunct_halant: int
+    reph_r: int
+    nukta_bindu: int
+    digit_script: int
+    latin_mistranscode: int
+    consonant_vowel: int
+    punctuation_other: int
+    transpositions: int
+    dominant_kind: AksharaErrorKind | None
+
+
 def _load_native() -> Any:
     try:
         import akshar_native  # type: ignore[import-not-found]
@@ -81,6 +109,12 @@ def extract_bs_dates(text: str) -> list[models.BsDateMention]:
 
 def has_pdf_support() -> bool:
     return cast(bool, _load_native().has_pdf_support())
+
+
+def classify_akshara_errors(expected: str, parsed: str) -> AksharaErrorTaxonomy:
+    """Classify Devanagari akshara-level edits between expected and parsed/decoded text."""
+    raw = cast(str, _load_native().classify_akshara_errors_json(expected, parsed))
+    return cast(AksharaErrorTaxonomy, json.loads(raw))
 
 
 def extract_pdf(pdf_bytes: bytes) -> dict[str, Any]:
