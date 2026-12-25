@@ -318,4 +318,4 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$TAG" release-assets/* --clobber
+          gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
