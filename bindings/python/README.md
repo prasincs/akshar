@@ -4,7 +4,17 @@ Zero-dependency **Python 3.11+** client for the `akshar serve` HTTP API with **s
 
 Rust remains the **single source of truth**: no hand-maintained duplicate DTOs, and zero impact on default or Wasm builds.
 
-## Install (via `uv` or `pip`)
+## Install Prebuilt Packages (Zero Rust — Recommended for Google Colab)
+
+Every GitHub Release attaches prebuilt `abi3-py311` wheels (Linux `x86_64`/`aarch64` + macOS `arm64`, with `--features pdf` included) and a PEP 503 `pip-links.html` index:
+
+```bash
+pip install --find-links https://github.com/prasincs/akshar/releases/latest/download/pip-links.html akshar-native akshar-sdk
+```
+
+Works directly in Google Colab and Python 3.11+ environments with **no Rust toolchain required**.
+
+## Install from Source (via `uv` or `pip`)
 
 ```bash
 uv add --editable ./bindings/python

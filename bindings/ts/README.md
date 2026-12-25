@@ -6,7 +6,13 @@ Zero-dependency **ESM JavaScript** package with full **TypeScript types generate
 
 ## Quick Install / Import
 
-Point directly to `bindings/ts` in any modern JS/TS project (Node 18+, Deno, Bun, Vite, Next.js, or browser `<script type="module">`):
+Install the prebuilt tarball (including `src/`, `generated/`, and `wasm/`) directly from the latest GitHub Release — **zero Rust toolchain required**:
+
+```bash
+npm install https://github.com/prasincs/akshar/releases/latest/download/akshar-sdk-ts.tgz
+```
+
+Or point directly to `bindings/ts` in any local JS/TS project (Node 18+, Deno, Bun, Vite, Next.js, or browser `<script type="module">`):
 
 ```json
 {
