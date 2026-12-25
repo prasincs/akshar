@@ -27,19 +27,20 @@ permissions: {}
 
 jobs:
   release:
-    name: Distance-Based Release
+    name: Prepare Distance-Based Release
     # Restrict releases to main: workflow_dispatch is allowed from any ref by
     # GitHub, so we gate on the actual checked-out ref to prevent feature
     # branches from minting tags/releases against non-main commits.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pull-requests: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       semver: ${{ steps.version.outputs.semver }}
       full_version: ${{ steps.version.outputs.full_version }}
+      tag_exists: ${{ steps.check_tag.outputs.tag_exists }}
       published: ${{ steps.check_tag.outputs.release_exists == 'false' && !inputs.dry_run }}
     steps:
       - name: Checkout full history
@@ -125,40 +126,12 @@ jobs:
             cat /tmp/release-notes.md
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create tag
-        if: steps.check_tag.outputs.tag_exists == 'false' && !inputs.dry_run
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # The checkout keeps no credentials; only this step gets the token.
-          gh auth setup-git
-          git tag "$TAG"
-          git push origin "$TAG" 2>&1 || {
-            # Query the remote directly to distinguish "concurrent run pushed
-            # the same tag at HEAD" (continue) from any other failure (abort).
-            REMOTE_SHA=$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}')
-            if [ -z "$REMOTE_SHA" ]; then
-              echo "ERROR: Failed to push tag $TAG and it's not on origin" >&2
-              exit 1
-            fi
-            HEAD_COMMIT=$(git rev-parse HEAD)
-            if [ "$REMOTE_SHA" != "$HEAD_COMMIT" ]; then
-              echo "ERROR: Remote tag $TAG points to $REMOTE_SHA, not HEAD ($HEAD_COMMIT)" >&2
-              exit 1
-            fi
-            echo "Tag already pushed by a concurrent run at the same commit, continuing."
-          }
-
-      - name: Create GitHub release
+      - name: Upload release notes artifact
         if: steps.check_tag.outputs.release_exists == 'false' && !inputs.dry_run
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "$TAG" \
-            --title "akshar $TAG" \
-            --notes-file /tmp/release-notes.md
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: /tmp/release-notes.md
 
       - name: Dry run summary
         if: inputs.dry_run
@@ -276,18 +249,37 @@ jobs:
           path: dist-sdk/*
 
   publish-release-packages:
-    name: Attach Packages & pip-links.html to Release
+    name: Publish Immutable Release with Packages & pip-links.html
     needs: [release, build-python-wheels, build-sdk-packages]
     if: needs.release.outputs.published == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all built packages
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release notes
         uses: actions/download-artifact@v4
         with:
+          name: release-notes
+          path: release-notes
+
+      - name: Download built Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
           path: release-assets
           merge-multiple: true
+
+      - name: Download built SDK packages
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-packages
+          path: release-assets
 
       - name: Generate PEP 503 pip-links.html index
         env:
@@ -312,10 +304,37 @@ jobs:
           (root / "pip-links.html").write_text("\n".join(lines), encoding="utf-8")
           print("Generated pip-links.html with wheels:", [w.name for w in wheels])
           '
+          ls -lh release-assets
 
-      - name: Upload packages to GitHub Release
+      - name: Create and push release tag
+        if: needs.release.outputs.tag_exists == 'false'
         env:
           TAG: ${{ needs.release.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh auth setup-git
+          git tag "$TAG"
+          git push origin "$TAG" 2>&1 || {
+            REMOTE_SHA=$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}')
+            if [ -z "$REMOTE_SHA" ]; then
+              echo "ERROR: Failed to push tag $TAG and it's not on origin" >&2
+              exit 1
+            fi
+            HEAD_COMMIT=$(git rev-parse HEAD)
+            if [ "$REMOTE_SHA" != "$HEAD_COMMIT" ]; then
+              echo "ERROR: Remote tag $TAG points to $REMOTE_SHA, not HEAD ($HEAD_COMMIT)" >&2
+              exit 1
+            fi
+            echo "Tag already pushed by a concurrent run at the same commit, continuing."
+          }
+
+      - name: Create & publish GitHub Release with all assets (immutable-safe)
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Create draft -> upload assets -> publish atomically so GitHub Immutable Releases seal with all assets.
+          gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "akshar $TAG" \
+            --notes-file release-notes/release-notes.md
