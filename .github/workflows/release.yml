@@ -196,6 +196,8 @@ jobs:
         uses: PyO3/maturin-action@v1
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          AKSHAR_BUILD_VERSION: ${{ needs.release.outputs.semver }}
+          AKSHAR_GIT_SHA: ${{ github.sha }}
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}

@@ -4,8 +4,8 @@ Zero HTTP, zero server, and zero outbound calls. Reuses the exact same generated
 `akshar_sdk.models` TypedDict contracts as `AksharClient`.
 
 Build & install the native extension with:
-    uv tool run maturin develop --manifest-path crates/akshar-py/Cargo.toml
-    # Add `--features pdf` to enable `extract_pdf()`
+    uv tool run maturin develop --features pdf --manifest-path crates/akshar-py/Cargo.toml
+Or install prebuilt zero-Rust wheels from GitHub Releases (`pip-links.html`).
 """
 
 from __future__ import annotations
@@ -57,7 +57,8 @@ def _load_native() -> Any:
     except ImportError as exc:
         raise ImportError(
             "Direct in-process mode requires the `akshar-native` PyO3 extension. "
-            "Install it with: uv tool run maturin develop --manifest-path crates/akshar-py/Cargo.toml"
+            "Install prebuilt wheels via GitHub Releases (`pip-links.html`) or build from source with: "
+            "uv tool run maturin develop --features pdf --manifest-path crates/akshar-py/Cargo.toml"
         ) from exc
     return akshar_native
 

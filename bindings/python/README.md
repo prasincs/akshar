@@ -1,6 +1,6 @@
 # `akshar-sdk` — Zero-Dependency Typed Python SDK
 
-Zero-dependency **Python 3.11+** client for the `akshar serve` HTTP API with **static types generated directly from Rust** (`crates/akshar-types`) via [`schemars`](https://docs.rs/schemars/) + [`datamodel-code-generator`](https://docs.rs/schemars/), mirroring [`bindings/ts`](../ts).
+Zero-dependency **Python 3.11+** client for the `akshar serve` HTTP API with **static types generated directly from Rust** (`crates/akshar-types`) via [`schemars`](https://docs.rs/schemars/) + [`datamodel-code-generator`](https://koxudaxi.github.io/datamodel-code-generator/), mirroring [`bindings/ts`](../ts).
 
 Rust remains the **single source of truth**: no hand-maintained duplicate DTOs, and zero impact on default or Wasm builds.
 
