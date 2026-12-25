@@ -38,6 +38,7 @@ jobs:
       pull-requests: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      semver: ${{ steps.version.outputs.semver }}
       full_version: ${{ steps.version.outputs.full_version }}
       published: ${{ steps.check_tag.outputs.release_exists == 'false' && !inputs.dry_run }}
     steps:
@@ -58,6 +59,7 @@ jobs:
           fi
           TAG="v${SEMVER}"
           echo "full_version=$FULL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Version: $FULL_VERSION  Tag: $TAG"
 
@@ -167,3 +169,151 @@ jobs:
           echo "DRY RUN: would have created tag ${TAG} (version: ${FULL_VERSION})"
           echo "---"
           cat /tmp/release-notes.md
+
+  build-python-wheels:
+    name: Build Python Wheels (${{ matrix.label }})
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            manylinux: "auto"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (macOS)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Set up Python 3.12 (abi3-py311)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stamp release version into crates/akshar-py
+        env:
+          SEMVER: ${{ needs.release.outputs.semver }}
+        run: |
+          python3 -c '
+          import os, pathlib, re
+          ver = os.environ["SEMVER"]
+          for rel in ("crates/akshar-py/Cargo.toml", "crates/akshar-py/pyproject.toml"):
+              p = pathlib.Path(rel)
+              txt = p.read_text(encoding="utf-8")
+              p.write_text(re.sub(r"^version\s*=\s*\"[^\"]+\"", f"version = \"{ver}\"", txt, count=1, flags=re.M), encoding="utf-8")
+          '
+
+      - name: Build abi3-py311 wheel with PDF support
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --features pdf --strip --manifest-path crates/akshar-py/Cargo.toml --out dist
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.label }}
+          path: dist/*.whl
+
+  build-sdk-packages:
+    name: Build Python & TypeScript SDK Packages
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build akshar-sdk pure-Python wheel & @akshar/sdk tarball
+        env:
+          SEMVER: ${{ needs.release.outputs.semver }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-sdk
+          python3 -c '
+          import json, os, pathlib, re
+          ver = os.environ["SEMVER"]
+          p = pathlib.Path("bindings/python/pyproject.toml")
+          p.write_text(re.sub(r"^version\s*=\s*\"[^\"]+\"", f"version = \"{ver}\"", p.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+          pkg = pathlib.Path("bindings/ts/package.json")
+          data = json.loads(pkg.read_text(encoding="utf-8"))
+          data["version"] = ver
+          pkg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          '
+          uv build bindings/python --wheel --out-dir dist-sdk
+          # Pack npm-installable tarball (root `package/` directory per npm convention)
+          mkdir -p /tmp/akshar-ts-pack/package
+          cp -r bindings/ts/package.json bindings/ts/README.md bindings/ts/src bindings/ts/generated bindings/ts/wasm /tmp/akshar-ts-pack/package/
+          tar -czf "dist-sdk/akshar-sdk-ts-${SEMVER}.tgz" -C /tmp/akshar-ts-pack package
+          cp "dist-sdk/akshar-sdk-ts-${SEMVER}.tgz" "dist-sdk/akshar-sdk-ts.tgz"
+
+      - name: Upload SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-packages
+          path: dist-sdk/*
+
+  publish-release-packages:
+    name: Attach Packages & pip-links.html to Release
+    needs: [release, build-python-wheels, build-sdk-packages]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate PEP 503 pip-links.html index
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 -c '
+          import hashlib, html, os, pathlib
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          root = pathlib.Path("release-assets")
+          wheels = sorted(root.glob("*.whl"), key=lambda p: p.name)
+          lines = [
+              "<!doctype html>",
+              "<html><head><meta charset=\"utf-8\"><title>akshar wheels</title></head><body>",
+          ]
+          for w in wheels:
+              digest = hashlib.sha256(w.read_bytes()).hexdigest()
+              url = f"https://github.com/{repo}/releases/download/{tag}/{w.name}#sha256={digest}"
+              lines.append(f"<a href=\"{html.escape(url)}\">{html.escape(w.name)}</a><br>")
+          lines.append("</body></html>\n")
+          (root / "pip-links.html").write_text("\n".join(lines), encoding="utf-8")
+          print("Generated pip-links.html with wheels:", [w.name for w in wheels])
+          '
+
+      - name: Upload packages to GitHub Release
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$TAG" release-assets/* --clobber
