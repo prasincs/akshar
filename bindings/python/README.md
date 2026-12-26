@@ -88,6 +88,14 @@ if direct.has_pdf_support():
     print(direct.classify_akshara_errors("नेपाल सरकार", "नपाल सरकार"))
     with open("sample.pdf", "rb") as f:
         extracted = direct.extract_pdf(f.read())
+
+# Bangla (Bijoy / SutonnyMJ) -> Unicode Bengali (precomposed U+09DC/U+09DD/U+09DF preserved)
+bijoy_sample = "Order No. 2026/BD: Avgvi †mvbvi evsjv \u00d1 Kg©KZ©vi ch©šÍ Kvh©µg"
+print(direct.looks_like_bijoy(bijoy_sample))
+converted = direct.convert_bijoy_mixed(bijoy_sample)
+print(converted)
+print(direct.has_bengali_unicode(converted))
+print(direct.scan_bijoy_unmapped(converted))  # {} when clean
 ```
 
 All JSON-returning calls reuse the exact same generated `akshar_sdk.models` `TypedDict` contracts as `AksharClient`.

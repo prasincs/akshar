@@ -50,6 +50,9 @@ pub fn DashboardPage(
     let url_trigger_seq = StoredValue::new_local(0u64);
     let share_trigger = use_context::<RwSignal<Option<(u64, share_state::PdfShareTarget)>>>();
     let demo_signal = use_context::<crate::DemoTourSignal>();
+    let script_mode = use_context::<crate::ScriptModeSignal>()
+        .map(|s| s.0)
+        .unwrap_or_else(|| RwSignal::new(akshar_transcode::ScriptMode::Nepali));
     let navigate = use_navigate();
 
     // Dashboard Vim shortcuts: `/` = focus search, `[N]j`/`[N]k`/`[N]gg`/`[N]G` = step rows, `Enter`/`o` = open selected doc
@@ -410,10 +413,16 @@ pub fn DashboardPage(
                 <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 1rem;">
                     <div style="flex: 1; min-width: 260px;">
                         <h1 style="margin: 0; font-size: 1.4rem;">
-                            "अक्षर akshar — Nepali PDF & Image Converter"
+                            {move || if script_mode.get() == akshar_transcode::ScriptMode::Bangla {
+                                "অক্ষর akshar — Nepali PDF Converter & Bangla (Bijoy) Scratchpad"
+                            } else {
+                                "अक्षर akshar — Nepali PDF & Image Converter"
+                            }}
                         </h1>
                         <p style="margin: 0.35rem 0 0; color: var(--ink-muted); font-size: 0.9rem; line-height: 1.55;">
-                            {if api::IS_STATIC_WASM {
+                            {move || if script_mode.get() == akshar_transcode::ScriptMode::Bangla {
+                                "Pure-Rust Bijoy / SutonnyMJ → Unicode Bengali transcoding (preserving precomposed ড়/ঢ়/য়) with mixed English/Unicode detection and unmapped byte scanning in the Wasm Scratchpad, Python SDK, and TypeScript/Wasm SDK. PDF layout extraction, Romanized IME, grammar linting, and BS↔AD date resolution remain Nepali-first."
+                            } else if api::IS_STATIC_WASM {
                                 "Convert legacy non-Unicode Nepali TTF PDFs (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan) and archival JPG/PNG scans into searchable, editable Unicode Devanagari — with auto-crop & stamp muting, layout-preserving PDF exports, Romanized Highlight-and-Edit, Vim shortcuts, and fuzzy search. Everything runs 100% locally in your browser via WebAssembly + IndexedDB; your files never leave your device."
                             } else {
                                 "Pure-Rust Nepali PDF and image converter (Preeti, Kantipur, Fontasy Himali, Sagarmatha, Kanchan TTF PDFs & archival JPG/PNG scans → Unicode Devanagari) with auto-crop, layout-preserving PDF export, FTS5 + fuzzy search, inline editing & BS↔AD date resolution."
@@ -453,6 +462,18 @@ pub fn DashboardPage(
                     <span class="perf-chip"><span aria-hidden="true">"📄 "</span><strong>"0.57 ms/p"</strong>" Hayro render · 7.5× PDF export"</span>
                     <span class="perf-chip"><span aria-hidden="true">"🔒 "</span><strong>"100% Local"</strong>" Zero uploads · IndexedDB"</span>
                 </div>
+                <Show when=move || script_mode.get() == akshar_transcode::ScriptMode::Bangla>
+                    <div
+                        class="row script-mode-banner"
+                        data-testid="dashboard-bangla-banner"
+                    >
+                        <span>
+                            <strong>"Bangla (Bijoy / SutonnyMJ) Mode:"</strong>
+                            " live conversion & unmapped byte debugging are ready in the Scratchpad (PDF library parsing, Romanized IME, grammar linting, and BS↔AD dates remain Nepali-only)."
+                        </span>
+                        <A href=api::app_route("/scratchpad") attr:class="btn btn-sm btn-primary">"Open Bijoy Scratchpad →"</A>
+                    </div>
+                </Show>
             </div>
 
             // Instant Library Find Bar (Exact / Regex / Opt-in Fuzzy Nepali & Romanized)

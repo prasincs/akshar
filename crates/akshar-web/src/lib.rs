@@ -56,6 +56,125 @@ pub struct DemoTourSignal {
     pub step: RwSignal<usize>,
 }
 
+/// Reactive context wrapper sharing the selected [`akshar_transcode::ScriptMode`] across pages.
+#[derive(Clone, Copy)]
+pub struct ScriptModeSignal(pub RwSignal<akshar_transcode::ScriptMode>);
+
+fn parse_script_mode_param(raw: &str) -> Option<akshar_transcode::ScriptMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bn" | "bn-bd" | "bn-in" | "bangla" | "bengali" | "bijoy" => {
+            Some(akshar_transcode::ScriptMode::Bangla)
+        }
+        "ne" | "ne-np" | "ne-in" | "nepali" | "preeti" => {
+            Some(akshar_transcode::ScriptMode::Nepali)
+        }
+        _ => akshar_transcode::ScriptMode::from_label(raw),
+    }
+}
+
+fn script_mode_from_search(search: &str) -> Option<akshar_transcode::ScriptMode> {
+    let qs = search.strip_prefix('?').unwrap_or(search);
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && matches!(k.to_ascii_lowercase().as_str(), "script" | "mode" | "lang")
+            && let Some(mode) = parse_script_mode_param(v)
+        {
+            return Some(mode);
+        }
+    }
+    None
+}
+
+fn script_mode_from_locale(win: &web_sys::Window) -> Option<akshar_transcode::ScriptMode> {
+    let nav = win.navigator();
+    let langs = nav.languages();
+    for i in 0..langs.length() {
+        if let Some(tag) = langs.get(i).as_string() {
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower.starts_with("bn") {
+                return Some(akshar_transcode::ScriptMode::Bangla);
+            }
+            if lower.starts_with("ne") {
+                return Some(akshar_transcode::ScriptMode::Nepali);
+            }
+        }
+    }
+    if let Some(lang) = nav.language() {
+        let lower = lang.trim().to_ascii_lowercase();
+        if lower.starts_with("bn") {
+            return Some(akshar_transcode::ScriptMode::Bangla);
+        }
+        if lower.starts_with("ne") {
+            return Some(akshar_transcode::ScriptMode::Nepali);
+        }
+    }
+    None
+}
+
+fn load_script_mode() -> akshar_transcode::ScriptMode {
+    if let Some(win) = web_sys::window() {
+        // 1. Explicit URL query param (`?script=bangla` / `?mode=bn` / `?lang=bn`)
+        if let Ok(search) = win.location().search()
+            && let Some(mode) = script_mode_from_search(&search)
+        {
+            return mode;
+        }
+        // 2. Persisted user preference
+        if let Ok(Some(storage)) = win.local_storage()
+            && let Ok(Some(val)) = storage.get_item("akshar_script_mode")
+            && let Some(mode) = akshar_transcode::ScriptMode::from_label(&val)
+        {
+            return mode;
+        }
+        // 3. Browser locale auto-detection (`bn*` -> Bangla, `ne*` -> Nepali)
+        if let Some(mode) = script_mode_from_locale(&win) {
+            return mode;
+        }
+    }
+    akshar_transcode::ScriptMode::Nepali
+}
+
+fn update_url_script_mode(win: &web_sys::Window, mode: akshar_transcode::ScriptMode) {
+    let loc = win.location();
+    let Ok(pathname) = loc.pathname() else {
+        return;
+    };
+    let search = loc.search().unwrap_or_default();
+    let hash = loc.hash().unwrap_or_default();
+    let qs = search.strip_prefix('?').unwrap_or(&search);
+    let mut kept: Vec<&str> = qs
+        .split('&')
+        .filter(|p| {
+            !p.is_empty()
+                && !p
+                    .split_once('=')
+                    .is_some_and(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "script" | "mode" | "lang"))
+        })
+        .collect();
+    let param_owned;
+    if mode == akshar_transcode::ScriptMode::Bangla {
+        param_owned = "script=bangla".to_string();
+        kept.push(&param_owned);
+    }
+    let next_url = if kept.is_empty() {
+        format!("{pathname}{hash}")
+    } else {
+        format!("{pathname}?{}{hash}", kept.join("&"))
+    };
+    if let Ok(history) = win.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&next_url));
+    }
+}
+
+pub(crate) fn save_script_mode(mode: akshar_transcode::ScriptMode) {
+    if let Some(win) = web_sys::window() {
+        if let Ok(Some(storage)) = win.local_storage() {
+            let _ = storage.set_item("akshar_script_mode", mode.as_str());
+        }
+        update_url_script_mode(&win, mode);
+    }
+}
+
 fn detect_router_base() -> Cow<'static, str> {
     let base = api::app_base_path();
     if base.is_empty() {
@@ -87,11 +206,13 @@ pub fn App() -> impl IntoView {
     let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_demo = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
+    let script_mode = RwSignal::new(load_script_mode());
     provide_context(AdminTokenSignal(admin_token));
     provide_context(DemoTourSignal {
         open: show_demo,
         step: demo_step,
     });
+    provide_context(ScriptModeSignal(script_mode));
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
     let api_format = RwSignal::new(ApiFormat::OpenAiCompatible);
@@ -144,6 +265,7 @@ pub fn App() -> impl IntoView {
                 "build_git_sha": akshar_types::BUILD_GIT_SHA,
                 "server_version": cfg.version,
                 "settings_open": show_settings.get_untracked(),
+                "script_mode": script_mode.get_untracked().as_str(),
                 "toast": toast.get_untracked(),
             }))
         },
@@ -612,6 +734,25 @@ pub fn App() -> impl IntoView {
                 </nav>
 
                 <div class="topbar-spacer"></div>
+
+                <label for="global-script-mode" class="sr-only">"Script mode"</label>
+                <select
+                    id="global-script-mode"
+                    data-testid="global-script-mode"
+                    class="select topbar-select"
+                    aria-label="Script mode"
+                    title="Switch between Nepali (Devanagari / Preeti) and Bangla (Bengali / Bijoy)"
+                    prop:value=move || script_mode.get().as_str()
+                    on:change=move |ev| {
+                        if let Some(m) = akshar_transcode::ScriptMode::from_label(&api::event_target_value(&ev)) {
+                            script_mode.set(m);
+                            save_script_mode(m);
+                        }
+                    }
+                >
+                    <option value="nepali">"Nepali"</option>
+                    <option value="bangla">"Bangla (Bijoy)"</option>
+                </select>
 
                 <span
                     data-testid="app-mode-pill"

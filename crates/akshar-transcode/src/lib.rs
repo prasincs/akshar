@@ -1,10 +1,15 @@
 pub mod active_sampler;
+pub mod bijoy;
 pub mod char_bm25;
 pub mod fuzzy;
 pub mod grammar;
 pub mod reverse;
 pub mod romanized;
 pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
+pub use bijoy::{
+    ScriptMode, convert_bijoy_mixed, convert_bijoy_to_unicode, has_bengali_unicode,
+    looks_like_bijoy, scan_unmapped as scan_bijoy_unmapped, should_convert_as_bijoy,
+};
 pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
 };
@@ -1155,11 +1160,38 @@ pub fn resolve_font(
         };
     }
 
+    // Never route Bengali Unicode or known Bijoy/Bangla fonts into Tier-3 Nepali Preeti fallback.
+    if has_bengali_unicode(raw_text) {
+        return FontResolution {
+            font: LegacyFont::Unicode,
+            tier: FontResolutionTier::AlreadyUnicode,
+        };
+    }
+
     // Tier 1: Clean font-name match (Symbol/Wingdings checked before legacy/Latin fallback).
     let clean = strip_subset_prefix(raw_font_name);
     if detect_symbol_font(clean).is_some() {
         return FontResolution {
             font: LegacyFont::Latin,
+            tier: FontResolutionTier::PreservedLatin,
+        };
+    }
+    let compact_clean: String = clean
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact_clean.contains("sutonnymj")
+        || compact_clean.contains("sutonnyomj")
+        || compact_clean.contains("solaimanlipi")
+        || compact_clean.contains("kalpurush")
+        || compact_clean.contains("nikosh")
+        || compact_clean.contains("siyamrupali")
+        || compact_clean.contains("vrinda")
+        || compact_clean.contains("bijoy")
+    {
+        return FontResolution {
+            font: LegacyFont::Unknown,
             tier: FontResolutionTier::PreservedLatin,
         };
     }
