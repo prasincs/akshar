@@ -15,7 +15,9 @@ enum ScratchpadMode {
 
 #[component]
 pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
-    let script_mode = RwSignal::new(ScriptMode::Nepali);
+    let script_mode = use_context::<crate::ScriptModeSignal>()
+        .map(|s| s.0)
+        .unwrap_or_else(|| RwSignal::new(ScriptMode::Nepali));
     let mode = RwSignal::new(ScratchpadMode::Romanized);
     let romanized_input = RwSignal::new(
         "nepaal sarakaar — `Writ No. 079-WO-1024` — kaaryaalaya dartaa ra shartaharuu 2081/04/15."
@@ -79,6 +81,11 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         on:change=move |ev| {
                             if let Some(m) = ScriptMode::from_label(&api::event_target_value(&ev)) {
                                 script_mode.set(m);
+                                if let Some(win) = web_sys::window()
+                                    && let Ok(Some(storage)) = win.local_storage()
+                                {
+                                    let _ = storage.set_item("akshar_script_mode", m.as_str());
+                                }
                             }
                         }
                     >

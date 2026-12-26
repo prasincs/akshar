@@ -54,6 +54,11 @@ import {
   romanizedToDevanagari,
   checkNepaliGrammar,
   extractBsDates,
+  convertBijoy,
+  convertBijoyMixed,
+  looksLikeBijoy,
+  hasBengaliUnicode,
+  scanBijoyUnmapped,
 } from "@akshar/sdk/direct";
 
 await initAkshar(); // or pass Wasm bytes/URL in Node.js
@@ -65,6 +70,14 @@ console.log(transcodeMixed("g]kfn ;/sf/", "Preeti")); // explicit override
 console.log(romanizedToDevanagari("nepaal sarakaar 2081/04/15"));
 console.log(extractBsDates("२०८१/०४/१५"));
 console.log(checkNepaliGrammar("अाज अिधकार पनेर्", "editorial"));
+
+// Bangla (Bijoy / SutonnyMJ) -> Unicode Bengali (precomposed ড়/ঢ়/য় preserved)
+const bijoySample = "Avgvi †mvbvi evsjv — Kg©KZ©vi ch©šÍ Kvh©µg";
+console.log(looksLikeBijoy(bijoySample));
+console.log(convertBijoyMixed(bijoySample));
+console.log(convertBijoy(bijoySample));
+console.log(hasBengaliUnicode("বাংলা"));
+console.log(scanBijoyUnmapped(bijoySample));
 ```
 
 Rebuild the Wasm artifact from Rust:

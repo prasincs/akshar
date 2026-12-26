@@ -7,7 +7,7 @@
 </picture>
 
 <p>
-  <strong>100% Pure-Rust &amp; WebAssembly PDF and image converter for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) and archival JPG/PNG scans with layout fidelity.</strong>
+  <strong>100% Pure-Rust &amp; WebAssembly PDF and image converter for inspecting, transcoding, editing, searching, and re-exporting legacy Nepali TTF PDFs (<code>Preeti</code>, <code>Kantipur</code>, <code>Fontasy Himali TT</code>, <code>Sagarmatha</code>, <code>Kanchan</code>, <code>PCS NEPALI</code>) and archival JPG/PNG scans with layout fidelity — plus pure-Rust Bangla (<code>Bijoy</code> / <code>SutonnyMJ</code>) transcoding parity in Scratchpad, Python, and TypeScript/Wasm SDKs.</strong>
 </p>
 
 <p>
@@ -49,6 +49,7 @@
 - **Layout-Preserving PDF Re-Export:** Re-exports edited documents via `krilla` + `rustybuzz` HarfBuzz shaping as **Original-TTF Exact Layout PDF** (re-embedding recovered Preeti TTF glyphs word-by-word with seamless Noto fallback) or **Unicode TTF Layout PDF**.
 - **Pure-Rust SIMD Performance & Compact Wasm:** **57+ MB/s** Preeti→Unicode transcoding (**11.7×** faster via `memchr` SIMD), **~5 ms** fuzzy search over 8,000 blocks (**10–12×** faster), **0.57 ms/page** parallel 150-DPI PDF rendering, **7.5×** faster Original-TTF PDF export, and a **−70.5% smaller** Wasm bundle (`24.2 → 7.13 MiB` raw / `2.95 MiB` gzip) compiled with **276 WebAssembly `v128` SIMD functions** (`+simd128` + `wasm-opt -Oz`).
 - **Differential & Property-Based Verification:** Validated against **5,000+ Python `npttf2utf` oracle cases**, **`PyMuPDF` span/crop oracles**, **`proptest` structural invariant fuzzing**, **CI benchmark regression checks**, and **headless Chrome CDP + WebMCP E2E tests**.
+- **Nepali + Bangla (`Bijoy` / `SutonnyMJ`) Script Mode:** Global `Script Mode` selector switches between Nepali (`Devanagari / Preeti`) and Bangla (`Bengali / Bijoy / SutonnyMJ`, MIT-attributed to `JehadurRE/Bijoy2Unicode`), with precomposed `ড়`/`ঢ়`/`য়` preservation and unmapped byte scanning in the Wasm Scratchpad, Python SDK, and TypeScript/Wasm SDK. See [`docs/script-modes.md`](docs/script-modes.md) for the full parity matrix and companion [`bangla-tokenizer-bench`](https://github.com/prasincs/bangla-tokenizer-bench).
 
 ---
 

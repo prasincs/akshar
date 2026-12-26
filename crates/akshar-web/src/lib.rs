@@ -56,6 +56,29 @@ pub struct DemoTourSignal {
     pub step: RwSignal<usize>,
 }
 
+/// Reactive context wrapper sharing the selected [`akshar_transcode::ScriptMode`] across pages.
+#[derive(Clone, Copy)]
+pub struct ScriptModeSignal(pub RwSignal<akshar_transcode::ScriptMode>);
+
+fn load_script_mode() -> akshar_transcode::ScriptMode {
+    if let Some(win) = web_sys::window()
+        && let Ok(Some(storage)) = win.local_storage()
+        && let Ok(Some(val)) = storage.get_item("akshar_script_mode")
+        && let Some(mode) = akshar_transcode::ScriptMode::from_label(&val)
+    {
+        return mode;
+    }
+    akshar_transcode::ScriptMode::Nepali
+}
+
+fn save_script_mode(mode: akshar_transcode::ScriptMode) {
+    if let Some(win) = web_sys::window()
+        && let Ok(Some(storage)) = win.local_storage()
+    {
+        let _ = storage.set_item("akshar_script_mode", mode.as_str());
+    }
+}
+
 fn detect_router_base() -> Cow<'static, str> {
     let base = api::app_base_path();
     if base.is_empty() {
@@ -87,11 +110,13 @@ pub fn App() -> impl IntoView {
     let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_demo = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
+    let script_mode = RwSignal::new(load_script_mode());
     provide_context(AdminTokenSignal(admin_token));
     provide_context(DemoTourSignal {
         open: show_demo,
         step: demo_step,
     });
+    provide_context(ScriptModeSignal(script_mode));
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
     let api_format = RwSignal::new(ApiFormat::OpenAiCompatible);
@@ -144,6 +169,7 @@ pub fn App() -> impl IntoView {
                 "build_git_sha": akshar_types::BUILD_GIT_SHA,
                 "server_version": cfg.version,
                 "settings_open": show_settings.get_untracked(),
+                "script_mode": script_mode.get_untracked().as_str(),
                 "toast": toast.get_untracked(),
             }))
         },
@@ -612,6 +638,26 @@ pub fn App() -> impl IntoView {
                 </nav>
 
                 <div class="topbar-spacer"></div>
+
+                <label for="global-script-mode" class="sr-only">"Script mode"</label>
+                <select
+                    id="global-script-mode"
+                    data-testid="global-script-mode"
+                    class="select"
+                    aria-label="Script mode"
+                    title="Switch between Nepali (Devanagari / Preeti) and Bangla (Bengali / Bijoy)"
+                    style="width: auto; padding: 0.22rem 0.5rem; font-size: 0.78rem; font-weight: 600;"
+                    prop:value=move || script_mode.get().as_str()
+                    on:change=move |ev| {
+                        if let Some(m) = akshar_transcode::ScriptMode::from_label(&api::event_target_value(&ev)) {
+                            script_mode.set(m);
+                            save_script_mode(m);
+                        }
+                    }
+                >
+                    <option value="nepali">"Nepali"</option>
+                    <option value="bangla">"Bangla (Bijoy)"</option>
+                </select>
 
                 <span
                     data-testid="app-mode-pill"

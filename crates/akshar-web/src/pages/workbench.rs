@@ -243,6 +243,9 @@ pub fn WorkbenchPage(
     let params = use_params_map();
     let query = use_query_map();
     let doc_id = move || params.read().get("id").unwrap_or_default();
+    let script_mode = use_context::<crate::ScriptModeSignal>()
+        .map(|s| s.0)
+        .unwrap_or_else(|| RwSignal::new(akshar_transcode::ScriptMode::Nepali));
 
     let detail = RwSignal::new(Option::<DocumentDetail>::None);
     let loading = RwSignal::new(true);
@@ -3145,6 +3148,19 @@ pub fn WorkbenchPage(
                                     </Show>
 
                                     // Grammar & Orthotactics Filter Bar (client-side Wasm, legal-doc safe)
+                                    <Show when=move || script_mode.get() == akshar_transcode::ScriptMode::Bangla>
+                                        <div
+                                            class="row"
+                                            data-testid="workbench-bangla-banner"
+                                            style="gap: 0.45rem; justify-content: space-between; flex-wrap: wrap; margin-bottom: 0.55rem; padding: 0.4rem 0.6rem; border-radius: 0.45rem; border: 1px solid var(--border); font-size: 0.78rem;"
+                                        >
+                                            <span>
+                                                <strong>"Bangla (Bijoy) mode:"</strong>
+                                                " Workbench IME, grammar check & BS↔AD dates are Nepali-only. Use Scratchpad for live Bijoy conversion."
+                                            </span>
+                                            <A href=api::app_route("/scratchpad") attr:class="btn btn-sm">"Open Scratchpad →"</A>
+                                        </div>
+                                    </Show>
                                     <div
                                         class="row"
                                         data-testid="grammar-filter-bar"
