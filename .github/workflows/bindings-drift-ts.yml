@@ -64,3 +64,16 @@ jobs:
 
       - name: Clippy check akshar-wasm (wasm32)
         run: cargo clippy --manifest-path crates/akshar-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Verify bindings/ts/wasm exports cover every #[wasm_bindgen] js_name
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          src = pathlib.Path("crates/akshar-wasm/src/lib.rs").read_text()
+          dts = pathlib.Path("bindings/ts/wasm/akshar_wasm.d.ts").read_text()
+          exports = re.findall(r"#\[wasm_bindgen\(js_name\s*=\s*(\w+)\)\]", src)
+          missing = [name for name in exports if f"export function {name}(" not in dts]
+          assert exports, "No #[wasm_bindgen(js_name = ...)] exports found"
+          assert not missing, f"Stale bindings/ts/wasm: missing {missing}"
+          print(f"Verified {len(exports)} wasm-bindgen exports in akshar_wasm.d.ts")
+          PY

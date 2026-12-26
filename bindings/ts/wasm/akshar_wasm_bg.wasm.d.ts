@@ -11,6 +11,7 @@ export const lintUnicodeConfidenceJson: (a: number, b: number) => [number, numbe
 export const looksLikeBijoy: (a: number, b: number) => number;
 export const romanizedToDevanagari: (a: number, b: number) => [number, number];
 export const scanBijoyUnmappedJson: (a: number, b: number) => [number, number, number, number];
+export const shouldConvert: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const transcode: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const transcodeMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const unicodeToPreeti: (a: number, b: number) => [number, number];

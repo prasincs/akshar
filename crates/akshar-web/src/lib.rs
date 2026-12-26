@@ -111,27 +111,47 @@ fn script_mode_from_locale(win: &web_sys::Window) -> Option<akshar_transcode::Sc
     None
 }
 
-fn load_script_mode() -> akshar_transcode::ScriptMode {
+/// Explicit provenance for how the active [`akshar_transcode::ScriptMode`] was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptModeSource {
+    UrlParam,
+    Storage,
+    Locale,
+    Default,
+}
+
+impl ScriptModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UrlParam => "url_param",
+            Self::Storage => "local_storage",
+            Self::Locale => "browser_locale",
+            Self::Default => "default",
+        }
+    }
+}
+
+fn resolve_script_mode() -> (akshar_transcode::ScriptMode, ScriptModeSource) {
     if let Some(win) = web_sys::window() {
         // 1. Explicit URL query param (`?script=bangla` / `?mode=bn` / `?lang=bn`)
         if let Ok(search) = win.location().search()
             && let Some(mode) = script_mode_from_search(&search)
         {
-            return mode;
+            return (mode, ScriptModeSource::UrlParam);
         }
         // 2. Persisted user preference
         if let Ok(Some(storage)) = win.local_storage()
             && let Ok(Some(val)) = storage.get_item("akshar_script_mode")
             && let Some(mode) = akshar_transcode::ScriptMode::from_label(&val)
         {
-            return mode;
+            return (mode, ScriptModeSource::Storage);
         }
         // 3. Browser locale auto-detection (`bn*` -> Bangla, `ne*` -> Nepali)
         if let Some(mode) = script_mode_from_locale(&win) {
-            return mode;
+            return (mode, ScriptModeSource::Locale);
         }
     }
-    akshar_transcode::ScriptMode::Nepali
+    (akshar_transcode::ScriptMode::Nepali, ScriptModeSource::Default)
 }
 
 fn update_url_script_mode(win: &web_sys::Window, mode: akshar_transcode::ScriptMode) {
@@ -206,7 +226,18 @@ pub fn App() -> impl IntoView {
     let prev_focus_shortcuts = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let prev_focus_demo = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
     let admin_token = RwSignal::new(api::get_admin_token());
-    let script_mode = RwSignal::new(load_script_mode());
+    let (initial_script_mode, initial_script_source) = resolve_script_mode();
+    let script_mode = RwSignal::new(initial_script_mode);
+    let script_mode_source = RwSignal::new(initial_script_source);
+    let _storage_sync = window_event_listener(ev::storage, move |ev: web_sys::StorageEvent| {
+        if ev.key().as_deref() == Some("akshar_script_mode")
+            && let Some(raw) = ev.new_value()
+            && let Some(mode) = akshar_transcode::ScriptMode::from_label(&raw)
+        {
+            script_mode.set(mode);
+            script_mode_source.set(ScriptModeSource::Storage);
+        }
+    });
     provide_context(AdminTokenSignal(admin_token));
     provide_context(DemoTourSignal {
         open: show_demo,
@@ -248,7 +279,7 @@ pub fn App() -> impl IntoView {
     webmcp::init_bridge();
     webmcp::register_sync_tool(
         "akshar_get_app_state",
-        "Inspect current akshar UI route, build/server version metadata, server config, settings modal visibility, and toast state.",
+        "Inspect current akshar UI route, build/server version metadata, server config, settings modal visibility, script mode provenance, and toast state.",
         json!({ "type": "object", "properties": {} }),
         move |_| {
             let cfg = app_config.get_untracked();
@@ -266,8 +297,28 @@ pub fn App() -> impl IntoView {
                 "server_version": cfg.version,
                 "settings_open": show_settings.get_untracked(),
                 "script_mode": script_mode.get_untracked().as_str(),
+                "script_mode_source": script_mode_source.get_untracked().as_str(),
                 "toast": toast.get_untracked(),
             }))
+        },
+    );
+    webmcp::register_sync_tool(
+        "akshar_set_script_mode",
+        "Switch the global script mode between 'nepali' (Devanagari / Preeti) and 'bangla' (Bengali / Bijoy).",
+        json!({
+            "type": "object",
+            "properties": { "mode": { "type": "string", "enum": ["nepali", "bangla"] } },
+            "required": ["mode"]
+        }),
+        move |args| {
+            let raw = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(m) = akshar_transcode::ScriptMode::from_label(raw) else {
+                return Err(format!("Unknown script mode: {raw}"));
+            };
+            script_mode.set(m);
+            script_mode_source.set(ScriptModeSource::Storage);
+            save_script_mode(m);
+            Ok(json!({ "script_mode": m.as_str() }))
         },
     );
     webmcp::register_sync_tool(

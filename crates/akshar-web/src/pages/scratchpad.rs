@@ -13,6 +13,24 @@ enum ScratchpadMode {
     Legacy,
 }
 
+/// Explicit tagged state replacing the implicit `ScriptMode × ScratchpadMode` product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveScratchpadInput {
+    NepaliRomanized,
+    NepaliLegacy,
+    BanglaBijoy,
+}
+
+impl ActiveScratchpadInput {
+    fn from_state(script: ScriptMode, mode: ScratchpadMode) -> Self {
+        match (script, mode) {
+            (ScriptMode::Bangla, _) => Self::BanglaBijoy,
+            (ScriptMode::Nepali, ScratchpadMode::Romanized) => Self::NepaliRomanized,
+            (ScriptMode::Nepali, ScratchpadMode::Legacy) => Self::NepaliLegacy,
+        }
+    }
+}
+
 #[component]
 pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
     let script_mode = use_context::<crate::ScriptModeSignal>()
@@ -33,18 +51,20 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
     let selected_font = RwSignal::new("Preeti".to_string());
     let preserve_english = RwSignal::new(true);
 
-    let unicode_output = Memo::new(move |_| match script_mode.get() {
-        ScriptMode::Bangla => {
-            let input = bijoy_input.get();
-            if preserve_english.get() {
-                convert_bijoy_mixed(&input)
-            } else {
-                convert_bijoy_to_unicode(&input)
+    let unicode_output = Memo::new(move |_| {
+        match ActiveScratchpadInput::from_state(script_mode.get(), mode.get()) {
+            ActiveScratchpadInput::BanglaBijoy => {
+                let input = bijoy_input.get();
+                if preserve_english.get() {
+                    convert_bijoy_mixed(&input)
+                } else {
+                    convert_bijoy_to_unicode(&input)
+                }
             }
-        }
-        ScriptMode::Nepali => match mode.get() {
-            ScratchpadMode::Romanized => romanized_to_devanagari(&romanized_input.get()),
-            ScratchpadMode::Legacy => {
+            ActiveScratchpadInput::NepaliRomanized => {
+                romanized_to_devanagari(&romanized_input.get())
+            }
+            ActiveScratchpadInput::NepaliLegacy => {
                 let input = raw_input.get();
                 let font = LegacyFont::from_label(&selected_font.get()).unwrap_or(LegacyFont::Preeti);
                 if preserve_english.get() {
@@ -53,7 +73,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                     transcode(&input, font)
                 }
             }
-        },
+        }
     });
 
     let confidence = Memo::new(move |_| lint_unicode_confidence(&unicode_output.get()));

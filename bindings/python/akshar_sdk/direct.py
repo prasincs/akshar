@@ -115,6 +115,20 @@ def scan_bijoy_unmapped(text: str) -> dict[str, int]:
     return cast(dict[str, int], json.loads(raw))
 
 
+def should_convert(
+    text: str, script: str = "nepali", font_hint: bool | None = None
+) -> bool:
+    """Decide whether `text` should be transcoded for the given `script` mode.
+
+    Supported `script` values include `"nepali"` (default) and `"bangla"` (aliases:
+    `"ne"`, `"preeti"`, `"bn"`, `"bengali"`, `"bijoy"`). When `font_hint` is `None`,
+    heuristic detection checks script-specific legacy byte markers.
+    """
+    return cast(
+        bool, _load_native().should_convert(text, script, font_hint)
+    )
+
+
 def lint_unicode_confidence(text: str) -> models.ConfidenceReport:
     raw = cast(str, _load_native().lint_unicode_confidence_json(text))
     return cast(models.ConfidenceReport, json.loads(raw))
