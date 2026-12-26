@@ -457,7 +457,8 @@ pub fn DashboardPage(
                 </div>
                 <div class="hero-perf-strip" data-testid="hero-perf-strip">
                     <span class="perf-chip"><span aria-hidden="true">"⚡ "</span><strong>"57 MB/s"</strong>" Preeti → Unicode (11.7× SIMD)"</span>
-                    <span class="perf-chip"><span aria-hidden="true">"🚀 "</span><strong>"Wasm SIMD128"</strong>" 276 v128 funcs · −70% bundle"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"🇧🇩 "</span><strong>"~49 MB/s"</strong>" Bijoy → Unicode (3.36× mixed)"</span>
+                    <span class="perf-chip"><span aria-hidden="true">"🚀 "</span><strong>"Wasm SIMD128"</strong>" 4.72 MiB gzip"</span>
                     <span class="perf-chip"><span aria-hidden="true">"🔍 "</span><strong>"~5 ms"</strong>" Fuzzy search (8k blocks)"</span>
                     <span class="perf-chip"><span aria-hidden="true">"📄 "</span><strong>"0.57 ms/p"</strong>" Hayro render · 7.5× PDF export"</span>
                     <span class="perf-chip"><span aria-hidden="true">"🔒 "</span><strong>"100% Local"</strong>" Zero uploads · IndexedDB"</span>
