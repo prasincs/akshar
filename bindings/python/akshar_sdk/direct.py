@@ -91,6 +91,30 @@ def romanized_to_devanagari(text: str) -> str:
     return cast(str, _load_native().romanized_to_devanagari(text))
 
 
+def convert_bijoy(text: str) -> str:
+    """Convert legacy Bijoy / SutonnyMJ ASCII Bangla text to Unicode Bengali."""
+    return cast(str, _load_native().convert_bijoy(text))
+
+
+def convert_bijoy_mixed(text: str) -> str:
+    """Convert Bijoy / SutonnyMJ text while skipping plain English or Unicode Bengali."""
+    return cast(str, _load_native().convert_bijoy_mixed(text))
+
+
+def looks_like_bijoy(text: str) -> bool:
+    return cast(bool, _load_native().looks_like_bijoy(text))
+
+
+def has_bengali_unicode(text: str) -> bool:
+    return cast(bool, _load_native().has_bengali_unicode(text))
+
+
+def scan_bijoy_unmapped(text: str) -> dict[str, int]:
+    """Return counts of suspicious unmapped Bijoy bytes remaining after conversion."""
+    raw = cast(str, _load_native().scan_bijoy_unmapped_json(text))
+    return cast(dict[str, int], json.loads(raw))
+
+
 def lint_unicode_confidence(text: str) -> models.ConfidenceReport:
     raw = cast(str, _load_native().lint_unicode_confidence_json(text))
     return cast(models.ConfidenceReport, json.loads(raw))

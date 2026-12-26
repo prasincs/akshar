@@ -6,8 +6,13 @@
 
 use akshar_transcode::{
     GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
-    lint_unicode_confidence as rs_lint_unicode_confidence, resolve_font as rs_resolve_font,
-    romanized_to_devanagari as rs_romanized_to_devanagari, transcode as rs_transcode,
+    convert_bijoy_mixed as rs_convert_bijoy_mixed,
+    convert_bijoy_to_unicode as rs_convert_bijoy_to_unicode,
+    has_bengali_unicode as rs_has_bengali_unicode,
+    lint_unicode_confidence as rs_lint_unicode_confidence,
+    looks_like_bijoy as rs_looks_like_bijoy, resolve_font as rs_resolve_font,
+    romanized_to_devanagari as rs_romanized_to_devanagari,
+    scan_bijoy_unmapped as rs_scan_bijoy_unmapped, transcode as rs_transcode,
     transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
@@ -83,4 +88,33 @@ pub fn check_nepali_grammar_json(text: &str, mode: Option<String>) -> Result<Str
 pub fn extract_bs_dates_json(text: &str) -> Result<String, JsValue> {
     serde_json::to_string(&rs_extract_bs_dates(text))
         .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = convertBijoy)]
+pub fn convert_bijoy(text: &str) -> String {
+    rs_convert_bijoy_to_unicode(text)
+}
+
+#[wasm_bindgen(js_name = convertBijoyMixed)]
+pub fn convert_bijoy_mixed(text: &str) -> String {
+    rs_convert_bijoy_mixed(text)
+}
+
+#[wasm_bindgen(js_name = looksLikeBijoy)]
+pub fn looks_like_bijoy(text: &str) -> bool {
+    rs_looks_like_bijoy(text)
+}
+
+#[wasm_bindgen(js_name = hasBengaliUnicode)]
+pub fn has_bengali_unicode(text: &str) -> bool {
+    rs_has_bengali_unicode(text)
+}
+
+#[wasm_bindgen(js_name = scanBijoyUnmappedJson)]
+pub fn scan_bijoy_unmapped_json(text: &str) -> Result<String, JsValue> {
+    let map: std::collections::BTreeMap<String, usize> = rs_scan_bijoy_unmapped(text)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    serde_json::to_string(&map).map_err(|e| JsValue::from_str(&e.to_string()))
 }

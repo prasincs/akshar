@@ -1,7 +1,8 @@
 use crate::api;
 use akshar_transcode::{
-    GrammarMode, GrammarSeverity, check_nepali_grammar, lint_unicode_confidence,
-    romanized_to_devanagari, transcode, transcode_mixed,
+    GrammarMode, GrammarSeverity, ScriptMode, check_nepali_grammar, convert_bijoy_mixed,
+    convert_bijoy_to_unicode, lint_unicode_confidence, romanized_to_devanagari,
+    scan_bijoy_unmapped, transcode, transcode_mixed,
 };
 use akshar_types::LegacyFont;
 use leptos::prelude::*;
@@ -14,6 +15,7 @@ enum ScratchpadMode {
 
 #[component]
 pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
+    let script_mode = RwSignal::new(ScriptMode::Nepali);
     let mode = RwSignal::new(ScratchpadMode::Romanized);
     let romanized_input = RwSignal::new(
         "nepaal sarakaar — `Writ No. 079-WO-1024` — kaaryaalaya dartaa ra shartaharuu 2081/04/15."
@@ -23,11 +25,22 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
         "g]kfn ;/sf/ — Writ No. 079-WO-1024 — pTk|]if0fo'St k/dfb]z / /lhi6«]zg zt{x¿ sfof{Gjog"
             .to_string(),
     );
+    let bijoy_input = RwSignal::new(
+        "Avgvi †mvbvi evsjv — Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i we¯ÍvwiZ".to_string(),
+    );
     let selected_font = RwSignal::new("Preeti".to_string());
     let preserve_english = RwSignal::new(true);
 
-    let unicode_output = Memo::new(move |_| {
-        match mode.get() {
+    let unicode_output = Memo::new(move |_| match script_mode.get() {
+        ScriptMode::Bangla => {
+            let input = bijoy_input.get();
+            if preserve_english.get() {
+                convert_bijoy_mixed(&input)
+            } else {
+                convert_bijoy_to_unicode(&input)
+            }
+        }
+        ScriptMode::Nepali => match mode.get() {
             ScratchpadMode::Romanized => romanized_to_devanagari(&romanized_input.get()),
             ScratchpadMode::Legacy => {
                 let input = raw_input.get();
@@ -38,12 +51,13 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                     transcode(&input, font)
                 }
             }
-        }
+        },
     });
 
     let confidence = Memo::new(move |_| lint_unicode_confidence(&unicode_output.get()));
     let grammar_mode = RwSignal::new(GrammarMode::Editorial);
     let grammar_report = Memo::new(move |_| check_nepali_grammar(&unicode_output.get(), grammar_mode.get()));
+    let bijoy_unmapped = Memo::new(move |_| scan_bijoy_unmapped(&unicode_output.get()));
 
     view! {
         <div class="container">
@@ -51,9 +65,28 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                 <div>
                     <h1 style="margin: 0; font-size: 1.45rem;">"Live Wasm Scratchpad & Byte Debugger"</h1>
                     <p style="margin: 0.2rem 0 0; color: var(--ink-muted); font-size: 0.9rem;">
-                        "100% offline client-side WebAssembly Romanized Nepali keyboard & Legacy TTF (Preeti/Kantipur) converter."
+                        "100% offline client-side WebAssembly converter for Nepali (Romanized / Preeti / Kantipur) & Bangla (Bijoy / SutonnyMJ)."
                     </p>
                 </div>
+                <div class="row" style="gap: 0.65rem;">
+                    <label for="scratchpad-script-mode" style="font-size: 0.85rem; font-weight: 700;">"Script Mode:"</label>
+                    <select
+                        id="scratchpad-script-mode"
+                        data-testid="scratchpad-script-mode"
+                        class="select"
+                        style="width: auto;"
+                        prop:value=move || script_mode.get().as_str()
+                        on:change=move |ev| {
+                            if let Some(m) = ScriptMode::from_label(&api::event_target_value(&ev)) {
+                                script_mode.set(m);
+                            }
+                        }
+                    >
+                        <option value="nepali">{ScriptMode::Nepali.label()}</option>
+                        <option value="bangla">{ScriptMode::Bangla.label()}</option>
+                    </select>
+                </div>
+                <Show when=move || script_mode.get() == ScriptMode::Nepali>
                 <div class="segmented" role="group" aria-label="Scratchpad conversion mode">
                     <button
                         type="button"
@@ -72,11 +105,26 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         "Legacy TTF (Preeti / Kantipur)"
                     </button>
                 </div>
+                </Show>
             </div>
 
             <div class="card" style="margin-bottom: 1rem;">
                 <div class="row" style="margin-bottom: 0.85rem;">
-                    <Show when=move || mode.get() == ScratchpadMode::Legacy>
+                    <Show when=move || script_mode.get() == ScriptMode::Bangla>
+                        <span style="font-weight: 700;">"Font: Bijoy / SutonnyMJ"</span>
+                        <label class="row" style="cursor: pointer; font-size: 0.88rem;">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || preserve_english.get()
+                                on:change=move |_| preserve_english.update(|v| *v = !*v)
+                            />
+                            "Skip plain English / Unicode Bangla"
+                        </label>
+                        <span style="font-size: 0.8rem; color: var(--ink-muted);">
+                            "MIT-attributed to JehadurRE/Bijoy2Unicode"
+                        </span>
+                    </Show>
+                    <Show when=move || script_mode.get() == ScriptMode::Nepali && mode.get() == ScratchpadMode::Legacy>
                         <label for="scratchpad-legacy-font" style="font-weight: 700;">"Legacy Font:"</label>
                         <select
                             id="scratchpad-legacy-font"
@@ -99,7 +147,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             "Preserve inline English spans"
                         </label>
                     </Show>
-                    <Show when=move || mode.get() == ScratchpadMode::Romanized>
+                    <Show when=move || script_mode.get() == ScriptMode::Nepali && mode.get() == ScratchpadMode::Romanized>
                         <span style="font-size: 0.84rem; color: var(--ink-muted);">
                             "Type phonetically (nepaal → नेपाल, kaaryaalaya → कार्यालय, swiikRti → स्वीकृति) or wrap English in `backticks`."
                         </span>
@@ -121,42 +169,62 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                 <div class="grid-2">
                     <div>
                         <label for="scratchpad-input" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
-                            {move || if mode.get() == ScratchpadMode::Romanized {
+                            {move || if script_mode.get() == ScriptMode::Bangla {
+                                "Raw Bijoy / SutonnyMJ Input:"
+                            } else if mode.get() == ScratchpadMode::Romanized {
                                 "Romanized Nepali Input (or paste Unicode):"
                             } else {
                                 "Raw Legacy TTF Input (supports PUA U+F0xx):"
                             }}
                         </label>
                         <Show
-                            when=move || mode.get() == ScratchpadMode::Romanized
+                            when=move || script_mode.get() == ScriptMode::Bangla
                             fallback=move || view! {
-                                <textarea
-                                    id="scratchpad-input"
-                                    class="textarea mono"
-                                    style="min-height: 150px;"
-                                    prop:value=move || raw_input.get()
-                                    on:input=move |ev| raw_input.set(api::event_target_value(&ev))
-                                />
+                                <Show
+                                    when=move || mode.get() == ScratchpadMode::Romanized
+                                    fallback=move || view! {
+                                        <textarea
+                                            id="scratchpad-input"
+                                            class="textarea mono"
+                                            style="min-height: 150px;"
+                                            prop:value=move || raw_input.get()
+                                            on:input=move |ev| raw_input.set(api::event_target_value(&ev))
+                                        />
+                                    }
+                                >
+                                    <textarea
+                                        id="scratchpad-input"
+                                        class="textarea"
+                                        data-testid="scratchpad-romanized-input"
+                                        style="min-height: 150px;"
+                                        prop:value=move || romanized_input.get()
+                                        on:input=move |ev| romanized_input.set(api::event_target_value(&ev))
+                                    />
+                                </Show>
                             }
                         >
                             <textarea
                                 id="scratchpad-input"
-                                class="textarea"
-                                data-testid="scratchpad-romanized-input"
+                                class="textarea mono"
+                                data-testid="scratchpad-bijoy-input"
                                 style="min-height: 150px;"
-                                prop:value=move || romanized_input.get()
-                                on:input=move |ev| romanized_input.set(api::event_target_value(&ev))
+                                prop:value=move || bijoy_input.get()
+                                on:input=move |ev| bijoy_input.set(api::event_target_value(&ev))
                             />
                         </Show>
                     </div>
                     <div>
                         <label for="scratchpad-output" style="display: block; font-size: 0.82rem; font-weight: 700; margin-bottom: 0.35rem;">
-                            "Unicode Devanagari Output (HarfBuzz Shaped):"
+                            {move || if script_mode.get() == ScriptMode::Bangla {
+                                "Unicode Bengali Output (precomposed ড়/ঢ়/য় preserved):"
+                            } else {
+                                "Unicode Devanagari Output (HarfBuzz Shaped):"
+                            }}
                         </label>
                         <textarea
                             id="scratchpad-output"
                             class="textarea dev-text"
-                            lang="ne"
+                            lang=move || if script_mode.get() == ScriptMode::Bangla { "bn" } else { "ne" }
                             data-testid="scratchpad-unicode-output"
                             style="min-height: 150px;"
                             readonly
@@ -172,6 +240,23 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                     let out = unicode_output.get();
                     let chars: Vec<char> = out.chars().take(64).collect();
                     view! {
+                        <Show when=move || script_mode.get() == ScriptMode::Bangla>
+                            <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
+                                <strong>"Unmapped Bijoy Scanner:"</strong>
+                                {move || {
+                                    let um = bijoy_unmapped.get();
+                                    if um.is_empty() {
+                                        view! { <span class="badge badge-gold" data-testid="scratchpad-bijoy-clean">"Clean — 0 unmapped bytes"</span> }.into_any()
+                                    } else {
+                                        um.into_iter().map(|(ch, count)| view! {
+                                            <span class="badge badge-warn">{format!("U+{:04X} ({ch}) ×{count}", ch as u32)}</span>
+                                        }).collect_view().into_any()
+                                    }
+                                }}
+                            </div>
+                        </Show>
+
+                        <Show when=move || script_mode.get() == ScriptMode::Nepali>
                         <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
                             <strong>"Confidence Linter:"</strong>
                             <span class=if rep.needs_review { "badge badge-warn" } else { "badge badge-gold" }>
@@ -180,8 +265,8 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                             {if rep.issues.is_empty() {
                                 view! { <span style="color: var(--emerald); font-size: 0.85rem;">"No Devanagari structural defects detected."</span> }.into_any()
                             } else {
-                                rep.issues.into_iter().map(|i| view! {
-                                    <span class="badge badge-red">{i.message}</span>
+                                rep.issues.iter().map(|i| view! {
+                                    <span class="badge badge-red">{i.message.clone()}</span>
                                 }).collect_view().into_any()
                             }}
                         </div>
@@ -227,6 +312,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                 }
                             }}
                         </div>
+                        </Show>
 
                         <h2 style="margin: 0 0 0.4rem; font-size: 0.88rem; font-weight: 700;">
                             "UTF-8 Scalar & Byte Inspector (first 64 scalars):"

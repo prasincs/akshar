@@ -1,10 +1,15 @@
 pub mod active_sampler;
+pub mod bijoy;
 pub mod char_bm25;
 pub mod fuzzy;
 pub mod grammar;
 pub mod reverse;
 pub mod romanized;
 pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
+pub use bijoy::{
+    ScriptMode, convert_bijoy_mixed, convert_bijoy_to_unicode, has_bengali_unicode,
+    looks_like_bijoy, scan_unmapped as scan_bijoy_unmapped, should_convert_as_bijoy,
+};
 pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
 };

@@ -44,3 +44,8 @@ export function romanizedToDevanagari(text: string): string;
 export function lintUnicodeConfidence(text: string): ConfidenceReport;
 export function checkNepaliGrammar(text: string, mode?: GrammarMode): GrammarReport;
 export function extractBsDates(text: string): BsDateMention[];
+export function convertBijoy(text: string): string;
+export function convertBijoyMixed(text: string): string;
+export function looksLikeBijoy(text: string): boolean;
+export function hasBengaliUnicode(text: string): boolean;
+export function scanBijoyUnmapped(text: string): Record<string, number>;

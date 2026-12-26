@@ -85,3 +85,31 @@ export function checkNepaliGrammar(text, mode = "editorial") {
 export function extractBsDates(text) {
   return JSON.parse(wasm.extractBsDatesJson(text));
 }
+
+/** @param {string} text */
+export function convertBijoy(text) {
+  return wasm.convertBijoy(text);
+}
+
+/** @param {string} text */
+export function convertBijoyMixed(text) {
+  return wasm.convertBijoyMixed(text);
+}
+
+/** @param {string} text */
+export function looksLikeBijoy(text) {
+  return wasm.looksLikeBijoy(text);
+}
+
+/** @param {string} text */
+export function hasBengaliUnicode(text) {
+  return wasm.hasBengaliUnicode(text);
+}
+
+/**
+ * @param {string} text
+ * @returns {Record<string, number>}
+ */
+export function scanBijoyUnmapped(text) {
+  return JSON.parse(wasm.scanBijoyUnmappedJson(text));
+}

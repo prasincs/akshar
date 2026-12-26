@@ -13,3 +13,7 @@
 ## 3. Distance-Based Release Tooling & Release Notes Generator (`scripts/auto-version.sh`, `.github/workflows/release.yml`, `crates/akshar-release-notes/`)
 - Source: Adapted from `anchorageoss/visualsign-parser` (`scripts/auto-version.sh`, `.github/workflows/release.yml`, and `src/tools/release-notes/`).
 - License: Apache License 2.0 (see `LICENSE-APACHE`).
+
+## 4. `JehadurRE/Bijoy2Unicode` (`crates/akshar-transcode/src/bijoy.rs`)
+- Source: `https://github.com/JehadurRE/Bijoy2Unicode` (Bijoy / SutonnyMJ → Bengali Unicode mapping tables, linear-time reph/kar reorder algorithm, detection helpers, and test vectors).
+- Attribution: Copyright (c) 2026 Md. Jehadur Rahman Emran (MIT License).
