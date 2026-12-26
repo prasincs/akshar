@@ -118,7 +118,7 @@ export function scanBijoyUnmapped(text) {
  * Decide whether `text` should be transcoded for the given `script` mode (`"nepali"` | `"bangla"`).
  * When `fontHint` is omitted/null, detection checks script-specific legacy markers.
  * @param {string} text
- * @param {string} [script="nepali"]
+ * @param {"nepali" | "bangla"} [script="nepali"]
  * @param {boolean | null | undefined} [fontHint]
  * @returns {boolean}
  */

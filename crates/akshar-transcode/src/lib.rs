@@ -1,18 +1,25 @@
 pub mod active_sampler;
 pub mod bijoy;
 pub mod char_bm25;
+pub mod codec;
 pub mod fuzzy;
 pub mod grammar;
 pub mod reverse;
 pub mod romanized;
 pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
 pub use bijoy::{
-    ScriptMode, convert_bijoy_mixed, convert_bijoy_to_unicode, has_bengali_unicode,
-    looks_like_bijoy, scan_unmapped as scan_bijoy_unmapped, should_convert_as,
-    should_convert_as_bijoy,
+    convert_bijoy_mixed, convert_bijoy_to_unicode, has_bengali_unicode, looks_like_bijoy,
+    scan_unmapped as scan_bijoy_unmapped,
 };
+#[allow(deprecated)]
+pub use bijoy::should_convert_as_bijoy;
 pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
+};
+pub use codec::{
+    BanglaCodec, BanglaFont, BanglaScript, GrammarLinter, IssueSummary, LegacyText, NepaliCodec,
+    NepaliScript, PhoneticIme, ReversibleCodec, ScriptCodec, ScriptMode, ScriptTag, UnicodeText,
+    should_convert, should_convert_as,
 };
 pub use fuzzy::{
     CompiledFuzzyQuery, CompiledSearchQuery, FuzzyMatch, FuzzyMatchKind, SearchOptions,
@@ -2945,7 +2952,8 @@ fn is_english_bracket_token(tok: &str) -> bool {
 /// Determine whether an unknown-font span is likely legacy Preeti-encoded Nepali
 /// versus regular English/numeric text.
 pub fn looks_like_legacy_preeti(text: &str) -> bool {
-    let trimmed = text.trim();
+    let normalized = normalize_pua_cow(text);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() || contains_devanagari(trimmed) {
         return false;
     }

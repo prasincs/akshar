@@ -51,7 +51,7 @@ pub fn DashboardPage(
     let share_trigger = use_context::<RwSignal<Option<(u64, share_state::PdfShareTarget)>>>();
     let demo_signal = use_context::<crate::DemoTourSignal>();
     let script_mode = use_context::<crate::ScriptModeSignal>()
-        .map(|s| s.0)
+        .map(|s| s.mode)
         .unwrap_or_else(|| RwSignal::new(akshar_transcode::ScriptMode::Nepali));
     let navigate = use_navigate();
 

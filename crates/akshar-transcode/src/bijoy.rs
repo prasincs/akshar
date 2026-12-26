@@ -255,8 +255,6 @@ const CONVERSION_MAP: &[(&str, &str)] = &[
     ("\u{00FF}", "ক্ষ"),
 ];
 
-const PRO_CONVERSION_MAP: &[(&str, &str)] = &[("্্", "্")];
-
 const POST_CONVERSION_MAP: &[(&str, &str)] = &[
     ("০ঃ", "০:"),
     ("১ঃ", "১:"),
@@ -443,10 +441,11 @@ fn rearrange(input: &str) -> String {
         i += 1;
     }
 
-    // Pro-conversion cleanup (`্্` -> `্`)
-    let pro: String = chars.iter().collect();
-    let pro = apply_map(&pro, PRO_CONVERSION_MAP);
-    let mut chars: Vec<char> = pro.chars().collect();
+    let pro_dedup = {
+        chars.dedup_by(|a, b| *a == HALANT && *b == HALANT);
+        chars
+    };
+    let mut chars = pro_dedup;
 
     // Pass 2: conjunct reph, kar/halant ordering, pre-kar -> post-kar, and ে+া/ে+ৗ merge.
     // Uses a separate `deleted` mask so literal `U+0000` NUL characters are never corrupted.
@@ -567,37 +566,7 @@ fn rearrange(input: &str) -> String {
         .collect()
 }
 
-/// High-level script mode selector shared across Web UI and Rust `akshar-transcode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScriptMode {
-    #[default]
-    Nepali,
-    Bangla,
-}
-
-impl ScriptMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Nepali => "nepali",
-            Self::Bangla => "bangla",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Nepali => "Nepali (Devanagari / Preeti)",
-            Self::Bangla => "Bangla (Bengali / Bijoy)",
-        }
-    }
-
-    pub fn from_label(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "nepali" | "ne" | "devanagari" | "preeti" => Some(Self::Nepali),
-            "bangla" | "bn" | "bengali" | "bijoy" | "sutonnymj" => Some(Self::Bangla),
-            _ => None,
-        }
-    }
-}
+pub use crate::codec::{ScriptMode, should_convert_as};
 
 #[inline]
 fn is_bijoy_extended_char(ch: char) -> bool {
@@ -623,11 +592,11 @@ fn is_english_like_bijoy_token(token: &str) -> bool {
     if token.is_empty() || token.chars().any(is_bijoy_extended_char) {
         return false;
     }
-    let lower = token.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("www.")
-        || lower.contains('@')
+    let bytes = token.as_bytes();
+    if (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"www."))
+        || bytes.contains(&b'@')
     {
         return true;
     }
@@ -636,44 +605,55 @@ fn is_english_like_bijoy_token(token: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-' || c == '/') {
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-' | b'/'))
+    {
         return true;
     }
     // Mixed alphanumeric IDs/dockets (e.g. "2026/BD", "WO-1024", "v0.82")
-    let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
-    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
     if has_digit && has_alpha {
         return true;
     }
-    // Common short English prose tokens / labels that should stay English in mixed lines
-    matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "order"
-            | "no"
-            | "writ"
-            | "case"
-            | "act"
-            | "section"
-            | "article"
-            | "page"
-            | "date"
-            | "ref"
-            | "id"
-            | "pdf"
-            | "url"
-            | "and"
-            | "the"
-            | "for"
-            | "from"
-            | "with"
-            | "this"
-            | "that"
-            | "is"
-            | "are"
-            | "was"
-            | "not"
-            | "test"
-    )
+    // Zero-alloc stack fold for short common English prose tokens / labels
+    let tb = trimmed.as_bytes();
+    if tb.len() <= 8 {
+        let mut buf = [0u8; 8];
+        for (i, &b) in tb.iter().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        return matches!(
+            &buf[..tb.len()],
+            b"order"
+                | b"no"
+                | b"writ"
+                | b"case"
+                | b"act"
+                | b"section"
+                | b"article"
+                | b"page"
+                | b"date"
+                | b"ref"
+                | b"id"
+                | b"pdf"
+                | b"url"
+                | b"and"
+                | b"the"
+                | b"for"
+                | b"from"
+                | b"with"
+                | b"this"
+                | b"that"
+                | b"is"
+                | b"are"
+                | b"was"
+                | b"not"
+                | b"test"
+        );
+    }
+    false
 }
 
 /// Explicit classification for tokens in [`convert_bijoy_mixed`].
@@ -779,37 +759,32 @@ pub fn scan_unmapped(unicode_text: &str) -> BTreeMap<char, usize> {
     out
 }
 
+/// SIMD-accelerated check for any Bengali Unicode codepoint (`U+0980..=U+09FF`).
+/// In valid UTF-8, `U+0980..=U+09FF` corresponds to 3-byte sequences `0xE0 (0xA6|0xA7) 0x80..=0xBF`.
 #[inline]
 pub fn has_bengali_unicode(text: &str) -> bool {
-    text.chars().any(|c| ('\u{0980}'..='\u{09FF}').contains(&c))
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(offset) = memchr::memchr(0xE0, &bytes[i..]) {
+        let pos = i + offset;
+        if pos + 1 < bytes.len() && matches!(bytes[pos + 1], 0xA6 | 0xA7) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
+/// Zero-allocation heuristic check for extended Bijoy bytes or Windows PDF PUA (`U+F020..=U+F0FF`).
 #[inline]
 pub fn looks_like_bijoy(text: &str) -> bool {
-    let normalized = crate::normalize_pua_cow(text);
-    normalized.chars().any(is_bijoy_extended_char)
-}
-
-/// Parameterized conversion check across supported [`ScriptMode`]s.
-///
-/// When `font_hint` is `Some(flag)`, it takes precedence unconditionally.
-/// Otherwise, falls back to script-specific legacy byte heuristics and returns
-/// `false` if the text already contains Unicode characters in that script.
-pub fn should_convert_as(mode: ScriptMode, text: &str, font_hint: Option<bool>) -> bool {
-    if text.is_empty() {
+    if text.is_ascii() {
         return false;
     }
-    if let Some(hint) = font_hint {
-        return hint;
-    }
-    match mode {
-        ScriptMode::Bangla => !has_bengali_unicode(text) && looks_like_bijoy(text),
-        ScriptMode::Nepali => {
-            !crate::contains_devanagari(text) && crate::looks_like_legacy_preeti(text)
-        }
-    }
+    text.chars().any(is_bijoy_extended_char)
 }
 
+#[deprecated(note = "Use should_convert(&BanglaCodec, ...) or should_convert_as(ScriptMode::Bangla, ...)")]
 pub fn should_convert_as_bijoy(text: &str, font_is_bijoy: Option<bool>) -> bool {
     should_convert_as(ScriptMode::Bangla, text, font_is_bijoy)
 }
@@ -863,11 +838,11 @@ mod tests {
         assert!(has_bengali_unicode("আমার"));
         assert!(!looks_like_bijoy("Hello"));
         assert!(looks_like_bijoy("Avgvi †mvbvi"));
-        assert!(!should_convert_as_bijoy("Hello world", None));
-        assert!(should_convert_as_bijoy("Avgvi †mvbvi evsjv", None));
-        assert!(!should_convert_as_bijoy("আমার বাংলা", None));
-        assert!(should_convert_as_bijoy("Hello", Some(true)));
-        assert!(!should_convert_as_bijoy("Avgvi", Some(false)));
+        assert!(!should_convert_as(ScriptMode::Bangla, "Hello world", None));
+        assert!(should_convert_as(ScriptMode::Bangla, "Avgvi †mvbvi evsjv", None));
+        assert!(!should_convert_as(ScriptMode::Bangla, "আমার বাংলা", None));
+        assert!(should_convert_as(ScriptMode::Bangla, "Hello", Some(true)));
+        assert!(!should_convert_as(ScriptMode::Bangla, "Avgvi", Some(false)));
 
         let unmapped = scan_unmapped("partial ÿ test ÿ ‡");
         assert_eq!(unmapped.get(&'ÿ'), Some(&2));
