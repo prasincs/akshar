@@ -71,13 +71,14 @@ console.log(romanizedToDevanagari("nepaal sarakaar 2081/04/15"));
 console.log(extractBsDates("२०८१/०४/१५"));
 console.log(checkNepaliGrammar("अाज अिधकार पनेर्", "editorial"));
 
-// Bangla (Bijoy / SutonnyMJ) -> Unicode Bengali (precomposed ড়/ঢ়/য় preserved)
-const bijoySample = "Avgvi †mvbvi evsjv — Kg©KZ©vi ch©šÍ Kvh©µg";
+// Bangla (Bijoy / SutonnyMJ) -> Unicode Bengali (precomposed U+09DC/U+09DD/U+09DF preserved)
+const bijoySample = "Order No. 2026/BD: Avgvi †mvbvi evsjv \u00d1 Kg©KZ©vi ch©šÍ Kvh©µg";
 console.log(looksLikeBijoy(bijoySample));
-console.log(convertBijoyMixed(bijoySample));
-console.log(convertBijoy(bijoySample));
-console.log(hasBengaliUnicode("বাংলা"));
-console.log(scanBijoyUnmapped(bijoySample));
+const converted = convertBijoyMixed(bijoySample);
+console.log(converted);
+console.log(convertBijoy("Avgvi evsjv"));      // pure-ASCII Bijoy (explicit)
+console.log(hasBengaliUnicode(converted));
+console.log(scanBijoyUnmapped(converted));     // {} when clean
 ```
 
 Rebuild the Wasm artifact from Rust:

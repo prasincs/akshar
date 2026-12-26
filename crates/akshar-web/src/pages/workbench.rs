@@ -3150,9 +3150,9 @@ pub fn WorkbenchPage(
                                     // Grammar & Orthotactics Filter Bar (client-side Wasm, legal-doc safe)
                                     <Show when=move || script_mode.get() == akshar_transcode::ScriptMode::Bangla>
                                         <div
-                                            class="row"
+                                            class="row script-mode-banner"
                                             data-testid="workbench-bangla-banner"
-                                            style="gap: 0.45rem; justify-content: space-between; flex-wrap: wrap; margin-bottom: 0.55rem; padding: 0.4rem 0.6rem; border-radius: 0.45rem; border: 1px solid var(--border); font-size: 0.78rem;"
+                                            style="margin-top: 0; margin-bottom: 0.55rem; padding: 0.4rem 0.6rem; font-size: 0.78rem;"
                                         >
                                             <span>
                                                 <strong>"Bangla (Bijoy) mode:"</strong>

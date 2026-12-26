@@ -24,8 +24,7 @@ const PRE_CONVERSION_MAP: &[(&str, &str)] = &[
     ("\u{00AD}\u{00AD}", "\u{00AD}"),
     ("y&", "y"),
     ("\u{201E}&", "\u{201E}"),
-    ("\u{2021}u", "u\u{2021}"),
-    ("wu", "uw"),
+    ("\\\\", "॥"),
     (" ,", ","),
     (" |", "|"),
     ("\\ ", ""),
@@ -275,6 +274,10 @@ const POST_CONVERSION_MAP: &[(&str, &str)] = &[
     ("[ঃ", "[:"),
     ("  ", " "),
     ("অা", "আ"),
+    ("েঁা", "োঁ"),
+    ("েঁৗ", "ৌঁ"),
+    ("ো", "ো"),
+    ("ৌ", "ৌ"),
     ("্\u{200C}্\u{200C}", "্\u{200C}"),
 ];
 
@@ -343,9 +346,6 @@ fn is_bangla_banjonborno(c: char) -> bool {
             | '\u{09DD}'
             | '\u{09DF}'
             | 'ৎ'
-            | 'ং'
-            | 'ঃ'
-            | 'ঁ'
     )
 }
 
@@ -356,7 +356,7 @@ fn is_bangla_nukta(c: char) -> bool {
 
 #[inline]
 fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+    c.is_whitespace()
 }
 
 /// Collapse `([^র]্)্+` -> `$1` (keeps double halant after a reph `©¨`).
@@ -441,6 +441,7 @@ fn rearrange(input: &str) -> String {
         if i > 0
             && i + 1 < chars.len()
             && chars[i] == HALANT
+            && is_bangla_banjonborno(chars[i + 1])
             && (is_bangla_kar(chars[i - 1]) || is_bangla_nukta(chars[i - 1]))
         {
             chars[i - 1..i + 2].rotate_right(2);
@@ -461,26 +462,49 @@ fn rearrange(input: &str) -> String {
         if i + 1 < chars.len() && is_bangla_pre_kar(chars[i]) && !is_space(chars[i + 1]) {
             let mut j = 1usize;
             while i + j + 1 < chars.len() && is_bangla_banjonborno(chars[i + j]) {
-                if chars[i + j + 1] == HALANT {
+                if chars[i + j + 1] == HALANT
+                    && i + j + 2 < chars.len()
+                    && is_bangla_banjonborno(chars[i + j + 2])
+                {
                     j += 2;
                 } else {
                     break;
                 }
             }
             let mut placed = chars[i];
-            let mut merge = false;
-            if chars[i] == 'ে' && i + j + 1 < chars.len() && chars[i + j + 1] == 'া' {
-                placed = 'ো';
-                merge = true;
-            } else if chars[i] == 'ে' && i + j + 1 < chars.len() && chars[i + j + 1] == 'ৗ' {
-                placed = 'ৌ';
-                merge = true;
+            let mut merge_idx: Option<usize> = None;
+            let mut chandra_after = false;
+            if chars[i] == 'ে' && i + j + 1 < chars.len() {
+                let next1 = chars[i + j + 1];
+                if next1 == 'া' {
+                    placed = 'ো';
+                    merge_idx = Some(i + j + 1);
+                } else if next1 == 'ৗ' {
+                    placed = 'ৌ';
+                    merge_idx = Some(i + j + 1);
+                } else if next1 == 'ঁ' && i + j + 2 < chars.len() {
+                    let next2 = chars[i + j + 2];
+                    if next2 == 'া' {
+                        placed = 'ো';
+                        merge_idx = Some(i + j + 2);
+                        chandra_after = true;
+                    } else if next2 == 'ৗ' {
+                        placed = 'ৌ';
+                        merge_idx = Some(i + j + 2);
+                        chandra_after = true;
+                    }
+                }
             }
             let end = (i + j + 1).min(chars.len());
             chars[i..end].rotate_left(1);
             chars[end - 1] = placed;
-            if merge {
-                chars.remove(i + j + 1);
+            if let Some(rm) = merge_idx {
+                if chandra_after {
+                    chars[i + j + 1] = 'ঁ';
+                    chars[rm] = '\0';
+                } else {
+                    chars[rm] = '\0';
+                }
             }
             i += j;
         }
@@ -493,10 +517,10 @@ fn rearrange(input: &str) -> String {
         i += 1;
     }
 
-    chars.into_iter().collect()
+    chars.into_iter().filter(|&c| c != '\0').collect()
 }
 
-/// High-level script mode selector shared across CLI, Web UI, Python, and Wasm bindings.
+/// High-level script mode selector shared across Web UI and Rust `akshar-transcode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScriptMode {
     #[default]
@@ -528,27 +552,148 @@ impl ScriptMode {
     }
 }
 
+#[inline]
+fn is_bijoy_extended_char(ch: char) -> bool {
+    let code = ch as u32;
+    if code == 0x00A0 {
+        return false;
+    }
+    // Exclude ordinary standalone typographic punctuation that routinely appears in English/Unicode text
+    if matches!(
+        ch,
+        '\u{2013}' | '\u{2014}' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{2022}' | '\u{2026}' | '\u{00B0}'
+    ) {
+        return false;
+    }
+    (0x0080..=0x024F).contains(&code)
+        || (0x2010..=0x203A).contains(&code)
+        || matches!(code, 0x02C6 | 0x02DC | 0x2122 | 0x20AC)
+        || (0xF020..=0xF0FF).contains(&code)
+}
+
+#[inline]
+fn is_english_like_bijoy_token(token: &str) -> bool {
+    if token.is_empty() || token.chars().any(is_bijoy_extended_char) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.contains('@')
+    {
+        return true;
+    }
+    // Pure ASCII digits/punctuation (e.g. "2026/BD:", "079-WO-1024", "—")
+    let trimmed = token.trim_matches(|c: char| c.is_ascii_punctuation());
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-' || c == '/') {
+        return true;
+    }
+    // Mixed alphanumeric IDs/dockets (e.g. "2026/BD", "WO-1024", "v0.82")
+    let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    if has_digit && has_alpha {
+        return true;
+    }
+    // Common short English prose tokens / labels that should stay English in mixed lines
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "order"
+            | "no"
+            | "writ"
+            | "case"
+            | "act"
+            | "section"
+            | "article"
+            | "page"
+            | "date"
+            | "ref"
+            | "id"
+            | "pdf"
+            | "url"
+            | "and"
+            | "the"
+            | "for"
+            | "from"
+            | "with"
+            | "this"
+            | "that"
+            | "is"
+            | "are"
+            | "was"
+            | "not"
+            | "test"
+    )
+}
+
 /// Convert a string of Bijoy / SutonnyMJ ASCII text to Unicode Bengali.
+/// Normalizes Windows PDF Symbol-CMap PUA (`U+F020..=U+F0FF`) before mapping.
 pub fn convert_bijoy_to_unicode(src: &str) -> String {
     if src.is_empty() {
         return String::new();
     }
-    let out = apply_map(src, PRE_CONVERSION_MAP);
+    let normalized = crate::normalize_pua_cow(src);
+    let out = apply_map(&normalized, PRE_CONVERSION_MAP);
     let out = apply_map(&out, CONVERSION_MAP);
     let out = rearrange(&out);
     apply_map(&out, POST_CONVERSION_MAP)
 }
 
-/// Convert mixed Bijoy / SutonnyMJ text while leaving plain ASCII English spans intact
-/// when the input already mixes Bengali/Bijoy runs with ASCII words.
+/// Convert mixed Bijoy / SutonnyMJ text token-by-token while preserving:
+/// - existing Unicode Bengali tokens (`U+0980..=U+09FF`)
+/// - plain English prose/URL/docket tokens
+/// - pure typographic English lines containing smart quotes/dashes.
+///
+/// Note: pure-ASCII Bijoy with zero extended markers (e.g. `"Avgvi evsjv"`) requires
+/// `convert_bijoy_to_unicode` directly because ASCII alone is ambiguous with English.
 pub fn convert_bijoy_mixed(src: &str) -> String {
-    if src.is_empty() || has_bengali_unicode(src) {
+    if src.is_empty() {
+        return String::new();
+    }
+    let normalized = crate::normalize_pua_cow(src);
+    let line_has_bijoy = normalized.chars().any(is_bijoy_extended_char);
+    if !line_has_bijoy {
         return src.to_owned();
     }
-    if !looks_like_bijoy(src) {
-        return src.to_owned();
+
+    let mut out = String::with_capacity(normalized.len());
+    let mut chars = normalized.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            let mut end = start + ch.len_utf8();
+            chars.next();
+            while let Some(&(i, c)) = chars.peek() {
+                if c.is_whitespace() {
+                    end = i + c.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&normalized[start..end]);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        chars.next();
+        while let Some(&(i, c)) = chars.peek() {
+            if !c.is_whitespace() {
+                end = i + c.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let tok = &normalized[start..end];
+        if has_bengali_unicode(tok) || is_english_like_bijoy_token(tok) {
+            out.push_str(tok);
+        } else {
+            out.push_str(&convert_bijoy_to_unicode(tok));
+        }
     }
-    convert_bijoy_to_unicode(src)
+    out
 }
 
 #[inline]
@@ -563,7 +708,7 @@ pub fn is_suspicious_leftover(ch: char) -> bool {
     if matches!(code, 0x0964 | 0x0965) {
         return false;
     }
-    (0x0080..=0x024F).contains(&code) || (0x2010..=0x203A).contains(&code)
+    is_bijoy_extended_char(ch)
 }
 
 pub fn scan_unmapped(unicode_text: &str) -> BTreeMap<char, usize> {
@@ -583,10 +728,8 @@ pub fn has_bengali_unicode(text: &str) -> bool {
 
 #[inline]
 pub fn looks_like_bijoy(text: &str) -> bool {
-    text.chars().any(|c| {
-        let code = c as u32;
-        (0x0080..=0x024F).contains(&code) || (0x2010..=0x203A).contains(&code)
-    })
+    let normalized = crate::normalize_pua_cow(text);
+    normalized.chars().any(is_bijoy_extended_char)
 }
 
 pub fn should_convert_as_bijoy(text: &str, font_is_bijoy: Option<bool>) -> bool {
@@ -664,9 +807,51 @@ mod tests {
     }
 
     #[test]
+    fn mixed_conversion_and_edge_cases() {
+        // Inline English citations & URLs preserved while Bijoy runs convert
+        let mixed = "Order No. 2026/BD: Avgvi †mvbvi evsjv";
+        assert_eq!(
+            convert_bijoy_mixed(mixed),
+            "Order No. 2026/BD: আমার সোনার বাংলা"
+        );
+        // Pure smart-quoted English must NOT become Bengali mojibake
+        let english = "It\u{2019}s a test \u{2014} 2026";
+        assert_eq!(convert_bijoy_mixed(english), english);
+        // Mixed Unicode Bengali + Bijoy converts only the Bijoy tokens
+        assert_eq!(
+            convert_bijoy_mixed("বাংলা: Avgvi †mvbvi evsjv"),
+            "বাংলা: আমার সোনার বাংলা"
+        );
+        // Double-danda mapping is reachable (not stripped by single `\`)
+        assert_eq!(convert_bijoy_to_unicode("\\\\"), "॥");
+        // Two-part kar merges across chandrabindu
+        let chandra = convert_bijoy_to_unicode("†cuŠQv‡bv");
+        assert!(
+            !chandra.contains("\u{09C7}\u{09D7}"),
+            "expected merged ৌ in {chandra:?}"
+        );
+        // Pre-kar must NOT jump across whitespace after a dangling halant
+        let dangling = convert_bijoy_to_unicode("†\u{00AF} evsjv");
+        assert!(
+            dangling.ends_with("বাংলা"),
+            "pre-kar jumped across space: {dangling:?}"
+        );
+        // Windows PDF Symbol-CMap PUA normalized cleanly
+        assert_eq!(convert_bijoy_to_unicode("\u{F041}\u{F076}\u{F067}\u{F076}\u{F069}"), "আমার");
+        // Precomposed nukta letters preserved without U+09BC combining nukta
+        let yya = convert_bijoy_to_unicode("wek¦we`¨vjq");
+        assert!(yya.contains('\u{09DF}') && !yya.contains('\u{09BC}'));
+        // Extended Bijoy markers detected, ordinary punctuation ignored
+        assert!(looks_like_bijoy("\u{02C6}`wbK"));
+        assert!(looks_like_bijoy("D\u{2122}NvUb"));
+        assert!(scan_unmapped("আমার বাংলা — “পাঠ্য” °").is_empty());
+        assert_eq!(scan_unmapped("partial \u{02C6} \u{2122}").len(), 2);
+    }
+
+    #[test]
     fn reph_rearrangement_stays_fast_on_208k_chars() {
-        let phrase = "Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i ";
-        let expected_phrase = "কর্মকর্তার পর্যন্ত কার্যক্রম সর্বস্তরে ";
+        let phrase = "Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i †mvbvi †KŠkj ";
+        let expected_phrase = "কর্মকর্তার পর্যন্ত কার্যক্রম সর্বস্তরে সোনার কৌশল ";
         let repeats = 208_000usize.div_ceil(phrase.len());
         let input = phrase.repeat(repeats);
         let expected = expected_phrase.repeat(repeats);

@@ -414,7 +414,7 @@ pub fn DashboardPage(
                     <div style="flex: 1; min-width: 260px;">
                         <h1 style="margin: 0; font-size: 1.4rem;">
                             {move || if script_mode.get() == akshar_transcode::ScriptMode::Bangla {
-                                "অক্ষর akshar — Bangla (Bijoy) & Nepali PDF Converter"
+                                "অক্ষর akshar — Nepali PDF Converter & Bangla (Bijoy) Scratchpad"
                             } else {
                                 "अक्षर akshar — Nepali PDF & Image Converter"
                             }}
@@ -464,9 +464,8 @@ pub fn DashboardPage(
                 </div>
                 <Show when=move || script_mode.get() == akshar_transcode::ScriptMode::Bangla>
                     <div
-                        class="row"
+                        class="row script-mode-banner"
                         data-testid="dashboard-bangla-banner"
-                        style="margin-top: 0.75rem; padding: 0.6rem 0.75rem; border-radius: 0.5rem; background: var(--surface-alt, rgba(16,185,129,0.08)); border: 1px solid var(--border); justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; font-size: 0.85rem;"
                     >
                         <span>
                             <strong>"Bangla (Bijoy / SutonnyMJ) Mode:"</strong>

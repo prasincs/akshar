@@ -2,10 +2,15 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const checkNepaliGrammarJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const convertBijoy: (a: number, b: number) => [number, number];
+export const convertBijoyMixed: (a: number, b: number) => [number, number];
 export const detectFontJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const extractBsDatesJson: (a: number, b: number) => [number, number, number, number];
+export const hasBengaliUnicode: (a: number, b: number) => number;
 export const lintUnicodeConfidenceJson: (a: number, b: number) => [number, number, number, number];
+export const looksLikeBijoy: (a: number, b: number) => number;
 export const romanizedToDevanagari: (a: number, b: number) => [number, number];
+export const scanBijoyUnmappedJson: (a: number, b: number) => [number, number, number, number];
 export const transcode: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const transcodeMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const unicodeToPreeti: (a: number, b: number) => [number, number];

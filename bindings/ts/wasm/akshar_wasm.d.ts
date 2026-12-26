@@ -3,13 +3,23 @@
 
 export function checkNepaliGrammarJson(text: string, mode?: string | null): string;
 
+export function convertBijoy(text: string): string;
+
+export function convertBijoyMixed(text: string): string;
+
 export function detectFontJson(text: string, font_name?: string | null): string;
 
 export function extractBsDatesJson(text: string): string;
 
+export function hasBengaliUnicode(text: string): boolean;
+
 export function lintUnicodeConfidenceJson(text: string): string;
 
+export function looksLikeBijoy(text: string): boolean;
+
 export function romanizedToDevanagari(text: string): string;
+
+export function scanBijoyUnmappedJson(text: string): string;
 
 export function transcode(text: string, font?: string | null): string;
 
@@ -24,10 +34,15 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly checkNepaliGrammarJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly convertBijoy: (a: number, b: number) => [number, number];
+    readonly convertBijoyMixed: (a: number, b: number) => [number, number];
     readonly detectFontJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly extractBsDatesJson: (a: number, b: number) => [number, number, number, number];
+    readonly hasBengaliUnicode: (a: number, b: number) => number;
     readonly lintUnicodeConfidenceJson: (a: number, b: number) => [number, number, number, number];
+    readonly looksLikeBijoy: (a: number, b: number) => number;
     readonly romanizedToDevanagari: (a: number, b: number) => [number, number];
+    readonly scanBijoyUnmappedJson: (a: number, b: number) => [number, number, number, number];
     readonly transcode: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly transcodeMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly unicodeToPreeti: (a: number, b: number) => [number, number];

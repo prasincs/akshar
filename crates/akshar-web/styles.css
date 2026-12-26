@@ -277,6 +277,30 @@ a {
   color: #fff;
 }
 
+.topbar-select {
+  width: auto;
+  padding: 0.22rem 0.5rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.script-mode-banner {
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--emerald-soft, rgba(16, 185, 129, 0.08));
+  border: 1px solid var(--border);
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+
+.dev-text:lang(bn) {
+  font-family: "Noto Sans Bengali", "Kohinoor Bangla", "Bangla Sangam MN", "Nirmala UI", "NotoSans", sans-serif;
+}
+
 .btn-sm {
   padding: 0.28rem 0.6rem;
   font-size: 0.78rem;
@@ -2374,6 +2398,12 @@ html[data-focus-mode] .scroll-reader-page-head {
 
   /* >= 16px prevents iOS Safari forced page zoom on input focus */
   .input, .select, .textarea {
+    font-size: 16px;
+  }
+
+  .topbar-select {
+    max-width: 78px;
+    padding: 0.18rem 0.25rem;
     font-size: 16px;
   }
 

@@ -15,5 +15,5 @@
 - License: Apache License 2.0 (see `LICENSE-APACHE`).
 
 ## 4. `JehadurRE/Bijoy2Unicode` (`crates/akshar-transcode/src/bijoy.rs`)
-- Source: `https://github.com/JehadurRE/Bijoy2Unicode` (Bijoy / SutonnyMJ → Bengali Unicode mapping tables, linear-time reph/kar reorder algorithm, detection helpers, and test vectors).
-- Attribution: Copyright (c) 2026 Md. Jehadur Rahman Emran (MIT License).
+- Source: `https://github.com/JehadurRE/Bijoy2Unicode` (Bijoy / SutonnyMJ → Bengali Unicode mapping tables, reph/kar reorder algorithm, detection helpers, and test vectors).
+- Attribution: Copyright (c) 2026 Md. Jehadur Rahman Emran (MIT License; see `LICENSE-MIT`).

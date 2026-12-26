@@ -28,7 +28,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
             .to_string(),
     );
     let bijoy_input = RwSignal::new(
-        "Avgvi †mvbvi evsjv — Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i we¯ÍvwiZ".to_string(),
+        "Avgvi †mvbvi evsjv \u{00D1} Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i we¯ÍvwiZ".to_string(),
     );
     let selected_font = RwSignal::new("Preeti".to_string());
     let preserve_english = RwSignal::new(true);
@@ -81,11 +81,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         on:change=move |ev| {
                             if let Some(m) = ScriptMode::from_label(&api::event_target_value(&ev)) {
                                 script_mode.set(m);
-                                if let Some(win) = web_sys::window()
-                                    && let Ok(Some(storage)) = win.local_storage()
-                                {
-                                    let _ = storage.set_item("akshar_script_mode", m.as_str());
-                                }
+                                crate::save_script_mode(m);
                             }
                         }
                     >
@@ -243,7 +239,6 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
 
             <div class="card">
                 {move || {
-                    let rep = confidence.get();
                     let out = unicode_output.get();
                     let chars: Vec<char> = out.chars().take(64).collect();
                     view! {
@@ -264,19 +259,24 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         </Show>
 
                         <Show when=move || script_mode.get() == ScriptMode::Nepali>
-                        <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
-                            <strong>"Confidence Linter:"</strong>
-                            <span class=if rep.needs_review { "badge badge-warn" } else { "badge badge-gold" }>
-                                {format!("{:.0}%", rep.score * 100.0)}
-                            </span>
-                            {if rep.issues.is_empty() {
-                                view! { <span style="color: var(--emerald); font-size: 0.85rem;">"No Devanagari structural defects detected."</span> }.into_any()
-                            } else {
-                                rep.issues.iter().map(|i| view! {
-                                    <span class="badge badge-red">{i.message.clone()}</span>
-                                }).collect_view().into_any()
-                            }}
-                        </div>
+                        {move || {
+                            let rep = confidence.get();
+                            view! {
+                                <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
+                                    <strong>"Confidence Linter:"</strong>
+                                    <span class=if rep.needs_review { "badge badge-warn" } else { "badge badge-gold" }>
+                                        {format!("{:.0}%", rep.score * 100.0)}
+                                    </span>
+                                    {if rep.issues.is_empty() {
+                                        view! { <span style="color: var(--emerald); font-size: 0.85rem;">"No Devanagari structural defects detected."</span> }.into_any()
+                                    } else {
+                                        rep.issues.iter().map(|i| view! {
+                                            <span class="badge badge-red">{i.message.clone()}</span>
+                                        }).collect_view().into_any()
+                                    }}
+                                </div>
+                            }
+                        }}
 
                         <div class="row" role="status" aria-live="polite" style="margin-bottom: 0.75rem;">
                             <strong>"Grammar Check:"</strong>
@@ -331,7 +331,11 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                                 let hex_bytes: String = bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
                                 view! {
                                     <div style="border: 1px solid var(--border); border-radius: 6px; padding: 0.25rem 0.45rem; background: var(--surface-muted); text-align: center;">
-                                        <div class="dev-text" lang="ne" style="font-size: 1rem;">{ch.to_string()}</div>
+                                        <div
+                                            class="dev-text"
+                                            lang=move || if script_mode.get() == ScriptMode::Bangla { "bn" } else { "ne" }
+                                            style="font-size: 1rem;"
+                                        >{ch.to_string()}</div>
                                         <div class="mono" style="font-size: 0.7rem; color: var(--ink-muted);">{format!("U+{:04X}", ch as u32)}</div>
                                         <div class="mono" style="font-size: 0.65rem; color: var(--ink-muted);">{hex_bytes}</div>
                                     </div>

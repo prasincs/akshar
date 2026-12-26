@@ -1160,11 +1160,38 @@ pub fn resolve_font(
         };
     }
 
+    // Never route Bengali Unicode or known Bijoy/Bangla fonts into Tier-3 Nepali Preeti fallback.
+    if has_bengali_unicode(raw_text) {
+        return FontResolution {
+            font: LegacyFont::Unicode,
+            tier: FontResolutionTier::AlreadyUnicode,
+        };
+    }
+
     // Tier 1: Clean font-name match (Symbol/Wingdings checked before legacy/Latin fallback).
     let clean = strip_subset_prefix(raw_font_name);
     if detect_symbol_font(clean).is_some() {
         return FontResolution {
             font: LegacyFont::Latin,
+            tier: FontResolutionTier::PreservedLatin,
+        };
+    }
+    let compact_clean: String = clean
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact_clean.contains("sutonnymj")
+        || compact_clean.contains("sutonnyomj")
+        || compact_clean.contains("solaimanlipi")
+        || compact_clean.contains("kalpurush")
+        || compact_clean.contains("nikosh")
+        || compact_clean.contains("siyamrupali")
+        || compact_clean.contains("vrinda")
+        || compact_clean.contains("bijoy")
+    {
+        return FontResolution {
+            font: LegacyFont::Unknown,
             tier: FontResolutionTier::PreservedLatin,
         };
     }
