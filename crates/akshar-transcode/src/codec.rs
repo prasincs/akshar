@@ -233,17 +233,56 @@ impl GrammarLinter for NepaliCodec {
     }
 }
 
-/// Marker font selector for Bijoy / SutonnyMJ legacy Bangla encoding.
+/// Legacy Bangla font selector for [`BanglaCodec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BijoyFont;
+pub enum BanglaFont {
+    #[default]
+    Bijoy,
+    SutonnyMj,
+    SutonnyOmj,
+}
 
-/// Zero-sized codec instance for Bangla Bijoy / SutonnyMJ legacy ASCII encoding.
+impl BanglaFont {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bijoy => "bijoy",
+            Self::SutonnyMj => "sutonnymj",
+            Self::SutonnyOmj => "sutonnyomj",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bijoy => "Bijoy",
+            Self::SutonnyMj => "SutonnyMJ",
+            Self::SutonnyOmj => "SutonnyOMJ",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .as_str()
+        {
+            "bijoy" => Some(Self::Bijoy),
+            "sutonnymj" => Some(Self::SutonnyMj),
+            "sutonnyomj" => Some(Self::SutonnyOmj),
+            _ => None,
+        }
+    }
+}
+
+/// Zero-sized codec instance for Bangla legacy encodings (`Bijoy`, `SutonnyMJ`, `SutonnyOMJ`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BijoyCodec;
+pub struct BanglaCodec;
 
-impl ScriptCodec for BijoyCodec {
+impl ScriptCodec for BanglaCodec {
     type Script = BanglaScript;
-    type Font = BijoyFont;
+    type Font = BanglaFont;
     type IssueReport = BTreeMap<char, usize>;
 
     #[inline]
@@ -310,9 +349,11 @@ mod tests {
         assert!(gr.clean);
 
         let bangla_in = LegacyText::<BanglaScript>::new("Avgvi †mvbvi evsjv");
-        let bangla_out = BijoyCodec.convert(bangla_in, BijoyFont);
+        let bangla_out = BanglaCodec.convert(bangla_in, BanglaFont::Bijoy);
         assert_eq!(bangla_out.as_str(), "আমার সোনার বাংলা");
-        assert!(BijoyCodec.scan_issues(&bangla_out).is_empty());
+        assert!(BanglaCodec.scan_issues(&bangla_out).is_empty());
+        assert_eq!(BanglaFont::from_label("SutonnyMJ"), Some(BanglaFont::SutonnyMj));
+        assert_eq!(BanglaFont::from_label("SutonnyOMJ"), Some(BanglaFont::SutonnyOmj));
     }
 
     proptest! {
@@ -323,18 +364,18 @@ mod tests {
         }
 
         #[test]
-        fn prop_bijoy_codec_laws(s in "\\PC{0,100}", hint in any::<Option<bool>>()) {
-            assert_basic_laws(&BijoyCodec, BijoyFont, &s, hint);
-            prop_assert_eq!(BijoyCodec.mode(), ScriptMode::Bangla);
+        fn prop_bangla_codec_laws(s in "\\PC{0,100}", hint in any::<Option<bool>>()) {
+            assert_basic_laws(&BanglaCodec, BanglaFont::SutonnyMj, &s, hint);
+            prop_assert_eq!(BanglaCodec.mode(), ScriptMode::Bangla);
         }
 
         #[test]
-        fn prop_bijoy_codec_pure_unicode_idempotent(
+        fn prop_bangla_codec_pure_unicode_idempotent(
             s in "[\\u{0985}-\\u{09B9}\\u{09BE}-\\u{09CC} \\u{0964}—–“”]{0,80}"
         ) {
-            let out = BijoyCodec.convert_mixed(&s, BijoyFont);
+            let out = BanglaCodec.convert_mixed(&s, BanglaFont::Bijoy);
             prop_assert_eq!(out.as_str(), s.as_str());
-            prop_assert!(BijoyCodec.scan_issues(&out).is_empty());
+            prop_assert!(BanglaCodec.scan_issues(&out).is_empty());
         }
 
         #[test]

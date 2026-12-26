@@ -16,7 +16,7 @@ pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
 };
 pub use codec::{
-    BanglaScript, BijoyCodec, BijoyFont, GrammarLinter, LegacyText, NepaliCodec, NepaliScript,
+    BanglaCodec, BanglaFont, BanglaScript, GrammarLinter, LegacyText, NepaliCodec, NepaliScript,
     PhoneticIme, ReversibleCodec, ScriptCodec, ScriptTag, UnicodeText, should_convert,
 };
 pub use fuzzy::{
