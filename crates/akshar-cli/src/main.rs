@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
+mod fill_command;
+
 #[derive(Parser)]
 #[command(
     name = "akshar",
@@ -52,6 +54,23 @@ enum Commands {
         /// Output format: md, txt, json, pdf
         #[arg(long, value_enum, default_value_t = ConvertFormat::Md)]
         format: ConvertFormat,
+    },
+    /// Add answers to the original PDF without reconstructing its pages
+    Fill {
+        /// Original PDF to preserve
+        input: PathBuf,
+        /// JSON field rectangles, text, and optional styling
+        #[arg(long)]
+        answers: PathBuf,
+        /// New filled PDF; existing files are never overwritten
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Optional JSON fill report (new file)
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Optional PNG preview of the first page, up to 144 DPI (new file)
+        #[arg(long)]
+        preview: Option<PathBuf>,
     },
     /// Download and SHA-256-verify public-domain Nepali legal/regulatory PDFs
     FetchCorpus {
@@ -321,6 +340,21 @@ async fn main() -> Result<()> {
                     write_text_output(output.as_deref(), &out)?;
                 }
             }
+        }
+        Commands::Fill {
+            input,
+            answers,
+            output,
+            report,
+            preview,
+        } => {
+            fill_command::run(
+                &input,
+                &answers,
+                &output,
+                report.as_deref(),
+                preview.as_deref(),
+            )?;
         }
         Commands::FetchCorpus { manifest, out_dir } => {
             fetch_corpus(&manifest, &out_dir).await?;
