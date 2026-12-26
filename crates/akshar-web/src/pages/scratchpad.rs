@@ -33,8 +33,9 @@ impl ActiveScratchpadInput {
 
 #[component]
 pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
-    let script_mode = use_context::<crate::ScriptModeSignal>()
-        .map(|s| s.0)
+    let script_ctx = use_context::<crate::ScriptModeSignal>();
+    let script_mode = script_ctx
+        .map(|s| s.mode)
         .unwrap_or_else(|| RwSignal::new(ScriptMode::Nepali));
     let mode = RwSignal::new(ScratchpadMode::Romanized);
     let romanized_input = RwSignal::new(
@@ -100,8 +101,12 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
                         prop:value=move || script_mode.get().as_str()
                         on:change=move |ev| {
                             if let Some(m) = ScriptMode::from_label(&api::event_target_value(&ev)) {
-                                script_mode.set(m);
-                                crate::save_script_mode(m);
+                                if let Some(ctx) = script_ctx {
+                                    ctx.set_persisted(m);
+                                } else {
+                                    script_mode.set(m);
+                                    crate::save_script_mode(m);
+                                }
                             }
                         }
                     >

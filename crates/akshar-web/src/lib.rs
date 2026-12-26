@@ -56,19 +56,19 @@ pub struct DemoTourSignal {
     pub step: RwSignal<usize>,
 }
 
-/// Reactive context wrapper sharing the selected [`akshar_transcode::ScriptMode`] across pages.
+/// Reactive context wrapper coupling the active [`akshar_transcode::ScriptMode`]
+/// with its [`ScriptModeSource`] provenance so UI/WebMCP updates never drift.
 #[derive(Clone, Copy)]
-pub struct ScriptModeSignal(pub RwSignal<akshar_transcode::ScriptMode>);
+pub struct ScriptModeSignal {
+    pub mode: RwSignal<akshar_transcode::ScriptMode>,
+    pub source: RwSignal<ScriptModeSource>,
+}
 
-fn parse_script_mode_param(raw: &str) -> Option<akshar_transcode::ScriptMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "bn" | "bn-bd" | "bn-in" | "bangla" | "bengali" | "bijoy" => {
-            Some(akshar_transcode::ScriptMode::Bangla)
-        }
-        "ne" | "ne-np" | "ne-in" | "nepali" | "preeti" => {
-            Some(akshar_transcode::ScriptMode::Nepali)
-        }
-        _ => akshar_transcode::ScriptMode::from_label(raw),
+impl ScriptModeSignal {
+    pub fn set_persisted(self, mode: akshar_transcode::ScriptMode) {
+        self.mode.set(mode);
+        self.source.set(ScriptModeSource::Storage);
+        save_script_mode(mode);
     }
 }
 
@@ -77,7 +77,7 @@ fn script_mode_from_search(search: &str) -> Option<akshar_transcode::ScriptMode>
     for pair in qs.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && matches!(k.to_ascii_lowercase().as_str(), "script" | "mode" | "lang")
-            && let Some(mode) = parse_script_mode_param(v)
+            && let Some(mode) = akshar_transcode::ScriptMode::from_label(v)
         {
             return Some(mode);
         }
@@ -243,7 +243,11 @@ pub fn App() -> impl IntoView {
         open: show_demo,
         step: demo_step,
     });
-    provide_context(ScriptModeSignal(script_mode));
+    let script_ctx = ScriptModeSignal {
+        mode: script_mode,
+        source: script_mode_source,
+    };
+    provide_context(script_ctx);
 
     // Generalized AI Settings signals (no hardcoded vendor presets)
     let api_format = RwSignal::new(ApiFormat::OpenAiCompatible);
@@ -315,9 +319,7 @@ pub fn App() -> impl IntoView {
             let Some(m) = akshar_transcode::ScriptMode::from_label(raw) else {
                 return Err(format!("Unknown script mode: {raw}"));
             };
-            script_mode.set(m);
-            script_mode_source.set(ScriptModeSource::Storage);
-            save_script_mode(m);
+            script_ctx.set_persisted(m);
             Ok(json!({ "script_mode": m.as_str() }))
         },
     );
@@ -796,8 +798,7 @@ pub fn App() -> impl IntoView {
                     prop:value=move || script_mode.get().as_str()
                     on:change=move |ev| {
                         if let Some(m) = akshar_transcode::ScriptMode::from_label(&api::event_target_value(&ev)) {
-                            script_mode.set(m);
-                            save_script_mode(m);
+                            script_ctx.set_persisted(m);
                         }
                     }
                 >

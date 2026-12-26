@@ -115,8 +115,11 @@ def scan_bijoy_unmapped(text: str) -> dict[str, int]:
     return cast(dict[str, int], json.loads(raw))
 
 
+ScriptMode = Literal["nepali", "bangla"]
+
+
 def should_convert(
-    text: str, script: str = "nepali", font_hint: bool | None = None
+    text: str, script: ScriptMode = "nepali", font_hint: bool | None = None
 ) -> bool:
     """Decide whether `text` should be transcoded for the given `script` mode.
 

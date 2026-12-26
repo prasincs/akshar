@@ -49,4 +49,5 @@ export function convertBijoyMixed(text: string): string;
 export function looksLikeBijoy(text: string): boolean;
 export function hasBengaliUnicode(text: string): boolean;
 export function scanBijoyUnmapped(text: string): Record<string, number>;
-export function shouldConvert(text: string, script?: string, fontHint?: boolean | null): boolean;
+export type ScriptMode = "nepali" | "bangla";
+export function shouldConvert(text: string, script?: ScriptMode, fontHint?: boolean | null): boolean;

@@ -244,7 +244,7 @@ pub fn WorkbenchPage(
     let query = use_query_map();
     let doc_id = move || params.read().get("id").unwrap_or_default();
     let script_mode = use_context::<crate::ScriptModeSignal>()
-        .map(|s| s.0)
+        .map(|s| s.mode)
         .unwrap_or_else(|| RwSignal::new(akshar_transcode::ScriptMode::Nepali));
 
     let detail = RwSignal::new(Option::<DocumentDetail>::None);
