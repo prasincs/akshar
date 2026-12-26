@@ -4,6 +4,7 @@ pub mod char_bm25;
 pub mod codec;
 pub mod fuzzy;
 pub mod grammar;
+pub mod indic_spec;
 pub mod reverse;
 pub mod romanized;
 pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
@@ -27,6 +28,10 @@ pub use fuzzy::{
 };
 pub use grammar::{
     GrammarIssue, GrammarMode, GrammarReport, GrammarSeverity, check_nepali_grammar,
+};
+pub use indic_spec::{
+    ClusterDefect, ClusterDefectKind, IndicSyllableClass, NuktaPolicy, PuaNormalized,
+    classify_indic_syllable, normalize_bengali_nukta, validate_indic_clusters,
 };
 pub use reverse::unicode_to_preeti;
 pub use romanized::romanized_to_devanagari;

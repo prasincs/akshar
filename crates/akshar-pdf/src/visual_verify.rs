@@ -158,13 +158,13 @@ pub enum AksharaErrorKind {
     ConjunctHalant,
     /// *Reph* (`र्`) or subscript/eyelash *ra* (`्र`) drop, substitution, or reordering (`कार्य` vs `काय`).
     RephR,
-    /// Nukta (`़`, `U+0958..=U+095F`), chandrabindu (`ँ`), anusvara (`ं`), or visarga (`ः`).
+    /// Nukta (`़`, `U+0958..=U+095F`, Bengali `U+09BC`/`U+09DC`/`U+09DD`/`U+09DF`), chandrabindu, anusvara, or visarga.
     NuktaBindu,
-    /// Devanagari (`०-९`) vs ASCII (`0-9`) digit mismatch or numeric error.
+    /// Devanagari (`०-९`), Bengali (`০-৯`), or ASCII (`0-9`) digit mismatch or numeric error.
     DigitScript,
-    /// Cross-script Devanagari ↔ ASCII Latin substitution (e.g. English-as-Preeti or untranscoded ASCII).
+    /// Cross-script Indic ↔ ASCII Latin substitution (e.g. English-as-Preeti/Bijoy or untranscoded ASCII).
     LatinMistranscode,
-    /// Core Devanagari consonant or independent vowel error.
+    /// Core Devanagari or Bengali consonant or independent vowel error.
     ConsonantVowel,
     /// Danda (`।`/`॥`), quotes, dashes, or other punctuation/symbol mismatch.
     PunctuationOther,
@@ -1716,37 +1716,62 @@ pub fn semantic_text_similarity(
 
 #[inline]
 fn is_devanagari_char(ch: char) -> bool {
-    matches!(ch, '\u{0900}'..='\u{097F}')
+    matches!(ch, '\u{0900}'..='\u{097F}' | '\u{0980}'..='\u{09FF}')
 }
 
 #[inline]
 fn is_devanagari_matra(ch: char) -> bool {
-    matches!(ch, '\u{093E}'..='\u{094C}' | '\u{0962}' | '\u{0963}')
+    matches!(
+        ch,
+        '\u{093E}'..='\u{094C}'
+            | '\u{0962}'
+            | '\u{0963}'
+            | '\u{09BE}'..='\u{09CC}'
+            | '\u{09D7}'
+            | '\u{09E2}'
+            | '\u{09E3}'
+    )
 }
 
 #[inline]
 fn is_nukta_or_bindu(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0900}'..='\u{0903}' | '\u{093C}' | '\u{0958}'..='\u{095F}'
+        '\u{0900}'..='\u{0903}'
+            | '\u{093C}'
+            | '\u{0958}'..='\u{095F}'
+            | '\u{0981}'..='\u{0983}'
+            | '\u{09BC}'
+            | '\u{09DC}'
+            | '\u{09DD}'
+            | '\u{09DF}'
     )
 }
 
 #[inline]
 fn is_halant_or_joiner(ch: char) -> bool {
-    matches!(ch, '\u{094D}' | '\u{200C}' | '\u{200D}')
+    matches!(ch, '\u{094D}' | '\u{09CD}' | '\u{200C}' | '\u{200D}')
 }
 
 #[inline]
 fn is_digit_any(ch: char) -> bool {
-    ch.is_ascii_digit() || ('\u{0966}'..='\u{096F}').contains(&ch)
+    ch.is_ascii_digit()
+        || ('\u{0966}'..='\u{096F}').contains(&ch)
+        || ('\u{09E6}'..='\u{09EF}').contains(&ch)
 }
 
 #[inline]
 fn is_devanagari_letter(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0904}'..='\u{0914}' | '\u{0915}'..='\u{0939}' | '\u{0960}' | '\u{0961}'
+        '\u{0904}'..='\u{0914}'
+            | '\u{0915}'..='\u{0939}'
+            | '\u{0960}'
+            | '\u{0961}'
+            | '\u{0985}'..='\u{09B9}'
+            | '\u{09CE}'
+            | '\u{09E0}'
+            | '\u{09E1}'
     )
 }
 
