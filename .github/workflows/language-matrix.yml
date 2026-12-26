@@ -1,0 +1,62 @@
+name: Language & Spec Coverage Matrix
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-pdf/**"
+      - ".github/workflows/language-matrix.yml"
+  pull_request:
+    paths:
+      - "crates/akshar-transcode/**"
+      - "crates/akshar-pdf/**"
+      - ".github/workflows/language-matrix.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  language-matrix:
+    name: "Coverage (${{ matrix.suite }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [nepali, bangla, spec]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Nepali transcode, codec laws & visual taxonomy tests
+        if: matrix.suite == 'nepali'
+        run: |
+          cargo test -p akshar-transcode --lib tests::
+          cargo test -p akshar-transcode --lib fuzzy::
+          cargo test -p akshar-transcode --lib grammar::
+          cargo test -p akshar-transcode --lib reverse::
+          cargo test -p akshar-transcode --lib romanized::
+          cargo test -p akshar-transcode --lib codec::tests::prop_nepali
+          cargo test -p akshar-pdf --test visual_semantic_verify
+
+      - name: Run Bangla (Bijoy/SutonnyMJ) transcode & codec law tests
+        if: matrix.suite == 'bangla'
+        run: |
+          cargo test -p akshar-transcode --lib bijoy::
+          cargo test -p akshar-transcode --lib codec::tests::prop_bangla
+          cargo test -p akshar-transcode --lib codec::tests::concrete_codecs_satisfy_typed_api
+
+      - name: Run Unicode (UAX #15/44) & OpenType (cmap/dev2/bng2) spec checks + wasm32 clippy
+        if: matrix.suite == 'spec'
+        run: |
+          cargo test -p akshar-transcode --lib indic_spec::
+          cargo clippy -p akshar-transcode --target wasm32-unknown-unknown -- -D warnings
