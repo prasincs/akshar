@@ -226,6 +226,31 @@ export function scanBijoyUnmappedJson(text) {
 
 /**
  * @param {string} text
+ * @param {string | null} [script]
+ * @param {boolean | null} [font_hint]
+ * @returns {boolean}
+ */
+export function shouldConvert(text, script, font_hint) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = isLikeNone(script) ? 0 : passStringToWasm0(script, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.shouldConvert(ptr0, len0, ptr1, len1, isLikeNone(font_hint) ? 0xFFFFFF : font_hint ? 1 : 0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {string} text
  * @param {string | null} [font]
  * @returns {string}
  */

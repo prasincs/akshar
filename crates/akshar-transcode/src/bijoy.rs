@@ -292,6 +292,47 @@ fn apply_map(input: &str, map: &[(&str, &str)]) -> String {
     out
 }
 
+/// Single-pass greedy longest-match (up to 3 chars) converter for `CONVERSION_MAP`.
+/// Eliminates 221× sequential full-string `String::replace` scans.
+fn apply_conversion_map_single_pass(input: &str) -> String {
+    static CONV_MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    let map = CONV_MAP.get_or_init(|| CONVERSION_MAP.iter().copied().collect());
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut matched = false;
+        let mut char_ends = [0usize; 3];
+        let mut count = 0;
+        for (idx, ch) in rest.char_indices() {
+            let end = idx + ch.len_utf8();
+            if count < 3 {
+                char_ends[count] = end;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        // Try longest match first (3 -> 2 -> 1 chars)
+        for len in (0..count).rev() {
+            let candidate = &rest[..char_ends[len]];
+            if let Some(&replacement) = map.get(candidate) {
+                out.push_str(replacement);
+                rest = &rest[char_ends[len]..];
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let end = char_ends[0];
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out
+}
+
 #[inline]
 fn is_bangla_pre_kar(c: char) -> bool {
     matches!(c, 'ি' | 'ৈ' | 'ে')
@@ -408,6 +449,8 @@ fn rearrange(input: &str) -> String {
     let mut chars: Vec<char> = pro.chars().collect();
 
     // Pass 2: conjunct reph, kar/halant ordering, pre-kar -> post-kar, and ে+া/ে+ৗ merge.
+    // Uses a separate `deleted` mask so literal `U+0000` NUL characters are never corrupted.
+    let mut deleted = vec![false; chars.len()];
     let mut i = 0;
     while i < chars.len() {
         if i + 2 < chars.len()
@@ -501,9 +544,9 @@ fn rearrange(input: &str) -> String {
             if let Some(rm) = merge_idx {
                 if chandra_after {
                     chars[i + j + 1] = 'ঁ';
-                    chars[rm] = '\0';
+                    deleted[rm] = true;
                 } else {
-                    chars[rm] = '\0';
+                    deleted[rm] = true;
                 }
             }
             i += j;
@@ -517,7 +560,11 @@ fn rearrange(input: &str) -> String {
         i += 1;
     }
 
-    chars.into_iter().filter(|&c| c != '\0').collect()
+    chars
+        .into_iter()
+        .zip(deleted)
+        .filter_map(|(c, is_del)| if is_del { None } else { Some(c) })
+        .collect()
 }
 
 /// High-level script mode selector shared across Web UI and Rust `akshar-transcode`.
@@ -629,6 +676,28 @@ fn is_english_like_bijoy_token(token: &str) -> bool {
     )
 }
 
+/// Explicit classification for tokens in [`convert_bijoy_mixed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenClass {
+    Whitespace,
+    BengaliUnicode,
+    EnglishLike,
+    BijoyToken,
+}
+
+#[inline]
+fn classify_mixed_token(token: &str) -> TokenClass {
+    if token.chars().all(char::is_whitespace) {
+        TokenClass::Whitespace
+    } else if has_bengali_unicode(token) {
+        TokenClass::BengaliUnicode
+    } else if is_english_like_bijoy_token(token) {
+        TokenClass::EnglishLike
+    } else {
+        TokenClass::BijoyToken
+    }
+}
+
 /// Convert a string of Bijoy / SutonnyMJ ASCII text to Unicode Bengali.
 /// Normalizes Windows PDF Symbol-CMap PUA (`U+F020..=U+F0FF`) before mapping.
 pub fn convert_bijoy_to_unicode(src: &str) -> String {
@@ -637,7 +706,7 @@ pub fn convert_bijoy_to_unicode(src: &str) -> String {
     }
     let normalized = crate::normalize_pua_cow(src);
     let out = apply_map(&normalized, PRE_CONVERSION_MAP);
-    let out = apply_map(&out, CONVERSION_MAP);
+    let out = apply_conversion_map_single_pass(&out);
     let out = rearrange(&out);
     apply_map(&out, POST_CONVERSION_MAP)
 }
@@ -654,32 +723,18 @@ pub fn convert_bijoy_mixed(src: &str) -> String {
         return String::new();
     }
     let normalized = crate::normalize_pua_cow(src);
-    let line_has_bijoy = normalized.chars().any(is_bijoy_extended_char);
-    if !line_has_bijoy {
+    if !normalized.chars().any(is_bijoy_extended_char) {
         return src.to_owned();
     }
 
     let mut out = String::with_capacity(normalized.len());
     let mut chars = normalized.char_indices().peekable();
     while let Some(&(start, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            let mut end = start + ch.len_utf8();
-            chars.next();
-            while let Some(&(i, c)) = chars.peek() {
-                if c.is_whitespace() {
-                    end = i + c.len_utf8();
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            out.push_str(&normalized[start..end]);
-            continue;
-        }
+        let is_ws = ch.is_whitespace();
         let mut end = start + ch.len_utf8();
         chars.next();
         while let Some(&(i, c)) = chars.peek() {
-            if !c.is_whitespace() {
+            if c.is_whitespace() == is_ws {
                 end = i + c.len_utf8();
                 chars.next();
             } else {
@@ -687,10 +742,13 @@ pub fn convert_bijoy_mixed(src: &str) -> String {
             }
         }
         let tok = &normalized[start..end];
-        if has_bengali_unicode(tok) || is_english_like_bijoy_token(tok) {
-            out.push_str(tok);
-        } else {
-            out.push_str(&convert_bijoy_to_unicode(tok));
+        match classify_mixed_token(tok) {
+            TokenClass::Whitespace | TokenClass::BengaliUnicode | TokenClass::EnglishLike => {
+                out.push_str(tok);
+            }
+            TokenClass::BijoyToken => {
+                out.push_str(&convert_bijoy_to_unicode(tok));
+            }
         }
     }
     out
@@ -732,17 +790,28 @@ pub fn looks_like_bijoy(text: &str) -> bool {
     normalized.chars().any(is_bijoy_extended_char)
 }
 
-pub fn should_convert_as_bijoy(text: &str, font_is_bijoy: Option<bool>) -> bool {
+/// Parameterized conversion check across supported [`ScriptMode`]s.
+///
+/// When `font_hint` is `Some(flag)`, it takes precedence unconditionally.
+/// Otherwise, falls back to script-specific legacy byte heuristics and returns
+/// `false` if the text already contains Unicode characters in that script.
+pub fn should_convert_as(mode: ScriptMode, text: &str, font_hint: Option<bool>) -> bool {
     if text.is_empty() {
         return false;
     }
-    if let Some(hint) = font_is_bijoy {
+    if let Some(hint) = font_hint {
         return hint;
     }
-    if has_bengali_unicode(text) {
-        return false;
+    match mode {
+        ScriptMode::Bangla => !has_bengali_unicode(text) && looks_like_bijoy(text),
+        ScriptMode::Nepali => {
+            !crate::contains_devanagari(text) && crate::looks_like_legacy_preeti(text)
+        }
     }
-    looks_like_bijoy(text)
+}
+
+pub fn should_convert_as_bijoy(text: &str, font_is_bijoy: Option<bool>) -> bool {
+    should_convert_as(ScriptMode::Bangla, text, font_is_bijoy)
 }
 
 #[cfg(test)]
@@ -865,5 +934,80 @@ mod tests {
             input.len(),
             elapsed
         );
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_convert_never_panics_and_preserves_nul(s in "\\PC{0,120}") {
+                let out = convert_bijoy_to_unicode(&s);
+                let _ = convert_bijoy_mixed(&s);
+                let _ = looks_like_bijoy(&s);
+                let _ = scan_unmapped(&out);
+                // Ensure zero in-band U+0000 tombstone collision
+                let nul_in = s.chars().filter(|&c| c == '\0').count();
+                let nul_out = out.chars().filter(|&c| c == '\0').count();
+                prop_assert_eq!(nul_in, nul_out);
+            }
+
+            #[test]
+            fn prop_pure_bengali_unicode_mixed_is_idempotent(
+                s in "[\\u{0985}-\\u{09B9}\\u{09BE}-\\u{09CC} \\u{0964}—–“”]{0,80}"
+            ) {
+                prop_assert_eq!(convert_bijoy_mixed(&s), s);
+            }
+
+            #[test]
+            fn prop_mixed_preserves_whitespace_structure(
+                s in "[Avgvi†mvbvi©šÍ \t]{0,80}"
+            ) {
+                let out = convert_bijoy_mixed(&s);
+                let in_ws: String = s.chars().filter(|c| c.is_whitespace()).collect();
+                let out_ws: String = out.chars().filter(|c| c.is_whitespace()).collect();
+                // PRE_CONVERSION_MAP collapses repeated spaces inside Bijoy tokens only;
+                // whitespace tokens themselves are preserved verbatim.
+                prop_assert!(out_ws.len() <= in_ws.len());
+                prop_assert_eq!(
+                    in_ws.chars().filter(|&c| c == '\t').count(),
+                    out_ws.chars().filter(|&c| c == '\t').count()
+                );
+            }
+
+            #[test]
+            fn prop_scan_unmapped_ignores_valid_bengali_and_ascii(
+                s in "[\\u{0980}-\\u{09FF}\\u{0020}-\\u{007E}\\u{0964}\\u{0965}\\u{200C}\\u{200D}—–“”‘’°\\u{00A0}]{0,100}"
+            ) {
+                prop_assert!(scan_unmapped(&s).is_empty());
+            }
+
+            #[test]
+            fn prop_should_convert_respects_explicit_hint(
+                s in ".{1,60}",
+                is_bangla in any::<bool>(),
+                hint in any::<bool>()
+            ) {
+                let mode = if is_bangla { ScriptMode::Bangla } else { ScriptMode::Nepali };
+                prop_assert_eq!(should_convert_as(mode, &s, Some(hint)), hint);
+            }
+
+            #[test]
+            fn prop_precomposed_nukta_never_decomposed(
+                prefix in "[Avgvi ]{0,10}",
+                suffix in "[ evsjv]{0,10}"
+            ) {
+                let sample = format!("{prefix}o p wek¦we`¨vjq{suffix}");
+                let out = convert_bijoy_to_unicode(&sample);
+                prop_assert!(!out.contains('\u{09BC}'), "decomposed nukta in {:?}", out);
+            }
+
+            #[test]
+            fn prop_script_mode_roundtrip(is_bangla in any::<bool>()) {
+                let m = if is_bangla { ScriptMode::Bangla } else { ScriptMode::Nepali };
+                prop_assert_eq!(ScriptMode::from_label(m.as_str()), Some(m));
+            }
+        }
     }
 }

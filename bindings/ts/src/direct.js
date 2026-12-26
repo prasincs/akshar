@@ -113,3 +113,15 @@ export function hasBengaliUnicode(text) {
 export function scanBijoyUnmapped(text) {
   return JSON.parse(wasm.scanBijoyUnmappedJson(text));
 }
+
+/**
+ * Decide whether `text` should be transcoded for the given `script` mode (`"nepali"` | `"bangla"`).
+ * When `fontHint` is omitted/null, detection checks script-specific legacy markers.
+ * @param {string} text
+ * @param {string} [script="nepali"]
+ * @param {boolean | null | undefined} [fontHint]
+ * @returns {boolean}
+ */
+export function shouldConvert(text, script = "nepali", fontHint = null) {
+  return wasm.shouldConvert(text, script, fontHint ?? undefined);
+}

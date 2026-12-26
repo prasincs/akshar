@@ -21,6 +21,8 @@ export function romanizedToDevanagari(text: string): string;
 
 export function scanBijoyUnmappedJson(text: string): string;
 
+export function shouldConvert(text: string, script?: string | null, font_hint?: boolean | null): boolean;
+
 export function transcode(text: string, font?: string | null): string;
 
 export function transcodeMixed(text: string, font?: string | null): string;
@@ -43,6 +45,7 @@ export interface InitOutput {
     readonly looksLikeBijoy: (a: number, b: number) => number;
     readonly romanizedToDevanagari: (a: number, b: number) => [number, number];
     readonly scanBijoyUnmappedJson: (a: number, b: number) => [number, number, number, number];
+    readonly shouldConvert: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly transcode: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly transcodeMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly unicodeToPreeti: (a: number, b: number) => [number, number];

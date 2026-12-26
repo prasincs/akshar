@@ -5,14 +5,15 @@
 //! `akshar-types` engines used by the CLI and Web UI.
 
 use akshar_transcode::{
-    GrammarMode, check_nepali_grammar as rs_check_nepali_grammar,
+    GrammarMode, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
     convert_bijoy_mixed as rs_convert_bijoy_mixed,
     convert_bijoy_to_unicode as rs_convert_bijoy_to_unicode,
     has_bengali_unicode as rs_has_bengali_unicode,
     lint_unicode_confidence as rs_lint_unicode_confidence,
     looks_like_bijoy as rs_looks_like_bijoy, resolve_font as rs_resolve_font,
     romanized_to_devanagari as rs_romanized_to_devanagari,
-    scan_bijoy_unmapped as rs_scan_bijoy_unmapped, transcode as rs_transcode,
+    scan_bijoy_unmapped as rs_scan_bijoy_unmapped, should_convert_as as rs_should_convert_as,
+    transcode as rs_transcode,
     transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
@@ -117,4 +118,16 @@ pub fn scan_bijoy_unmapped_json(text: &str) -> Result<String, JsValue> {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     serde_json::to_string(&map).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = shouldConvert)]
+pub fn should_convert(
+    text: &str,
+    script: Option<String>,
+    font_hint: Option<bool>,
+) -> Result<bool, JsValue> {
+    let raw = script.as_deref().unwrap_or("nepali");
+    let mode = ScriptMode::from_label(raw)
+        .ok_or_else(|| JsValue::from_str(&format!("Unknown script mode: {raw}")))?;
+    Ok(rs_should_convert_as(mode, text, font_hint))
 }

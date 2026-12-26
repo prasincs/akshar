@@ -82,3 +82,16 @@ jobs:
         run: |
           cargo clippy --manifest-path crates/akshar-py/Cargo.toml --all-targets -- -D warnings
           cargo clippy --manifest-path crates/akshar-py/Cargo.toml --features pdf --all-targets -- -D warnings
+
+      - name: Verify akshar_native.pyi covers every #[pyfunction]
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          src = pathlib.Path("crates/akshar-py/src/lib.rs").read_text()
+          pyi = pathlib.Path("crates/akshar-py/akshar_native.pyi").read_text()
+          rust_fns = re.findall(r"#\[pyfunction\](?:\s*#\[[^\]]+\])*\s*fn\s+(\w+)", src)
+          missing = [fn for fn in rust_fns if f"def {fn}(" not in pyi]
+          assert rust_fns, "No #[pyfunction] found"
+          assert not missing, f"Missing stubs in akshar_native.pyi: {missing}"
+          print(f"Verified {len(rust_fns)} PyO3 stubs in akshar_native.pyi")
+          PY
