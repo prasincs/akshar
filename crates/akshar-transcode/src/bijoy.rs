@@ -704,7 +704,7 @@ pub fn convert_bijoy_mixed(src: &str) -> String {
     }
     let normalized = crate::normalize_pua_cow(src);
     if !normalized.chars().any(is_bijoy_extended_char) {
-        return src.to_owned();
+        return normalized.into_owned();
     }
 
     let mut out = String::with_capacity(normalized.len());
@@ -775,13 +775,14 @@ pub fn has_bengali_unicode(text: &str) -> bool {
     false
 }
 
-/// Zero-allocation heuristic check for extended Bijoy bytes or Windows PDF PUA (`U+F020..=U+F0FF`).
+/// Zero-allocation heuristic check for extended Bijoy bytes after PUA un-lifting.
 #[inline]
 pub fn looks_like_bijoy(text: &str) -> bool {
     if text.is_ascii() {
         return false;
     }
-    text.chars().any(is_bijoy_extended_char)
+    let normalized = crate::normalize_pua_cow(text);
+    normalized.chars().any(is_bijoy_extended_char)
 }
 
 #[deprecated(note = "Use should_convert(&BanglaCodec, ...) or should_convert_as(ScriptMode::Bangla, ...)")]

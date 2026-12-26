@@ -158,13 +158,13 @@ pub enum AksharaErrorKind {
     ConjunctHalant,
     /// *Reph* (`र्`) or subscript/eyelash *ra* (`्र`) drop, substitution, or reordering (`कार्य` vs `काय`).
     RephR,
-    /// Nukta (`़`, `U+0958..=U+095F`), chandrabindu (`ँ`), anusvara (`ं`), or visarga (`ः`).
+    /// Nukta (`़`, `U+0958..=U+095F`, Bengali `U+09BC`/`U+09DC`/`U+09DD`/`U+09DF`), chandrabindu, anusvara, or visarga.
     NuktaBindu,
-    /// Devanagari (`०-९`) vs ASCII (`0-9`) digit mismatch or numeric error.
+    /// Devanagari (`०-९`), Bengali (`০-৯`), or ASCII (`0-9`) digit mismatch or numeric error.
     DigitScript,
-    /// Cross-script Devanagari ↔ ASCII Latin substitution (e.g. English-as-Preeti or untranscoded ASCII).
+    /// Cross-script Indic ↔ ASCII Latin substitution (e.g. English-as-Preeti/Bijoy or untranscoded ASCII).
     LatinMistranscode,
-    /// Core Devanagari consonant or independent vowel error.
+    /// Core Devanagari or Bengali consonant or independent vowel error.
     ConsonantVowel,
     /// Danda (`।`/`॥`), quotes, dashes, or other punctuation/symbol mismatch.
     PunctuationOther,
@@ -1553,21 +1553,24 @@ pub fn verify_extracted_document_visually(
 /// (`U+0929`, `U+0931`, `U+0934`, `U+0958..=U+095F`) to official NFC `base + U+093C`.
 #[inline]
 fn decompose_devanagari_nukta(ch: char) -> Option<(char, char)> {
-    let base = match ch {
-        '\u{0929}' => '\u{0928}', // ऩ -> न + ़
-        '\u{0931}' => '\u{0930}', // ऱ -> र + ़
-        '\u{0934}' => '\u{0933}', // ऴ -> ळ + ़
-        '\u{0958}' => '\u{0915}', // क़ -> क + ़
-        '\u{0959}' => '\u{0916}', // ख़ -> ख + ़
-        '\u{095A}' => '\u{0917}', // ग़ -> ग + ़
-        '\u{095B}' => '\u{091C}', // ज़ -> ज + ़
-        '\u{095C}' => '\u{0921}', // ड़ -> ड + ़
-        '\u{095D}' => '\u{0922}', // ढ़ -> ढ + ़
-        '\u{095E}' => '\u{092B}', // फ़ -> फ + ़
-        '\u{095F}' => '\u{092F}', // य़ -> य + ़
+    let pair = match ch {
+        '\u{0929}' => ('\u{0928}', '\u{093C}'), // ऩ -> न + ़
+        '\u{0931}' => ('\u{0930}', '\u{093C}'), // ऱ -> र + ़
+        '\u{0934}' => ('\u{0933}', '\u{093C}'), // ऴ -> ळ + ़
+        '\u{0958}' => ('\u{0915}', '\u{093C}'), // क़ -> क + ़
+        '\u{0959}' => ('\u{0916}', '\u{093C}'), // ख़ -> ख + ़
+        '\u{095A}' => ('\u{0917}', '\u{093C}'), // ग़ -> ग + ़
+        '\u{095B}' => ('\u{091C}', '\u{093C}'), // ज़ -> ज + ़
+        '\u{095C}' => ('\u{0921}', '\u{093C}'), // ड़ -> ड + ़
+        '\u{095D}' => ('\u{0922}', '\u{093C}'), // ढ़ -> ढ + ़
+        '\u{095E}' => ('\u{092B}', '\u{093C}'), // फ़ -> फ + ़
+        '\u{095F}' => ('\u{092F}', '\u{093C}'), // य़ -> य + ़
+        '\u{09DC}' => ('\u{09A1}', '\u{09BC}'), // ড় -> ড + ়
+        '\u{09DD}' => ('\u{09A2}', '\u{09BC}'), // ঢ় -> ঢ + ়
+        '\u{09DF}' => ('\u{09AF}', '\u{09BC}'), // য় -> য + ়
         _ => return None,
     };
-    Some((base, '\u{093C}'))
+    Some(pair)
 }
 
 /// Normalize text for human-reading semantic comparison:
@@ -1614,7 +1617,10 @@ fn normalize_semantic_text(s: &str) -> String {
             prev_space = false;
         }
     }
-    out.trim().to_string()
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn levenshtein_distance<T: PartialEq>(a: &[T], b: &[T]) -> usize {
@@ -1694,12 +1700,25 @@ pub fn semantic_text_similarity(
         && word_similarity < 0.65
         && words_a.len().abs_diff(words_b.len()) >= 2;
 
-    let dev_digits_a = chars_a.iter().filter(|c| ('०'..='९').contains(c)).count();
-    let dev_digits_b = chars_b.iter().filter(|c| ('०'..='९').contains(c)).count();
-    let asc_digits_a = chars_a.iter().filter(|c| c.is_ascii_digit()).count();
-    let asc_digits_b = chars_b.iter().filter(|c| c.is_ascii_digit()).count();
-    let digit_script_mismatch = error_taxonomy.digit_script > 0
-        && ((dev_digits_a > 0 && asc_digits_b > 0) || (asc_digits_a > 0 && dev_digits_b > 0));
+    let digit_script_mismatch = if error_taxonomy.digit_script > 0 {
+        let script_mask = |chars: &[char]| -> u8 {
+            let mut m = 0u8;
+            for &c in chars {
+                if c.is_ascii_digit() {
+                    m |= 1;
+                } else if ('\u{0966}'..='\u{096F}').contains(&c) {
+                    m |= 2;
+                } else if ('\u{09E6}'..='\u{09EF}').contains(&c) {
+                    m |= 4;
+                }
+            }
+            m
+        };
+        let (ma, mb) = (script_mask(&chars_a), script_mask(&chars_b));
+        (ma & !mb) != 0 || (mb & !ma) != 0 || (ma & mb).count_ones() > 1
+    } else {
+        false
+    };
 
     let semantic_score = (0.60 * char_similarity + 0.40 * word_similarity).clamp(0.0, 1.0);
 
@@ -1716,37 +1735,64 @@ pub fn semantic_text_similarity(
 
 #[inline]
 fn is_devanagari_char(ch: char) -> bool {
-    matches!(ch, '\u{0900}'..='\u{097F}')
+    matches!(ch, '\u{0900}'..='\u{097F}' | '\u{0980}'..='\u{09FF}')
 }
 
 #[inline]
 fn is_devanagari_matra(ch: char) -> bool {
-    matches!(ch, '\u{093E}'..='\u{094C}' | '\u{0962}' | '\u{0963}')
+    matches!(
+        ch,
+        '\u{093E}'..='\u{094C}'
+            | '\u{0962}'
+            | '\u{0963}'
+            | '\u{09BE}'..='\u{09CC}'
+            | '\u{09D7}'
+            | '\u{09E2}'
+            | '\u{09E3}'
+    )
 }
 
 #[inline]
 fn is_nukta_or_bindu(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0900}'..='\u{0903}' | '\u{093C}' | '\u{0958}'..='\u{095F}'
+        '\u{0900}'..='\u{0903}'
+            | '\u{093C}'
+            | '\u{0958}'..='\u{095F}'
+            | '\u{0981}'..='\u{0983}'
+            | '\u{09BC}'
+            | '\u{09DC}'
+            | '\u{09DD}'
+            | '\u{09DF}'
     )
 }
 
 #[inline]
 fn is_halant_or_joiner(ch: char) -> bool {
-    matches!(ch, '\u{094D}' | '\u{200C}' | '\u{200D}')
+    matches!(ch, '\u{094D}' | '\u{09CD}' | '\u{200C}' | '\u{200D}')
 }
 
 #[inline]
 fn is_digit_any(ch: char) -> bool {
-    ch.is_ascii_digit() || ('\u{0966}'..='\u{096F}').contains(&ch)
+    ch.is_ascii_digit()
+        || ('\u{0966}'..='\u{096F}').contains(&ch)
+        || ('\u{09E6}'..='\u{09EF}').contains(&ch)
 }
 
 #[inline]
 fn is_devanagari_letter(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0904}'..='\u{0914}' | '\u{0915}'..='\u{0939}' | '\u{0960}' | '\u{0961}'
+        '\u{0904}'..='\u{0914}'
+            | '\u{0915}'..='\u{0939}'
+            | '\u{0960}'
+            | '\u{0961}'
+            | '\u{0985}'..='\u{09B9}'
+            | '\u{09CE}'
+            | '\u{09E0}'
+            | '\u{09E1}'
+            | '\u{09F0}'
+            | '\u{09F1}'
     )
 }
 
@@ -1765,7 +1811,22 @@ fn is_preeti_only_symbol(ch: char) -> bool {
 
 #[inline]
 fn is_combining_or_joiner(ch: char) -> bool {
-    is_devanagari_matra(ch) || is_halant_or_joiner(ch) || matches!(ch, '\u{0900}'..='\u{0903}' | '\u{093C}')
+    is_devanagari_matra(ch)
+        || is_halant_or_joiner(ch)
+        || matches!(
+            ch,
+            '\u{0900}'..='\u{0903}' | '\u{093C}' | '\u{0981}'..='\u{0983}' | '\u{09BC}'
+        )
+}
+
+#[inline]
+fn is_indic_nukta(ch: char) -> bool {
+    matches!(ch, '\u{093C}' | '\u{09BC}')
+}
+
+#[inline]
+fn is_ra_halant_pair(a: char, b: char) -> bool {
+    (a == 'र' && b == '\u{094D}') || (a == 'র' && b == '\u{09CD}')
 }
 
 fn has_devanagari_near(seq: &[char], idx: usize, radius: usize) -> bool {
@@ -1780,17 +1841,22 @@ fn is_ra_halant_context(seq: &[char], idx: usize) -> bool {
     let next = seq.get(idx + 1).copied();
     match ch {
         'र' => prev == Some('\u{094D}') || next == Some('\u{094D}'),
+        'র' => prev == Some('\u{09CD}') || next == Some('\u{09CD}'),
         '\u{094D}' => prev == Some('र') || next == Some('र'),
-        // Eyelash-ra (`र्‍`, e.g., `गर्‍यो` vs `गर्यो`): ZWJ immediately after `['र', '्']`.
-        '\u{200D}' => idx >= 2 && seq[idx - 2] == 'र' && seq[idx - 1] == '\u{094D}',
+        '\u{09CD}' => prev == Some('র') || next == Some('র'),
+        // Eyelash-ra (`र्‍`) or Bengali `র‍্য`: ZWJ adjacent to ra+halant.
+        '\u{200D}' => {
+            (idx >= 2 && seq[idx - 2] == 'र' && seq[idx - 1] == '\u{094D}')
+                || (idx >= 1 && seq[idx - 1] == 'র' && next == Some('\u{09CD}'))
+        }
         _ => false,
     }
 }
 
-/// Check whether `seq[idx..idx+2]` is an intact Devanagari *reph* pair `['र', '\u{094D}']`.
+/// Check whether `seq[idx..idx+2]` is an intact Devanagari or Bengali *reph* pair.
 #[inline]
 fn is_reph_at(seq: &[char], idx: usize) -> bool {
-    idx + 1 < seq.len() && seq[idx] == 'र' && seq[idx + 1] == '\u{094D}'
+    idx + 1 < seq.len() && is_ra_halant_pair(seq[idx], seq[idx + 1])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1799,26 +1865,26 @@ enum RephSide {
     After,
 }
 
-/// Return the start of an intact *reph* pair `['र', '\u{094D}']` immediately after `pos`,
-/// allowing an optional single nukta (`U+093C`) between the edited letter and *reph*.
+/// Return the start of an intact *reph* pair immediately after `pos`,
+/// allowing an optional single Indic nukta (`U+093C`/`U+09BC`) between the edited letter and *reph*.
 #[inline]
 fn reph_after_pos(seq: &[char], pos: usize) -> Option<usize> {
     if is_reph_at(seq, pos) {
         Some(pos)
-    } else if seq.get(pos) == Some(&'\u{093C}') && is_reph_at(seq, pos + 1) {
+    } else if seq.get(pos).copied().is_some_and(is_indic_nukta) && is_reph_at(seq, pos + 1) {
         Some(pos + 1)
     } else {
         None
     }
 }
 
-/// Return the start of an intact *reph* pair `['र', '\u{094D}']` immediately before `pos`,
-/// allowing an optional single nukta (`U+093C`) between *reph* and the edited letter.
+/// Return the start of an intact *reph* pair immediately before `pos`,
+/// allowing an optional single Indic nukta (`U+093C`/`U+09BC`) between *reph* and the edited letter.
 #[inline]
 fn reph_before_pos(seq: &[char], pos: usize) -> Option<usize> {
     if pos >= 2 && is_reph_at(seq, pos - 2) {
         Some(pos - 2)
-    } else if pos >= 3 && seq[pos - 1] == '\u{093C}' && is_reph_at(seq, pos - 3) {
+    } else if pos >= 3 && is_indic_nukta(seq[pos - 1]) && is_reph_at(seq, pos - 3) {
         Some(pos - 3)
     } else {
         None
