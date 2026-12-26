@@ -1,6 +1,7 @@
 pub mod active_sampler;
 pub mod bijoy;
 pub mod char_bm25;
+pub mod codec;
 pub mod fuzzy;
 pub mod grammar;
 pub mod reverse;
@@ -13,6 +14,10 @@ pub use bijoy::{
 };
 pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
+};
+pub use codec::{
+    BanglaScript, BijoyCodec, BijoyFont, GrammarLinter, LegacyText, NepaliCodec, NepaliScript,
+    PhoneticIme, ReversibleCodec, ScriptCodec, ScriptTag, UnicodeText, should_convert,
 };
 pub use fuzzy::{
     CompiledFuzzyQuery, CompiledSearchQuery, FuzzyMatch, FuzzyMatchKind, SearchOptions,
