@@ -356,6 +356,7 @@ Before opening a Pull Request, read **[`AGENTS.md`](AGENTS.md)** — the authori
 - **Mandatory Signed Git Commits (`git commit -S`):** Every commit in a Pull Request must be cryptographically signed (SSH or GPG) and verified on GitHub (`Verified`), enforced automatically in CI. See [`AGENTS.md`](AGENTS.md#2-mandatory-signed-git-commits-git-commit--s) for quick SSH and GPG setup steps.
 - **Privacy & Pure-Rust Standards:** Activate `git config core.hooksPath .githooks`, use synthetic/public-domain fixtures only, and keep production crates 100% pure Rust (Python tooling via `uv` only for tests, E2E, and hooks).
 - **Roadmap & Research:** Track upcoming milestones (Track A hybrid PDF/OCR paper, Akshara error taxonomy, and the standalone feedback & auto-research proposal) in [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/research/`](docs/research/README.md).
+- **Nepali Tokenizer Benchmark & Write-Up:** See [`prasincs/nepali-tokenizer-bench`](https://github.com/prasincs/nepali-tokenizer-bench) (17 revision-pinned tokenizers powered by `akshar v0.82.0`), the companion post [*Why official Nepali PDFs cost 5× more to run through an LLM*](https://nextdoorhacker.com/2026/12/25/why-official-nepali-pdfs-cost-5-more-to-run-through-an-llm/), or [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/prasincs/nepali-tokenizer-bench/blob/main/colab/try_akshar_and_finetune.ipynb) (**try `akshar` & fine-tune on your own PDF/text** with zero Rust).
 
 ---
 
