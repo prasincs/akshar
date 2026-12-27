@@ -61,6 +61,14 @@ jobs:
         run: |
           cargo xtask build-static --public-url "/"
 
+      - name: Upload static Wasm bundle for reuse by preview deploys
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-wasm-root-${{ github.event.pull_request.head.sha || github.sha }}
+          path: target/static-dist
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Verify Chrome/Chromium is available
         run: |
           if command -v google-chrome >/dev/null 2>&1; then
