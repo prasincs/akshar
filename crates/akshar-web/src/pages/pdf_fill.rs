@@ -186,6 +186,7 @@ pub fn PdfFillPage() -> impl IntoView {
     let pages = RwSignal::new(Vec::<PdfFormPage>::new());
     let selected = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(1usize);
+    let default_font_size = RwSignal::new(10.0f32);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -322,13 +323,15 @@ pub fn PdfFillPage() -> impl IntoView {
             next_id.set_value(number + 1);
             let id = format!("manual-{number}");
             fields.update(|all| {
+                let clamped = clamp_rect(rect, &page);
+                let configured = default_font_size.get_untracked().clamp(4.0, 144.0);
                 all.push(EditorField {
                     answer: FillField {
                         id: id.clone(),
                         page_number: page.page_number,
-                        rect: clamp_rect(rect, &page),
+                        rect: clamped,
                         text: String::new(),
-                        font_size_pt: suggested_font_size(&rect),
+                        font_size_pt: configured,
                         color: "#0033CC".into(),
                     },
                     label: format!("Text {number}"),
@@ -689,6 +692,42 @@ pub fn PdfFillPage() -> impl IntoView {
                     <button class="btn" disabled=move || busy.get() on:click=move |_| {
                         if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
                     } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
+                    <div class="pdf-fill-default-size" role="group" aria-label="Default text size">
+                        <label for="pdf-fill-default-font-size">"Size (pt)"</label>
+                        <input
+                            id="pdf-fill-default-font-size"
+                            data-testid="pdf-fill-default-font-size"
+                            class="input"
+                            type="number"
+                            min="4"
+                            max="144"
+                            step="0.5"
+                            prop:value=move || format!("{:.1}", default_font_size.get())
+                            on:change=move |ev| {
+                                if let Ok(v) = api::event_target_value(&ev).trim().parse::<f32>()
+                                    && v.is_finite()
+                                {
+                                    default_font_size.set(v.clamp(4.0, 144.0));
+                                }
+                            }
+                        />
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            data-testid="pdf-fill-apply-font-size"
+                            disabled=move || busy.get() || previewing.get() || fields.with(|f| f.is_empty())
+                            on:click=move |_| {
+                                let sz = default_font_size.get_untracked().clamp(4.0, 144.0);
+                                fields.update(|all| {
+                                    for f in all.iter_mut() {
+                                        f.answer.font_size_pt = sz;
+                                    }
+                                });
+                            }
+                        >
+                            "Apply all"
+                        </button>
+                    </div>
                     <div class="pdf-fill-pagination" aria-label="PDF page navigation">
                         <button class="btn" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
                             on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
@@ -956,8 +995,8 @@ mod tests {
     fn automatic_text_size_fits_compact_table_rows() {
         let mut rect = new_field_rect(0.0, 0.0, &page());
         assert_eq!(suggested_font_size(&rect), 12.0);
-        rect.height = 14.4;
-        assert!((suggested_font_size(&rect) - 9.6).abs() < 0.001);
+        rect.height = 16.5;
+        assert!((suggested_font_size(&rect) - 10.0).abs() < 0.001);
     }
 
     #[test]

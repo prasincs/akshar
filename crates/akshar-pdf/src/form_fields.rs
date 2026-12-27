@@ -166,7 +166,7 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
         let mut index = 0;
         while index < chars.len() {
             let marker = chars[index];
-            if !matches!(marker, '_' | '.' | '·' | '…') {
+            if !matches!(marker, '_' | '-' | '.' | '·' | '…') {
                 index += 1;
                 continue;
             }
@@ -175,12 +175,15 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
                 index += 1;
             }
             let count = index - start;
-            let minimum = if marker == '_' { 4 } else { 6 };
+            let minimum = match marker {
+                '_' | '-' => 3,
+                _ => 4,
+            };
             if count < minimum || chars.is_empty() {
                 continue;
             }
             let width = label.rect.width * count as f32 / chars.len() as f32;
-            if width < 30.0 || label.rect.height > 40.0 {
+            if width < 18.0 || label.rect.height > 40.0 {
                 continue;
             }
             let rect = FillRect {
