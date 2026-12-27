@@ -171,18 +171,38 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
                 continue;
             }
             let start = index;
-            while index < chars.len() && chars[index] == marker {
-                index += 1;
+            let mut end = index;
+            let mut marker_count = 0usize;
+            while index < chars.len() {
+                if chars[index] == marker {
+                    marker_count += 1;
+                    index += 1;
+                    end = index;
+                } else if chars[index].is_whitespace() {
+                    // Bridge whitespace inside spaced dotted/dashed leader runs
+                    // (common in Preeti PDFs like `. . . . .` or `........ ........`).
+                    let mut look = index;
+                    while look < chars.len() && chars[look].is_whitespace() {
+                        look += 1;
+                    }
+                    if look < chars.len() && chars[look] == marker {
+                        index = look;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
-            let count = index - start;
             let minimum = match marker {
                 '_' | '-' => 3,
                 _ => 4,
             };
-            if count < minimum || chars.is_empty() {
+            if marker_count < minimum || chars.is_empty() {
                 continue;
             }
-            let width = label.rect.width * count as f32 / chars.len() as f32;
+            let span_len = end - start;
+            let width = label.rect.width * span_len as f32 / chars.len() as f32;
             if width < 18.0 || label.rect.height > 40.0 {
                 continue;
             }
@@ -1318,5 +1338,40 @@ mod tests {
                 .iter()
                 .all(|f| f.source == FieldSource::PrintedBlank)
         );
+    }
+
+    #[test]
+    fn bridges_spaced_dotted_leader_runs_into_one_field() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let spans = vec![
+            Label {
+                rect: FillRect {
+                    x: 50.0,
+                    y: 100.0,
+                    width: 240.0,
+                    height: 14.0,
+                },
+                text: "Address: . . . . . . . . . . . . . . .".to_owned(),
+            },
+            Label {
+                rect: FillRect {
+                    x: 50.0,
+                    y: 140.0,
+                    width: 240.0,
+                    height: 14.0,
+                },
+                text: "Name: ........ ........ ........ ..".to_owned(),
+            },
+        ];
+        let found = printed_blanks(&spans, &spans, &page);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].label, "Address");
+        assert!(found[0].rect.width > 120.0, "got width {}", found[0].rect.width);
+        assert_eq!(found[1].label, "Name");
+        assert!(found[1].rect.width > 150.0, "got width {}", found[1].rect.width);
     }
 }
