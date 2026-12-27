@@ -993,11 +993,15 @@ pub fn PdfFillPage() -> impl IntoView {
             },
             fields: saved_fields,
         };
+        let op_gen = saved_forms::begin_draft_save(&did);
         let seq = save_sequence.get_value() + 1;
         save_sequence.set_value(seq);
 
         // Fast path: PDF bytes already committed in IndexedDB for this draft.
         if pdf_persisted_for_draft.get_value().as_deref() == Some(did.as_str()) {
+            if !saved_forms::can_commit_draft_save(&did, op_gen) {
+                return;
+            }
             match saved_forms::save_form_record(record) {
                 Ok(()) => save_status.set(SaveStatus::Saved),
                 Err(err) => {
@@ -1015,8 +1019,8 @@ pub fn PdfFillPage() -> impl IntoView {
         spawn_local(async move {
             // Commit PDF bytes to IndexedDB first so Library never points at an unresumable entry.
             if let Err(err) = saved_forms::save_pdf_bytes(&did, &pdf_bytes).await {
-                if save_sequence.try_get_value() == Some(seq)
-                    && save_enabled.try_get_untracked() == Some(true)
+                if saved_forms::can_commit_draft_save(&did, op_gen)
+                    && save_sequence.try_get_value() == Some(seq)
                 {
                     let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
                     let _ = error.try_set(Some(format!(
@@ -1025,28 +1029,25 @@ pub fn PdfFillPage() -> impl IntoView {
                 }
                 return;
             }
-            // If the page unmounted while awaiting IDB, do not touch disposed signals;
-            // still persist metadata and log loudly if storage rejects it.
-            let Some(live_seq) = save_sequence.try_get_value() else {
-                if let Err(err) = saved_forms::save_form_record(record) {
+            // Check lifetime-independent coordinator BEFORE committing metadata so a stale
+            // save after opt-out (even after unmount) can never resurrect deleted answers.
+            if !saved_forms::can_commit_draft_save(&did, op_gen) {
+                return;
+            }
+            if let Err(err) = saved_forms::save_form_record(record) {
+                if save_sequence.try_get_value() == Some(seq) {
+                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                    let _ = error.try_set(Some(err));
+                } else {
                     web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
                         "Failed persisting saved form metadata after unmount: {err}"
                     )));
                 }
                 return;
-            };
-            if live_seq != seq || save_enabled.try_get_untracked() != Some(true) {
-                return;
             }
-            pdf_persisted_for_draft.set_value(Some(did));
-            match saved_forms::save_form_record(record) {
-                Ok(()) => {
-                    let _ = save_status.try_set(SaveStatus::Saved);
-                }
-                Err(err) => {
-                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
-                    let _ = error.try_set(Some(err));
-                }
+            if save_sequence.try_get_value() == Some(seq) {
+                pdf_persisted_for_draft.set_value(Some(did));
+                let _ = save_status.try_set(SaveStatus::Saved);
             }
         });
     });
@@ -1690,11 +1691,14 @@ pub fn PdfFillPage() -> impl IntoView {
                                         .or_else(|| draft_id.get_untracked());
                                     pdf_persisted_for_draft.set_value(None);
                                     if let Some(id) = target_id {
+                                        let op_gen = saved_forms::begin_draft_delete(&id);
                                         save_status.set(SaveStatus::Saving);
                                         spawn_local(async move {
                                             // Delete IndexedDB bytes first so sensitive PDFs are never orphaned.
                                             if let Err(err) = saved_forms::delete_pdf_bytes(&id).await {
-                                                if save_sequence.try_get_value() == Some(seq) {
+                                                if saved_forms::can_commit_draft_delete(&id, op_gen)
+                                                    && save_sequence.try_get_value() == Some(seq)
+                                                {
                                                     let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
                                                     let _ = error.try_set(Some(format!(
                                                         "Could not remove saved PDF: {err}"
@@ -1702,21 +1706,31 @@ pub fn PdfFillPage() -> impl IntoView {
                                                 }
                                                 return;
                                             }
-                                            if save_sequence.try_get_value() != Some(seq) {
+                                            // Check lifetime-independent coordinator (NOT disposed signals)
+                                            // so unmounting /fill mid-delete still removes localStorage answers.
+                                            if !saved_forms::can_commit_draft_delete(&id, op_gen) {
                                                 return;
                                             }
                                             match saved_forms::delete_form_record(&id) {
                                                 Ok(()) => {
-                                                    let _ = save_status.try_set(SaveStatus::Off);
-                                                    let _ = notice.try_set(Some(
-                                                        "Removed saved form from Library.".into(),
-                                                    ));
+                                                    if save_sequence.try_get_value() == Some(seq) {
+                                                        let _ = save_status.try_set(SaveStatus::Off);
+                                                        let _ = notice.try_set(Some(
+                                                            "Removed saved form from Library.".into(),
+                                                        ));
+                                                    }
                                                 }
                                                 Err(err) => {
-                                                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
-                                                    let _ = error.try_set(Some(format!(
-                                                        "Could not remove saved form metadata: {err}"
-                                                    )));
+                                                    if save_sequence.try_get_value() == Some(seq) {
+                                                        let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                                                        let _ = error.try_set(Some(format!(
+                                                            "Could not remove saved form metadata: {err}"
+                                                        )));
+                                                    } else {
+                                                        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                                                            "Failed removing saved form metadata after unmount: {err}"
+                                                        )));
+                                                    }
                                                 }
                                             }
                                         });
