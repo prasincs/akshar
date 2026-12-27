@@ -98,27 +98,72 @@ pub(crate) fn render_fill_overlay(
                 .split('\n')
                 .map(|line| prepare_line(&fonts, field, line))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut ascent = (f32::from(fonts.dev_reg_face.ascender())
-                / fonts.dev_reg_face.units_per_em() as f32)
-                .max(
-                    f32::from(fonts.lat_reg_face.ascender())
-                        / fonts.lat_reg_face.units_per_em() as f32,
-                )
-                * size;
-            let mut descent = (-f32::from(fonts.dev_reg_face.descender())
-                / fonts.dev_reg_face.units_per_em() as f32)
-                .max(
-                    -f32::from(fonts.lat_reg_face.descender())
-                        / fonts.lat_reg_face.units_per_em() as f32,
-                )
-                * size;
+            let mut uses_dev = false;
+            let mut uses_lat = false;
             for line in &lines {
-                ascent = ascent.max(line.ascent);
-                descent = descent.max(line.descent);
+                for seg in &line.measured.segments {
+                    match seg.segment {
+                        ShapedSegment::Devanagari { .. } => uses_dev = true,
+                        _ => uses_lat = true,
+                    }
+                }
             }
+            if !uses_dev && !uses_lat {
+                uses_lat = true;
+            }
+            let mut font_ascent = 0.0_f32;
+            let mut font_descent = 0.0_f32;
+            if uses_dev {
+                font_ascent = font_ascent.max(
+                    f32::from(fonts.dev_reg_face.ascender())
+                        / fonts.dev_reg_face.units_per_em() as f32
+                        * size,
+                );
+                font_descent = font_descent.max(
+                    -f32::from(fonts.dev_reg_face.descender())
+                        / fonts.dev_reg_face.units_per_em() as f32
+                        * size,
+                );
+            }
+            if uses_lat {
+                font_ascent = font_ascent.max(
+                    f32::from(fonts.lat_reg_face.ascender())
+                        / fonts.lat_reg_face.units_per_em() as f32
+                        * size,
+                );
+                font_descent = font_descent.max(
+                    -f32::from(fonts.lat_reg_face.descender())
+                        / fonts.lat_reg_face.units_per_em() as f32
+                        * size,
+                );
+            }
+            let mut ink_ascent = 0.0_f32;
+            let mut ink_descent = 0.0_f32;
+            for line in &lines {
+                ink_ascent = ink_ascent.max(line.ascent);
+                ink_descent = ink_descent.max(line.descent);
+            }
+            let ascent = font_ascent.max(ink_ascent);
+            let descent = font_descent.max(ink_descent);
             let line_height = (ascent + descent).max(size * 1.35);
-            let required_height =
-                ascent + descent + line_height * (lines.len().saturating_sub(1) as f32);
+            // For single-line fields (common in compact government forms like 14 pt rules),
+            // validate against actual shaped glyph ink bounds so normal 12 pt answers aren't
+            // falsely rejected by worst-case font-wide OS/2 ascender+descender metrics.
+            let (required_height, baseline_ascent) = if lines.len() == 1 {
+                let ink_height = ink_ascent + ink_descent;
+                let fitted_ascent = if ascent + descent <= field.rect.height + 0.01 {
+                    ascent
+                } else {
+                    let extra = (field.rect.height - ink_height).max(0.0);
+                    ink_ascent + extra * 0.5
+                };
+                (ink_height, fitted_ascent)
+            } else {
+                (
+                    ascent + descent + line_height * (lines.len().saturating_sub(1) as f32),
+                    ascent,
+                )
+            };
             if required_height > field.rect.height + 0.01 {
                 return Err(FillError::field(
                     field,
@@ -150,7 +195,7 @@ pub(crate) fn render_fill_overlay(
                 }
                 let command = DrawCommand {
                     x: field.rect.x + line.left_inset,
-                    y: field.rect.y + ascent + line_index as f32 * line_height,
+                    y: field.rect.y + baseline_ascent + line_index as f32 * line_height,
                     size,
                     italic: false,
                     underline: false,
