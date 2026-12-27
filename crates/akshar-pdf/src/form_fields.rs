@@ -108,6 +108,7 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
             .unwrap_or_default();
         labels.extend(spans.iter().cloned());
         let mut candidates = printed_blanks(&spans, &labels, page);
+        candidates.extend(borderless_numbered_tables(&spans, page));
         if plain_page_geometry(&doc, page_id, page) {
             match doc.get_page_content(page_id).and_then(|bytes| Content::decode(&bytes)) {
                 Ok(content) => candidates.extend(vector_blanks(&content, &labels, page)),
@@ -231,6 +232,150 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
         }
     }
     fields
+}
+
+#[inline]
+fn is_row_marker(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(num) = trimmed.strip_suffix(')').or_else(|| trimmed.strip_suffix('.')) else {
+        return false;
+    };
+    let len = num.chars().count();
+    (1..=2).contains(&len)
+        && num
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('\u{0966}'..='\u{096F}').contains(&c))
+}
+
+/// Detect borderless tables that have a horizontal header row of >=2 column labels
+/// followed by >=2 vertically aligned numbered row markers (`१)`, `२)`, `1)`, `2.`, etc.).
+///
+/// Emits one `TableCell` suggestion per `(row, column)` cell whose region is clear of text.
+fn borderless_numbered_tables(spans: &[Label], page: &PdfFormPage) -> Vec<SuggestedField> {
+    let mut markers: Vec<&Label> = spans
+        .iter()
+        .filter(|s| is_row_marker(&s.text) && s.rect.width <= 36.0 && s.rect.height <= 28.0)
+        .collect();
+    if markers.len() < 2 {
+        return Vec::new();
+    }
+    markers.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y).then(a.rect.x.total_cmp(&b.rect.x)));
+
+    let mut used = vec![false; markers.len()];
+    let mut out = Vec::new();
+
+    for start_idx in 0..markers.len() {
+        if used[start_idx] {
+            continue;
+        }
+        let anchor = markers[start_idx];
+        let mut run = vec![anchor];
+        used[start_idx] = true;
+        let mut last_y = anchor.rect.y;
+        for (j, &cand) in markers.iter().enumerate().skip(start_idx + 1) {
+            if used[j] {
+                continue;
+            }
+            let dx = (cand.rect.x - anchor.rect.x).abs();
+            let dy = cand.rect.y - last_y;
+            if dx <= 12.0 && (12.0..=48.0).contains(&dy) {
+                run.push(cand);
+                used[j] = true;
+                last_y = cand.rect.y;
+            }
+        }
+        if run.len() < 2 {
+            continue;
+        }
+
+        // Find a header row just above the first marker (0 < gap <= 38 pt) with >=2 columns.
+        let first_y = run[0].rect.y;
+        let mut header_candidates: Vec<&Label> = spans
+            .iter()
+            .filter(|s| {
+                let gap = first_y - s.rect.y;
+                let text = s.text.trim();
+                gap > 6.0
+                    && gap <= 38.0
+                    && s.rect.x >= anchor.rect.x - 16.0
+                    && s.rect.width <= 165.0
+                    && !text.contains(['।', '॥'])
+                    && !text.ends_with([':', 'ः'])
+                    && meaningful_label(&clean_label(text))
+                    && !is_row_marker(text)
+            })
+            .collect();
+        if header_candidates.len() < 2 {
+            continue;
+        }
+        header_candidates.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
+        // Pick the bottom-most baseline group (closest to row 1) with >=2 spans.
+        let mut chosen_headers: Vec<&Label> = Vec::new();
+        for &h in header_candidates.iter().rev() {
+            let group: Vec<&Label> = header_candidates
+                .iter()
+                .copied()
+                .filter(|c| (c.rect.y - h.rect.y).abs() <= 6.0)
+                .collect();
+            if group.len() >= 2 {
+                chosen_headers = group;
+                break;
+            }
+        }
+        if chosen_headers.len() < 2 {
+            continue;
+        }
+        chosen_headers.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+
+        // Average row spacing for cell height.
+        let avg_dy = (run.last().unwrap().rect.y - run[0].rect.y) / ((run.len() - 1) as f32);
+        let cell_h = (avg_dy - 4.0).clamp(14.0, 22.0);
+        let right_edge = (page.width_pt - 40.0).max(anchor.rect.x + 200.0);
+
+        for row in &run {
+            let row_tag = row.text.trim().trim_end_matches([')', '.']);
+            let cell_y = (row.rect.y - 2.0).max(0.0);
+            for (col_idx, col) in chosen_headers.iter().enumerate() {
+                let x = if col_idx == 0 {
+                    (row.rect.x + row.rect.width + 4.0).max(col.rect.x)
+                } else {
+                    col.rect.x
+                };
+                let max_x = chosen_headers
+                    .get(col_idx + 1)
+                    .map(|next| next.rect.x - 6.0)
+                    .unwrap_or(right_edge);
+                let width = (max_x - x).min(right_edge - x);
+                if width < 24.0 || cell_y + cell_h > page.height_pt {
+                    continue;
+                }
+                let rect = FillRect {
+                    x,
+                    y: cell_y,
+                    width,
+                    height: cell_h,
+                };
+                // Skip only if a text span's vertical midpoint sits inside this cell region
+                // (avoids taller header boxes falsely blocking Row 1).
+                let occupied = spans.iter().any(|s| {
+                    let s_r = s.rect;
+                    let s_mid_y = s_r.y + s_r.height * 0.5;
+                    s_r.x < rect.x + rect.width - 2.0
+                        && s_r.x + s_r.width > rect.x + 2.0
+                        && s_mid_y >= rect.y
+                        && s_mid_y <= rect.y + rect.height
+                });
+                if occupied {
+                    continue;
+                }
+                let col_name = clean_label(&col.text);
+                let label = format!("{col_name} ({row_tag})");
+                out.push(suggestion(page, rect, label, FieldSource::TableCell, 0.70));
+            }
+        }
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1373,5 +1518,38 @@ mod tests {
         assert!(found[0].rect.width > 120.0, "got width {}", found[0].rect.width);
         assert_eq!(found[1].label, "Name");
         assert!(found[1].rect.width > 150.0, "got width {}", found[1].rect.width);
+    }
+
+    #[test]
+    fn detects_borderless_numbered_table_as_individual_cells() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let span = |x: f32, y: f32, w: f32, h: f32, text: &str| Label {
+            rect: FillRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            text: text.to_owned(),
+        };
+        let spans = vec![
+            span(50.0, 430.0, 40.0, 14.0, "Name"),
+            span(250.0, 430.0, 35.0, 14.0, "Age"),
+            span(320.0, 430.0, 55.0, 14.0, "Address"),
+            span(50.0, 456.0, 16.0, 14.0, "१)"),
+            span(50.0, 478.0, 16.0, 14.0, "२)"),
+            span(50.0, 500.0, 16.0, 14.0, "३)"),
+        ];
+        let cells = borderless_numbered_tables(&spans, &page);
+        assert_eq!(cells.len(), 9, "{cells:#?}");
+        assert_eq!(cells[0].label, "Name (१)");
+        assert_eq!(cells[1].label, "Age (१)");
+        assert_eq!(cells[2].label, "Address (१)");
+        assert_eq!(cells[8].label, "Address (३)");
+        assert!(cells.iter().all(|c| c.source == FieldSource::TableCell));
     }
 }
