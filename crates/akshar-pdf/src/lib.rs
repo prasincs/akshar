@@ -24,6 +24,7 @@ pub use fill::{
 pub use form_fields::{FieldSource, FormInspection, PdfFormPage, SuggestedField, inspect_form_fields};
 pub use form_templates::{
     FillProfile, FormClassification, FormTemplateKind, autofill_fields, classify_form_template,
+    pdf_sha256_hex,
 };
 pub use image_intake::{
     detect_image_crop_bounds, image_to_single_page_pdf, is_supported_image_bytes,

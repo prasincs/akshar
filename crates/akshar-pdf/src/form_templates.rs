@@ -8,6 +8,14 @@
 use crate::fill::{FillField, FillRect};
 use crate::form_fields::SuggestedField;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Compute lowercase hex SHA-256 digest of PDF bytes for shareable form-schema binding.
+pub fn pdf_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
 
 /// Common flat-PDF form archetypes supported by the classifier and synthetic corpus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

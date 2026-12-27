@@ -2,7 +2,8 @@
 //! IndexedDB source PDF bytes). Nothing leaves the browser; saving is strictly off
 //! by default unless the user opts in on `/fill` or via `?save=1`.
 
-use akshar_pdf::FillRect;
+use crate::form_schema::FormFieldType;
+use akshar_pdf::{FillRect, pdf_sha256_hex};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
@@ -22,6 +23,12 @@ pub struct SavedFormField {
     pub color: String,
     pub label: String,
     pub suggested: bool,
+    #[serde(default)]
+    pub field_type: FormFieldType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,20 +59,22 @@ pub struct SavedFormRecord {
     pub fields: Vec<SavedFormField>,
 }
 
-/// Deterministic 64-bit FNV-1a hex ID for local PDF deduplication (no extra crate).
+/// Collision-resistant SHA-256 lowercase hex ID for both local storage and shareable schemas.
 pub fn form_id_from_bytes(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("form-{hash:016x}")
+    pdf_sha256_hex(bytes)
 }
 
-/// Count `(filled_count, total_count)` where filled means non-empty trimmed text.
+/// Count `(filled_count, total_count)` across fillable (non-manual-only) fields.
 pub fn compute_progress(fields: &[SavedFormField]) -> (usize, usize) {
-    let total = fields.len();
-    let filled = fields.iter().filter(|f| !f.text.trim().is_empty()).count();
+    let fillable = fields.iter().filter(|f| !f.field_type.is_manual_only());
+    let mut filled = 0usize;
+    let mut total = 0usize;
+    for f in fillable {
+        total += 1;
+        if !f.text.trim().is_empty() {
+            filled += 1;
+        }
+    }
     (filled, total)
 }
 
@@ -346,12 +355,17 @@ mod tests {
             color: "#0033CC".into(),
             label: id.into(),
             suggested: true,
+            field_type: FormFieldType::Text,
+            max_length: None,
+            required: false,
         }
     }
 
     #[test]
-    fn percent_filled_handles_empty_and_whitespace() {
-        let fields = vec![field("a", "Demo"), field("b", "   "), field("c", "नमूना")];
+    fn percent_filled_handles_empty_whitespace_and_manual_only() {
+        let mut sig = field("sig", "");
+        sig.field_type = FormFieldType::Signature;
+        let fields = vec![field("a", "Demo"), field("b", "   "), field("c", "नमूना"), sig];
         let (filled, total) = compute_progress(&fields);
         assert_eq!((filled, total), (2, 3));
         let meta = SavedFormMeta {
@@ -375,9 +389,12 @@ mod tests {
     }
 
     #[test]
-    fn form_id_is_deterministic() {
-        assert_eq!(form_id_from_bytes(b"%PDF-1.4"), form_id_from_bytes(b"%PDF-1.4"));
-        assert_ne!(form_id_from_bytes(b"%PDF-1.4"), form_id_from_bytes(b"%PDF-1.5"));
+    fn form_id_is_sha256_hex() {
+        let id = form_id_from_bytes(b"%PDF-1.4");
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(id, form_id_from_bytes(b"%PDF-1.4"));
+        assert_ne!(id, form_id_from_bytes(b"%PDF-1.5"));
     }
 
     #[test]

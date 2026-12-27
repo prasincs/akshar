@@ -1,6 +1,10 @@
 //! Local, source-preserving form filling. Source bytes and answers live only in memory.
 
 use crate::api;
+use crate::form_schema::{
+    FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField, decode_schema_hash_fragment,
+    encode_schema_hash_fragment,
+};
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
@@ -73,6 +77,62 @@ struct EditorField {
     answer: FillField,
     label: String,
     suggested: bool,
+    field_type: FormFieldType,
+    max_length: Option<usize>,
+    required: bool,
+}
+
+fn editor_fields_to_schema(
+    pdf_sha256: String,
+    title: String,
+    page_count: usize,
+    fields: &[EditorField],
+) -> FormSchema {
+    FormSchema {
+        schema_version: FORM_SCHEMA_VERSION,
+        pdf_sha256,
+        title,
+        page_count,
+        fields: fields
+            .iter()
+            .map(|f| FormSchemaField {
+                id: f.answer.id.clone(),
+                page_number: f.answer.page_number,
+                label: f.label.clone(),
+                rect: f.answer.rect,
+                field_type: f.field_type,
+                max_length: f.max_length,
+                required: f.required,
+                font_size_pt: f.answer.font_size_pt,
+                color: f.answer.color.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn schema_to_editor_fields(schema: FormSchema, pages: &[PdfFormPage]) -> Vec<EditorField> {
+    schema
+        .fields
+        .into_iter()
+        .filter_map(|sf| {
+            let page = pages.iter().find(|p| p.page_number == sf.page_number)?;
+            Some(EditorField {
+                answer: FillField {
+                    id: sf.id,
+                    page_number: sf.page_number,
+                    rect: clamp_rect(sf.rect, page),
+                    text: String::new(),
+                    font_size_pt: sf.font_size_pt.clamp(4.0, 144.0),
+                    color: sf.color,
+                },
+                label: sf.label,
+                suggested: false,
+                field_type: sf.field_type,
+                max_length: sf.max_length,
+                required: sf.required,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -217,6 +277,7 @@ pub fn PdfFillPage() -> impl IntoView {
             || saved_forms::query_param("saved").is_some(),
     );
     let form_id = RwSignal::new(Option::<String>::None);
+    let pending_schema = RwSignal::new(Option::<FormSchema>::None);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -316,33 +377,59 @@ pub fn PdfFillPage() -> impl IntoView {
                     document_revision.set(sequence);
                     next_id.set_value(1);
                     warnings.set(inspection.warnings);
-                    pages.set(inspection.pages);
-                    fields.set(
-                        inspection
-                            .fields
-                            .into_iter()
-                            .map(|field| EditorField {
-                                answer: FillField {
-                                    id: field.id,
-                                    page_number: field.page_number,
-                                    rect: field.rect,
-                                    text: String::new(),
-                                    font_size_pt: suggested_font_size(&field.rect),
-                                    color: "#0033CC".into(),
-                                },
-                                label: field.label,
-                                suggested: true,
-                            })
-                            .collect(),
-                    );
+                    let loaded_pages = inspection.pages;
+                    pages.set(loaded_pages.clone());
+                    let mut applied_schema = false;
+                    if let Some(schema) = pending_schema.get_untracked() {
+                        if schema.matches_pdf_sha256(&new_id) {
+                            fields.set(schema_to_editor_fields(schema, &loaded_pages));
+                            applied_schema = true;
+                        } else {
+                            warnings.update(|w| {
+                                w.push(
+                                    "Shared schema SHA-256 did not match this PDF — ignored to prevent misaligned fields."
+                                        .into(),
+                                );
+                            });
+                        }
+                    }
+                    if !applied_schema {
+                        fields.set(
+                            inspection
+                                .fields
+                                .into_iter()
+                                .map(|field| EditorField {
+                                    answer: FillField {
+                                        id: field.id,
+                                        page_number: field.page_number,
+                                        rect: field.rect,
+                                        text: String::new(),
+                                        font_size_pt: suggested_font_size(&field.rect),
+                                        color: "#0033CC".into(),
+                                    },
+                                    label: field.label,
+                                    suggested: true,
+                                    field_type: if field.multiline {
+                                        FormFieldType::Multiline
+                                    } else {
+                                        FormFieldType::Text
+                                    },
+                                    max_length: None,
+                                    required: false,
+                                })
+                                .collect(),
+                        );
+                    }
                     if save_enabled.get_untracked() {
                         spawn_local(async move {
                             let _ = saved_forms::save_pdf_bytes(&new_id, &arc_bytes).await;
                         });
                     }
-                    notice.set(Some(
-                        "Review the suggested fields, or use Add text to place your own.".into(),
-                    ));
+                    notice.set(Some(if applied_schema {
+                        "Applied shared form schema (SHA-256 verified).".into()
+                    } else {
+                        "Review the suggested fields, or use Add text to place your own.".into()
+                    }));
                 }
                 Err(message) => error.set(Some(message)),
             }
@@ -374,6 +461,9 @@ pub fn PdfFillPage() -> impl IntoView {
                     },
                     label: format!("Text {number}"),
                     suggested: false,
+                    field_type: FormFieldType::Text,
+                    max_length: None,
+                    required: false,
                 })
             });
             selected.set(Some(id));
@@ -699,6 +789,9 @@ pub fn PdfFillPage() -> impl IntoView {
                 color: f.answer.color,
                 label: f.label,
                 suggested: f.suggested,
+                field_type: f.field_type,
+                max_length: f.max_length,
+                required: f.required,
             })
             .collect();
         let (filled_count, total_count) = saved_forms::compute_progress(&saved_fields);
@@ -717,6 +810,25 @@ pub fn PdfFillPage() -> impl IntoView {
             spawn_local(async move {
                 let _ = saved_forms::save_pdf_bytes(&id, &bytes).await;
             });
+        }
+    });
+
+    // Check URL hash fragment for a shared answer-free #schema=<base64url> payload
+    Effect::new(move |_| {
+        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok())
+            && let Some(parsed) = decode_schema_hash_fragment(&hash)
+        {
+            match parsed {
+                Ok(schema) => {
+                    notice.set(Some(format!(
+                        "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
+                        schema.title,
+                        &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
+                    )));
+                    pending_schema.set(Some(schema));
+                }
+                Err(msg) => error.set(Some(msg)),
+            }
         }
     });
 
@@ -793,6 +905,9 @@ pub fn PdfFillPage() -> impl IntoView {
                                 },
                                 label: f.label,
                                 suggested: f.suggested,
+                                field_type: f.field_type,
+                                max_length: f.max_length,
+                                required: f.required,
                             })
                             .collect(),
                     );
@@ -829,6 +944,10 @@ pub fn PdfFillPage() -> impl IntoView {
                             "page_number": f.answer.page_number,
                             "label": f.label,
                             "suggested": f.suggested,
+                            "field_type": f.field_type.as_str(),
+                            "manual_only": f.field_type.is_manual_only(),
+                            "max_length": f.max_length,
+                            "required": f.required,
                             "text": f.answer.text,
                             "font_size_pt": f.answer.font_size_pt,
                             "color": f.answer.color,
@@ -842,8 +961,12 @@ pub fn PdfFillPage() -> impl IntoView {
                     })
                     .collect()
             });
-            let total_count = field_list.len();
-            let filled_count = field_list
+            let fillable_fields: Vec<&Value> = field_list
+                .iter()
+                .filter(|f| !f.get("manual_only").and_then(|v| v.as_bool()).unwrap_or(false))
+                .collect();
+            let total_count = fillable_fields.len();
+            let filled_count = fillable_fields
                 .iter()
                 .filter(|f| {
                     f.get("text")
@@ -1086,6 +1209,9 @@ pub fn PdfFillPage() -> impl IntoView {
                     },
                     label: label.clone(),
                     suggested: false,
+                    field_type: FormFieldType::Text,
+                    max_length: None,
+                    required: false,
                 });
             });
             selected.set(Some(id.clone()));
@@ -1144,12 +1270,72 @@ pub fn PdfFillPage() -> impl IntoView {
         },
     );
 
+    let mcp_export_schema_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_export_schema",
+        "Export the answer-free, SHA-256-bound FormSchema JSON (labels, rects, field types, max_length, required) for sharing or reuse.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            let Some(sha) = form_id.get_untracked() else {
+                return Err("No PDF is currently loaded in /fill.".into());
+            };
+            let schema = fields.with_untracked(|all| {
+                editor_fields_to_schema(
+                    sha,
+                    filename.get_untracked(),
+                    pages.with_untracked(|p| p.len()),
+                    all,
+                )
+            });
+            serde_json::to_value(&schema).map_err(|e| e.to_string())
+        },
+    );
+
+    let mcp_import_schema_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_import_schema",
+        "Import a FormSchema JSON definition into the loaded PDF. Rejects SHA-256 mismatches unless force=true.",
+        json!({
+            "type": "object",
+            "required": ["schema"],
+            "properties": {
+                "schema": { "type": "object" },
+                "force": { "type": "boolean" }
+            }
+        }),
+        move |args| {
+            let Some(sha) = form_id.get_untracked() else {
+                return Err("No PDF is currently loaded in /fill.".into());
+            };
+            let schema_val = args
+                .get("schema")
+                .ok_or_else(|| "Missing required object 'schema'.".to_string())?;
+            let schema: FormSchema = serde_json::from_value(schema_val.clone())
+                .map_err(|e| format!("Invalid FormSchema JSON: {e}"))?;
+            if schema.schema_version != FORM_SCHEMA_VERSION {
+                return Err(format!(
+                    "Unsupported schema_version {} (expected {FORM_SCHEMA_VERSION}).",
+                    schema.schema_version
+                ));
+            }
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !force && !schema.matches_pdf_sha256(&sha) {
+                return Err("Schema pdf_sha256 does not match the loaded PDF.".into());
+            }
+            let page_snapshot = pages.get_untracked();
+            let applied = schema_to_editor_fields(schema, &page_snapshot);
+            let count = applied.len();
+            fields.set(applied);
+            Ok(json!({ "ok": true, "applied_fields": count, "pdf_sha256": sha }))
+        },
+    );
+
     on_cleanup(move || {
         webmcp::unregister_tool_owned("akshar_fill_list_fields", mcp_list_owner);
         webmcp::unregister_tool_owned("akshar_fill_set_fields", mcp_set_owner);
         webmcp::unregister_tool_owned("akshar_fill_add_field", mcp_add_owner);
         webmcp::unregister_tool_owned("akshar_fill_preview", mcp_preview_owner);
         webmcp::unregister_tool_owned("akshar_fill_download", mcp_download_owner);
+        webmcp::unregister_tool_owned("akshar_fill_export_schema", mcp_export_schema_owner);
+        webmcp::unregister_tool_owned("akshar_fill_import_schema", mcp_import_schema_owner);
         drag_move.remove();
         drag_up.remove();
         drag_cancel.remove();
@@ -1310,6 +1496,96 @@ pub fn PdfFillPage() -> impl IntoView {
                     </aside>
                 </div>
             </Show>
+            <Show when=move || !pages.get().is_empty()>
+                <div class="row" style="gap: 0.5rem; flex-wrap: wrap; margin: 0.6rem 0;" data-testid="pdf-fill-schema-bar">
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="pdf-fill-copy-schema-link"
+                        on:click=move |_| {
+                            let Some(sha) = form_id.get_untracked() else { return; };
+                            let schema = fields.with_untracked(|all| {
+                                editor_fields_to_schema(sha, filename.get_untracked(), pages.with_untracked(|p| p.len()), all)
+                            });
+                            match encode_schema_hash_fragment(&schema) {
+                                Ok(frag) => {
+                                    if let Some(window) = web_sys::window() {
+                                        let base = window.location().href().unwrap_or_default();
+                                        let base = base.split('#').next().unwrap_or(&base);
+                                        let link = format!("{base}#{frag}");
+                                        let promise = window.navigator().clipboard().write_text(&link);
+                                        notice.set(Some("Copied shareable form schema link (no answers included).".into()));
+                                        spawn_local(async move { let _ = JsFuture::from(promise).await; });
+                                    }
+                                }
+                                Err(msg) => error.set(Some(msg)),
+                            }
+                        }
+                    >
+                        "Copy schema link"
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="pdf-fill-export-schema"
+                        on:click=move |_| {
+                            let Some(sha) = form_id.get_untracked() else { return; };
+                            let schema = fields.with_untracked(|all| {
+                                editor_fields_to_schema(sha, filename.get_untracked(), pages.with_untracked(|p| p.len()), all)
+                            });
+                            if let Ok(json_bytes) = serde_json::to_vec_pretty(&schema)
+                                && let Ok(url) = blob_url(&json_bytes, "application/json")
+                            {
+                                let _ = download_pdf(&url, "form-map.json");
+                                notice.set(Some("Downloaded form-map.json (SHA-256 bound, no answers).".into()));
+                            }
+                        }
+                    >
+                        "Export form-map.json"
+                    </button>
+                    <label class="btn btn-sm" style="cursor: pointer;" data-testid="pdf-fill-import-schema-label">
+                        "Import form-map.json"
+                        <input
+                            type="file"
+                            accept="application/json,.json"
+                            style="display: none;"
+                            data-testid="pdf-fill-import-schema"
+                            on:change=move |ev| {
+                                let Some(file) = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    .and_then(|i| i.files())
+                                    .and_then(|f| f.get(0))
+                                else {
+                                    return;
+                                };
+                                spawn_local(async move {
+                                    let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
+                                        error.set(Some("Could not read schema JSON file.".into()));
+                                        return;
+                                    };
+                                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                                    let schema: FormSchema = match serde_json::from_slice(&bytes) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            error.set(Some(format!("Invalid form-map.json: {e}")));
+                                            return;
+                                        }
+                                    };
+                                    let Some(sha) = form_id.get_untracked() else { return; };
+                                    if !schema.matches_pdf_sha256(&sha) {
+                                        error.set(Some("Schema SHA-256 does not match this PDF. Import blocked to avoid misaligned fields.".into()));
+                                        return;
+                                    }
+                                    let applied = schema_to_editor_fields(schema, &pages.get_untracked());
+                                    fields.set(applied);
+                                    notice.set(Some("Imported form-map.json (SHA-256 verified).".into()));
+                                });
+                            }
+                        />
+                    </label>
+                </div>
+            </Show>
             <SdkEmbedPanel />
         </div>
     }
@@ -1465,6 +1741,24 @@ fn FieldInspector(
                 field.answer.text = value;
                 return;
             }
+            if property == "label" {
+                field.label = value;
+                return;
+            }
+            if property == "field_type" {
+                if let Some(ft) = FormFieldType::from_label(&value) {
+                    field.field_type = ft;
+                }
+                return;
+            }
+            if property == "max_length" {
+                field.max_length = value.trim().parse::<usize>().ok().filter(|n| *n > 0);
+                return;
+            }
+            if property == "required" {
+                field.required = value == "true";
+                return;
+            }
             let Ok(number) = value.parse::<f32>() else {
                 return;
             };
@@ -1492,6 +1786,29 @@ fn FieldInspector(
         <Show when=move || field().is_some()>
             <fieldset class="pdf-fill-inspector" disabled=move || previewing.get()>
                 <legend>{move || field().map(|f| f.label).unwrap_or_default()}</legend>
+                <label>"Label"<input class="input" type="text" data-testid="pdf-fill-inspector-label"
+                    prop:value=move || field().map(|f| f.label).unwrap_or_default()
+                    on:input=move |ev| edit.run(("label", api::event_target_value(&ev))) /></label>
+                <div class="pdf-fill-size-controls">
+                    <label>"Type"<select class="select" data-testid="pdf-fill-field-type"
+                        prop:value=move || field().map(|f| f.field_type.as_str()).unwrap_or("text")
+                        on:change=move |ev| edit.run(("field_type", api::event_target_value(&ev)))>
+                        <For each=|| FormFieldType::ALL.iter().copied() key=|ft| ft.as_str()
+                            children=|ft| view! { <option value=ft.as_str()>{ft.label()}</option> } />
+                    </select></label>
+                    <label>"Max length"<input class="input" type="number" min="1" placeholder="No limit" data-testid="pdf-fill-max-length"
+                        prop:value=move || field().and_then(|f| f.max_length).map(|n| n.to_string()).unwrap_or_default()
+                        on:change=move |ev| edit.run(("max_length", api::event_target_value(&ev))) /></label>
+                </div>
+                <label style="display:flex;align-items:center;gap:.4rem;font-size:.85rem;">
+                    <input type="checkbox" data-testid="pdf-fill-required"
+                        prop:checked=move || field().is_some_and(|f| f.required)
+                        on:change=move |ev| {
+                            let checked = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).is_some_and(|i| i.checked());
+                            edit.run(("required", checked.to_string()));
+                        } />
+                    "Required field"
+                </label>
                 <label>"Answer"<textarea class="input" data-testid="pdf-fill-inspector-answer" wrap="off"
                     prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
                     on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
