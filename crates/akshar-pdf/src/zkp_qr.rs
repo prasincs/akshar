@@ -72,6 +72,63 @@ pub fn sanitize_issuer_label(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZkpQrLink {
+    pub mode: QrStampMode,
+    pub issuer: String,
+    pub doc_sha_prefix: String,
+    pub short_nullifier: String,
+}
+
+/// Parse a `#zkp=v1&m=...&i=...&d=...&n=...` URL hash fragment scanned from a QR stamp.
+pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
+    let trimmed = hash.strip_prefix('#').unwrap_or(hash);
+    if !trimmed.starts_with("zkp=v1") {
+        return None;
+    }
+    let mut mode = QrStampMode::SecondaryFactor;
+    let mut issuer = "AKSHAR".to_owned();
+    let mut doc_sha_prefix = String::new();
+    let mut short_nullifier = String::new();
+    for pair in trimmed.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "m" => {
+                    mode = if v == "in_lieu" {
+                        QrStampMode::InLieuOfFingerprint
+                    } else {
+                        QrStampMode::SecondaryFactor
+                    };
+                }
+                "i" => issuer = sanitize_issuer_label(v),
+                "d" => {
+                    doc_sha_prefix = v
+                        .chars()
+                        .filter(|c| c.is_ascii_hexdigit())
+                        .take(64)
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                }
+                "n" => {
+                    short_nullifier = v
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(16)
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(ZkpQrLink {
+        mode,
+        issuer,
+        doc_sha_prefix,
+        short_nullifier,
+    })
+}
+
 /// Build a zero-PII verification URL fragment suitable for encoding in a printed QR stamp.
 pub fn build_zkp_verification_url(
     base_url: &str,
@@ -401,5 +458,23 @@ mod tests {
     fn sanitizes_issuer_label() {
         assert_eq!(sanitize_issuer_label("secondfactor.ai\n\u{202E}evil"), "secondfactor.aievil");
         assert_eq!(sanitize_issuer_label("!!!"), "AKSHAR");
+    }
+
+    #[test]
+    fn roundtrips_zkp_qr_hash_fragment() {
+        let url = build_zkp_verification_url(
+            "https://nextdoorhacker.com/akshar/fill",
+            QrStampMode::InLieuOfFingerprint,
+            "secondfactor.ai",
+            "0123456789abcdef0123456789abcdef",
+            Some("abcdef1234"),
+        );
+        let hash = url.split_once('#').unwrap().1;
+        let parsed = parse_zkp_verification_hash(hash).unwrap();
+        assert_eq!(parsed.mode, QrStampMode::InLieuOfFingerprint);
+        assert_eq!(parsed.issuer, "secondfactor.ai");
+        assert_eq!(parsed.doc_sha_prefix, "0123456789abcdef");
+        assert_eq!(parsed.short_nullifier, "abcdef1234");
+        assert!(parse_zkp_verification_hash("#schema=abc").is_none());
     }
 }

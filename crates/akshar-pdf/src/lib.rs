@@ -61,6 +61,6 @@ pub use zkp_poc::{
     build_merkle_tree_proof, prove_identity_poc, verify_identity_poc,
 };
 pub use zkp_qr::{
-    QrStampMode, QrStampSpec, build_zkp_verification_url, render_zkp_qr_stamp_png,
-    sanitize_issuer_label,
+    QrStampMode, QrStampSpec, ZkpQrLink, build_zkp_verification_url, parse_zkp_verification_hash,
+    render_zkp_qr_stamp_png, sanitize_issuer_label,
 };

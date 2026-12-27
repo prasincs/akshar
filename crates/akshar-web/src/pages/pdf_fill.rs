@@ -12,8 +12,9 @@ use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
-    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, build_zkp_verification_url, fill_pdf,
-    inspect_form_fields, render_page_png, render_zkp_qr_stamp_png,
+    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink, build_zkp_verification_url,
+    fill_pdf, inspect_form_fields, parse_zkp_verification_hash, render_page_png,
+    render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -424,6 +425,7 @@ pub fn PdfFillPage() -> impl IntoView {
     let draft_id = RwSignal::new(Option::<String>::None);
     let form_id = RwSignal::new(Option::<String>::None);
     let pending_schema = RwSignal::new(Option::<FormSchema>::None);
+    let scanned_zkp = RwSignal::new(Option::<ZkpQrLink>::None);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -1053,21 +1055,24 @@ pub fn PdfFillPage() -> impl IntoView {
         });
     });
 
-    // Check URL hash fragment for a shared answer-free #schema=<base64url> payload
+    // Check URL hash fragment for a shared answer-free #schema=<base64url> or scanned #zkp=v1 QR stamp
     Effect::new(move |_| {
-        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok())
-            && let Some(parsed) = decode_schema_hash_fragment(&hash)
-        {
-            match parsed {
-                Ok(schema) => {
-                    notice.set(Some(format!(
-                        "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
-                        schema.title,
-                        &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
-                    )));
-                    pending_schema.set(Some(schema));
+        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok()) {
+            if let Some(parsed) = decode_schema_hash_fragment(&hash) {
+                match parsed {
+                    Ok(schema) => {
+                        notice.set(Some(format!(
+                            "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
+                            schema.title,
+                            &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
+                        )));
+                        pending_schema.set(Some(schema));
+                    }
+                    Err(msg) => error.set(Some(msg)),
                 }
-                Err(msg) => error.set(Some(msg)),
+            }
+            if let Some(link) = parse_zkp_verification_hash(&hash) {
+                scanned_zkp.set(Some(link));
             }
         }
     });
@@ -1762,6 +1767,44 @@ pub fn PdfFillPage() -> impl IntoView {
                     } />
                 <span>{move || if busy.get() { "Opening PDF…".to_string() } else { filename.get() }}</span>
             </section>
+            <Show when=move || scanned_zkp.get().is_some()>
+                {move || scanned_zkp.get().map(|zkp| {
+                    let is_in_lieu = zkp.mode == QrStampMode::InLieuOfFingerprint;
+                    let prefix = zkp.doc_sha_prefix.clone();
+                    let match_text = move || {
+                        if prefix.is_empty() {
+                            "No PDF hash attached (demo stamp). Open a PDF to bind one.".to_string()
+                        } else if let Some(loaded) = form_id.get() {
+                            if loaded.to_ascii_lowercase().starts_with(&prefix) {
+                                format!("✓ Loaded PDF matches stamp hash ({prefix}…)")
+                            } else {
+                                format!("⚠ Loaded PDF does NOT match stamp hash ({prefix}…)")
+                            }
+                        } else {
+                            format!("Stamp bound to PDF SHA-256: {prefix}… — drop that PDF below to verify.")
+                        }
+                    };
+                    view! {
+                        <div
+                            class=if is_in_lieu { "pdf-fill-warning" } else { "pdf-fill-notice" }
+                            role="status"
+                            data-testid="pdf-fill-zkp-banner"
+                        >
+                            <strong>
+                                {if is_in_lieu {
+                                    "Scanned QR Stamp · DEMO in lieu of wet print (NOT AUDITED)"
+                                } else {
+                                    "Scanned QR Stamp · 2FA secondary factor (+ wet print required)"
+                                }}
+                            </strong>
+                            <div>
+                                {format!("Issuer: {} · Ref: {}", zkp.issuer, zkp.short_nullifier)}
+                            </div>
+                            <div>{match_text}</div>
+                        </div>
+                    }
+                })}
+            </Show>
             <Show when=move || error.get().is_some()>
                 <p class="pdf-fill-error" role="alert" data-testid="pdf-fill-error">{move || error.get().unwrap_or_default()}</p>
             </Show>
