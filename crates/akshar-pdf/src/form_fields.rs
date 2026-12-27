@@ -842,7 +842,9 @@ fn nearby_label(rect: FillRect, labels: &[Label]) -> Option<String> {
 }
 
 fn clean_label(text: &str) -> String {
-    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '_' | '.' | '·' | '…'))
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '.' | '·' | '…'))
+        .trim_end_matches([':', 'ः', '?', '？'])
+        .trim()
         .to_string()
 }
 

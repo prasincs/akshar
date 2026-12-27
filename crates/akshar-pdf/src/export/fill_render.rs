@@ -41,11 +41,12 @@ fn prepare_line(
         let mut cursor = segment_x;
         for (glyph, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
             if glyph.glyph_id == 0 {
-                return Err(FillError::field(
-                    field,
-                    "MISSING_GLYPH",
-                    "an answer character is not supported by the bundled fonts",
-                ));
+                let message = if akshar_transcode::has_bengali_unicode(line) {
+                    "Bangla/Bengali glyphs are not yet bundled for PDF export (only Devanagari and Latin fonts are embedded)"
+                } else {
+                    "an answer character is not supported by the bundled fonts"
+                };
+                return Err(FillError::field(field, "MISSING_GLYPH", message));
             }
             if let Some(bounds) =
                 face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(glyph.glyph_id as u16))

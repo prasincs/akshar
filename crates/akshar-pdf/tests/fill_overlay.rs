@@ -131,6 +131,7 @@ fn preserves_original_streams_images_boxes_and_other_pages() {
         &source,
         &FillRequest {
             fields: vec![field.clone()],
+            ..Default::default()
         },
         &fonts(),
     )
@@ -186,6 +187,7 @@ fn positions_answers_on_cropped_and_rotated_pages() {
             &source,
             &FillRequest {
                 fields: vec![field.clone()],
+                ..Default::default()
             },
             &fonts(),
         )
@@ -203,6 +205,7 @@ fn mixed_unicode_multiline_answers_round_trip() {
         &source,
         &FillRequest {
             fields: vec![field.clone()],
+            ..Default::default()
         },
         &fonts(),
     )
@@ -234,6 +237,7 @@ fn blank_fields_return_identical_source_bytes() {
         &source,
         &FillRequest {
             fields: vec![field],
+            ..Default::default()
         },
         &fonts(),
     )
@@ -269,6 +273,7 @@ fn glyph_ink_bounds_are_checked_beyond_text_advance() {
             &source,
             &FillRequest {
                 fields: vec![field],
+                ..Default::default()
             },
             &bundle,
         )
@@ -289,6 +294,7 @@ fn glyph_ink_bounds_are_checked_beyond_text_advance() {
         &source,
         &FillRequest {
             fields: vec![field.clone()],
+            ..Default::default()
         },
         &bundle,
     )
@@ -381,6 +387,7 @@ fn invalid_fields_fail_before_any_output_is_returned() {
             &source,
             &FillRequest {
                 fields: vec![field],
+                ..Default::default()
             },
             &fonts(),
         )
@@ -392,6 +399,7 @@ fn invalid_fields_fail_before_any_output_is_returned() {
         &source,
         &FillRequest {
             fields: vec![answer(), answer()],
+            ..Default::default()
         },
         &fonts(),
     )
@@ -416,6 +424,7 @@ fn widget_overlap_is_rejected_instead_of_hiding_the_answer() {
         &source,
         &FillRequest {
             fields: vec![answer()],
+            ..Default::default()
         },
         &fonts(),
     )

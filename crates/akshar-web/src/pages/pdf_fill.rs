@@ -527,6 +527,7 @@ pub fn PdfFillPage() -> impl IntoView {
         };
         let request = FillRequest {
             fields: fields.with_untracked(|all| all.iter().map(|f| f.answer.clone()).collect()),
+            ..Default::default()
         };
         let print_window = if action == "print" {
             match web_sys::window().and_then(|w| {
@@ -853,7 +854,7 @@ fn FieldInspector(
                 return;
             }
             match property {
-                "font_size" => field.answer.font_size_pt = number.clamp(6.0, 72.0),
+                "font_size" => field.answer.font_size_pt = number.clamp(4.0, 144.0),
                 "x" => field.answer.rect.x = number,
                 "y" => field.answer.rect.y = number,
                 "width" => field.answer.rect.width = number,
@@ -877,9 +878,9 @@ fn FieldInspector(
                     prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
                     on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
                 <div class="pdf-fill-size-controls">
-                    <label>"Text size"<input class="input" type="number" min="6" max="72" step="0.5" data-testid="pdf-fill-font-size"
+                    <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
                         prop:value=move || field().map(|f| f.answer.font_size_pt.to_string()).unwrap_or_default()
-                        on:input=move |ev| edit.run(("font_size",api::event_target_value(&ev))) /></label>
+                        on:change=move |ev| edit.run(("font_size",api::event_target_value(&ev))) /></label>
                     <label>"Ink color"<select class="select" data-testid="pdf-fill-color" prop:value=move || field().map(|f| f.answer.color).unwrap_or_default()
                         on:change=move |ev| edit.run(("color",api::event_target_value(&ev)))>
                         <option value="#0033CC">"Blue"</option><option value="#000000">"Black"</option>
@@ -894,7 +895,7 @@ fn FieldInspector(
                                         let n=match key {"x"=>f.answer.rect.x,"y"=>f.answer.rect.y,"width"=>f.answer.rect.width,_=>f.answer.rect.height};
                                         format!("{n:.1}")
                                     }).unwrap_or_default()
-                                    on:input=move |ev| edit.run((key,api::event_target_value(&ev))) /></label>
+                                    on:change=move |ev| edit.run((key,api::event_target_value(&ev))) /></label>
                             } />
                     </div>
                 </details>

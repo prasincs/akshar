@@ -44,10 +44,24 @@ fn default_color() -> String {
     "#0033CC".to_owned()
 }
 
+/// Answer text encoding used when rendering overlay text into the exported PDF.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillExportEncoding {
+    /// Standard shaped Unicode (Devanagari / Latin via bundled Noto fonts).
+    #[default]
+    Unicode,
+    /// Transcode Devanagari answers through `akshar_transcode::unicode_to_preeti`
+    /// before laying out the overlay (reuses the existing reverse Preeti encoder).
+    PreetiLegacy,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillRequest {
     pub fields: Vec<FillField>,
+    #[serde(default)]
+    pub encoding: FillExportEncoding,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +76,8 @@ pub struct FilledFieldReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FillReport {
     pub page_count: usize,
+    #[serde(default)]
+    pub encoding: FillExportEncoding,
     pub filled_fields: Vec<FilledFieldReport>,
     pub skipped_field_ids: Vec<String>,
 }
@@ -209,17 +225,20 @@ fn number(doc: &Document, value: &Object) -> Result<f32, FillError> {
     Ok(n)
 }
 
-fn rect_array(doc: &Document, value: &Object) -> Result<[f32; 4], FillError> {
+fn raw_rect_corners(doc: &Document, value: &Object) -> Result<[f32; 4], FillError> {
     let values = resolve(doc, value)?.as_array().map_err(pdf_error)?;
     if values.len() != 4 {
         return Err(pdf_error("a page rectangle must contain four coordinates"));
     }
-    let rect = [
-        number(doc, &values[0])?,
-        number(doc, &values[1])?,
-        number(doc, &values[2])?,
-        number(doc, &values[3])?,
-    ];
+    let a = number(doc, &values[0])?;
+    let b = number(doc, &values[1])?;
+    let c = number(doc, &values[2])?;
+    let d = number(doc, &values[3])?;
+    Ok([a.min(c), b.min(d), a.max(c), b.max(d)])
+}
+
+fn rect_array(doc: &Document, value: &Object) -> Result<[f32; 4], FillError> {
+    let rect = raw_rect_corners(doc, value)?;
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return Err(pdf_error("empty or inverted page rectangle"));
     }
@@ -320,19 +339,29 @@ fn check_widget_overlap(
         return Ok(());
     };
     for object in resolve(doc, annotations)?.as_array().map_err(pdf_error)? {
-        let annotation = resolve(doc, object)?.as_dict().map_err(pdf_error)?;
-        if annotation
+        // Tolerate deleted/null indirect `/Annots` entries (ISO 32000-1 §7.3.9).
+        let Ok(resolved) = resolve(doc, object) else {
+            continue;
+        };
+        let Ok(annotation) = resolved.as_dict() else {
+            continue;
+        };
+        let subtype = annotation
             .get(b"Subtype")
             .ok()
-            .and_then(|o| o.as_name().ok())
-            != Some(b"Widget")
-        {
+            .and_then(|o| resolve(doc, o).ok())
+            .and_then(|o| o.as_name().ok());
+        if subtype != Some(b"Widget") {
             continue;
         }
         let Ok(rect) = annotation.get(b"Rect") else {
             continue;
         };
-        let [x0, y0, x1, y1] = rect_array(doc, rect)?;
+        let [x0, y0, x1, y1] = raw_rect_corners(doc, rect)?;
+        // Skip hidden zero-area widgets (`/Rect [0 0 0 0]`) commonly left by form tools.
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
         let (ax, ay) = page.user_to_visual(x0, y0);
         let (bx, by) = page.user_to_visual(x1, y1);
         let r = field.rect;
@@ -412,13 +441,32 @@ pub fn fill_pdf(
             pdf_bytes: source.to_vec(),
             report: FillReport {
                 page_count: pages.len(),
+                encoding: request.encoding,
                 filled_fields: Vec::new(),
                 skipped_field_ids: skipped,
             },
         });
     }
     let dimensions: Vec<_> = pages.iter().map(|p| (p.width, p.height)).collect();
-    let (overlay_bytes, filled_fields) = render_fill_overlay(&dimensions, &request.fields, fonts)?;
+    let encoded_fields: std::borrow::Cow<'_, [FillField]> = match request.encoding {
+        FillExportEncoding::Unicode => std::borrow::Cow::Borrowed(&request.fields),
+        FillExportEncoding::PreetiLegacy => std::borrow::Cow::Owned(
+            request
+                .fields
+                .iter()
+                .map(|f| {
+                    let mut cloned = f.clone();
+                    if !cloned.text.is_empty() && akshar_transcode::contains_devanagari(&cloned.text)
+                    {
+                        cloned.text = akshar_transcode::unicode_to_preeti(&cloned.text);
+                    }
+                    cloned
+                })
+                .collect(),
+        ),
+    };
+    let (overlay_bytes, filled_fields) =
+        render_fill_overlay(&dimensions, &encoded_fields, fonts)?;
     let mut overlay = Document::load_mem(&overlay_bytes).map_err(pdf_error)?;
     overlay.renumber_objects_with(doc.max_id + 1);
     let overlay_pages: Vec<_> = overlay.get_pages().values().copied().collect();
@@ -465,12 +513,37 @@ pub fn fill_pdf(
         }
         xobjects.set(name.as_bytes(), form_id);
         resources.set("XObject", xobjects);
-        // Isolate any transform, clipping, or color left by the original content.
-        let prefix_id = doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
+        // Isolate any transform, clipping, or color left by the original content,
+        // balancing unbalanced `q`/`Q` pairs (e.g. unclosed `q` or excess `Q` in scans).
+        let (prefix_qs, suffix_qs) = match doc
+            .get_page_content(page.page_id)
+            .and_then(|bytes| lopdf::content::Content::decode(&bytes))
+        {
+            Ok(decoded) => {
+                let mut depth = 0i64;
+                let mut min_depth = 0i64;
+                for op in &decoded.operations {
+                    match op.operator.as_str() {
+                        "q" => depth += 1,
+                        "Q" => {
+                            depth -= 1;
+                            min_depth = min_depth.min(depth);
+                        }
+                        _ => {}
+                    }
+                }
+                let p = (1 - min_depth).clamp(1, 64) as usize;
+                let s = (p as i64 + depth).clamp(0, 128) as usize;
+                (p, s)
+            }
+            Err(_) => (1, 1),
+        };
+        let prefix_id = doc.add_object(Stream::new(Dictionary::new(), "q\n".repeat(prefix_qs).into_bytes()));
         let [a, b, c, d, e, f] = page.overlay_matrix();
+        let suffix_pops = "Q\n".repeat(suffix_qs);
         let suffix_id = doc.add_object(Stream::new(
             Dictionary::new(),
-            format!("\nQ\nq\n{a} {b} {c} {d} {e} {f} cm\n/{name} Do\nQ\n").into_bytes(),
+            format!("\n{suffix_pops}q\n{a} {b} {c} {d} {e} {f} cm\n/{name} Do\nQ\n").into_bytes(),
         ));
         let mut contents = vec![Object::Reference(prefix_id)];
         contents.extend(
@@ -493,6 +566,7 @@ pub fn fill_pdf(
         pdf_bytes,
         report: FillReport {
             page_count: pages.len(),
+            encoding: request.encoding,
             filled_fields,
             skipped_field_ids: skipped,
         },

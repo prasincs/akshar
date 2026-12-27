@@ -97,7 +97,10 @@ fn main() -> Result<()> {
             color: "#0033CC".into(),
         });
     }
-    let request = FillRequest { fields };
+    let request = FillRequest {
+        fields,
+        ..Default::default()
+    };
     let filled = fill_pdf(&source, &request, &fonts())?;
     std::fs::write(out_dir.join("synthetic-form.pdf"), &source)?;
     std::fs::write(out_dir.join("synthetic-filled.pdf"), &filled.pdf_bytes)?;
