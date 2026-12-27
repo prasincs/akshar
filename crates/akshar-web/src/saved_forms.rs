@@ -2,7 +2,8 @@
 //! IndexedDB source PDF bytes). Nothing leaves the browser; saving is strictly off
 //! by default unless the user opts in on `/fill` or via `?save=1`.
 
-use akshar_pdf::FillRect;
+use crate::form_schema::FormFieldType;
+use akshar_pdf::{FillRect, pdf_sha256_hex};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
@@ -22,11 +23,19 @@ pub struct SavedFormField {
     pub color: String,
     pub label: String,
     pub suggested: bool,
+    #[serde(default)]
+    pub field_type: FormFieldType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedFormMeta {
     pub id: String,
+    #[serde(default)]
+    pub pdf_sha256: String,
     pub filename: String,
     pub page_count: usize,
     pub updated_at_ms: f64,
@@ -52,20 +61,42 @@ pub struct SavedFormRecord {
     pub fields: Vec<SavedFormField>,
 }
 
-/// Deterministic 64-bit FNV-1a hex ID for local PDF deduplication (no extra crate).
+/// Collision-resistant SHA-256 lowercase hex digest of the source PDF bytes.
 pub fn form_id_from_bytes(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("form-{hash:016x}")
+    pdf_sha256_hex(bytes)
 }
 
-/// Count `(filled_count, total_count)` where filled means non-empty trimmed text.
+/// Generate a unique draft ID decoupled from the source PDF hash so starting
+/// a second application from the same blank template never overwrites the first.
+pub fn new_draft_id(pdf_sha256: &str, now_ms: f64, seq: u64) -> String {
+    let prefix: String = pdf_sha256
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(12)
+        .collect();
+    let ts = if now_ms.is_finite() && now_ms > 0.0 {
+        now_ms as u64
+    } else {
+        0
+    };
+    #[cfg(target_arch = "wasm32")]
+    let rand_bits = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
+    #[cfg(not(target_arch = "wasm32"))]
+    let rand_bits = 0u32;
+    format!("draft-{prefix}-{ts:x}-{seq:x}-{rand_bits:08x}")
+}
+
+/// Count `(filled_count, total_count)` across fillable (non-manual-only) fields.
 pub fn compute_progress(fields: &[SavedFormField]) -> (usize, usize) {
-    let total = fields.len();
-    let filled = fields.iter().filter(|f| !f.text.trim().is_empty()).count();
+    let fillable = fields.iter().filter(|f| !f.field_type.is_manual_only());
+    let mut filled = 0usize;
+    let mut total = 0usize;
+    for f in fillable {
+        total += 1;
+        if !f.text.trim().is_empty() {
+            filled += 1;
+        }
+    }
     (filled, total)
 }
 
@@ -130,34 +161,42 @@ pub fn get_saved_form(_id: &str) -> Option<SavedFormRecord> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn save_form_record(record: SavedFormRecord) {
-    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
-        return;
-    };
+pub fn save_form_record(record: SavedFormRecord) -> Result<(), String> {
+    let storage = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .ok_or_else(|| "localStorage is unavailable in this browser.".to_string())?;
     let mut records = list_saved_forms();
     upsert_record(&mut records, record);
-    if let Ok(json) = serde_json::to_string(&records) {
-        let _ = storage.set_item(STORAGE_KEY, &json);
-    }
+    let json = serde_json::to_string(&records)
+        .map_err(|e| format!("Failed serializing saved form metadata: {e}"))?;
+    storage
+        .set_item(STORAGE_KEY, &json)
+        .map_err(|e| format!("Could not save form metadata to localStorage: {e:?}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_form_record(_record: SavedFormRecord) {}
+pub fn save_form_record(_record: SavedFormRecord) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(target_arch = "wasm32")]
-pub fn delete_form_record(id: &str) {
-    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
-        return;
-    };
+pub fn delete_form_record(id: &str) -> Result<(), String> {
+    let storage = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .ok_or_else(|| "localStorage is unavailable in this browser.".to_string())?;
     let mut records = list_saved_forms();
     remove_record(&mut records, id);
-    if let Ok(json) = serde_json::to_string(&records) {
-        let _ = storage.set_item(STORAGE_KEY, &json);
-    }
+    let json = serde_json::to_string(&records)
+        .map_err(|e| format!("Failed serializing saved form index: {e}"))?;
+    storage
+        .set_item(STORAGE_KEY, &json)
+        .map_err(|e| format!("Could not remove form metadata from localStorage: {e:?}"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn delete_form_record(_id: &str) {}
+pub fn delete_form_record(_id: &str) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(target_arch = "wasm32")]
 mod idb {
@@ -166,15 +205,76 @@ mod idb {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen_futures::JsFuture;
-    use web_sys::{IdbDatabase, IdbTransactionMode};
+    use web_sys::{IdbDatabase, IdbTransaction, IdbTransactionMode};
+
+    fn format_js_err(err: wasm_bindgen::JsValue) -> String {
+        err.as_string().unwrap_or_else(|| {
+            js_sys::Reflect::get(&err, &"message".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| format!("{err:?}"))
+        })
+    }
+
+    /// Synchronously attaches `oncomplete`/`onerror`/`onabort` BEFORE any `.await`,
+    /// avoiding the W3C IndexedDB auto-commit race.
+    struct TxWatcher {
+        promise: Promise,
+    }
+
+    impl TxWatcher {
+        fn new(tx: &IdbTransaction) -> Self {
+            let promise = Promise::new(&mut |resolve, reject| {
+                let resolve_ok = resolve;
+                let on_complete = Closure::once(move |_: web_sys::Event| {
+                    let _ = resolve_ok.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::NULL);
+                });
+                let reject_err = reject.clone();
+                let tx_err = tx.clone();
+                let on_error = Closure::once(move |_: web_sys::Event| {
+                    let msg = tx_err
+                        .error()
+                        .map(|e| format_js_err(e.into()))
+                        .unwrap_or_else(|| "IndexedDB transaction failed".to_string());
+                    let _ = reject_err.call1(
+                        &wasm_bindgen::JsValue::NULL,
+                        &wasm_bindgen::JsValue::from_str(&msg),
+                    );
+                });
+                let tx_abort = tx.clone();
+                let on_abort = Closure::once(move |_: web_sys::Event| {
+                    let msg = tx_abort
+                        .error()
+                        .map(|e| format_js_err(e.into()))
+                        .unwrap_or_else(|| "IndexedDB transaction aborted".to_string());
+                    let _ = reject.call1(
+                        &wasm_bindgen::JsValue::NULL,
+                        &wasm_bindgen::JsValue::from_str(&msg),
+                    );
+                });
+                tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+                tx.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+                tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+                on_complete.forget();
+                on_error.forget();
+                on_abort.forget();
+            });
+            Self { promise }
+        }
+
+        async fn wait(self) -> Result<(), String> {
+            JsFuture::from(self.promise).await.map_err(format_js_err)?;
+            Ok(())
+        }
+    }
 
     async fn open_db() -> Result<IdbDatabase, String> {
         let window = web_sys::window().ok_or_else(|| "No browser window".to_string())?;
         let factory = window
             .indexed_db()
-            .map_err(|e| format!("{e:?}"))?
+            .map_err(format_js_err)?
             .ok_or_else(|| "IndexedDB is unavailable".to_string())?;
-        let open_req = factory.open_with_u32(IDB_NAME, 1).map_err(|e| format!("{e:?}"))?;
+        let open_req = factory.open_with_u32(IDB_NAME, 1).map_err(format_js_err)?;
         let req_clone = open_req.clone();
         let on_upgrade = Closure::once(move |_ev: web_sys::IdbVersionChangeEvent| {
             if let Ok(db) = req_clone.result().and_then(|v| v.dyn_into::<IdbDatabase>())
@@ -203,22 +303,27 @@ mod idb {
             on_ok.forget();
             on_err.forget();
         });
-        let db_val = JsFuture::from(promise).await.map_err(|e| format!("{e:?}"))?;
+        let db_val = JsFuture::from(promise).await.map_err(format_js_err)?;
         on_upgrade.forget();
-        db_val.dyn_into::<IdbDatabase>().map_err(|e| format!("{e:?}"))
+        db_val.dyn_into::<IdbDatabase>().map_err(format_js_err)
     }
 
     pub async fn put_pdf(id: &str, bytes: &[u8]) -> Result<(), String> {
         let db = open_db().await?;
         let tx = db
             .transaction_with_str_and_mode(IDB_STORE, IdbTransactionMode::Readwrite)
-            .map_err(|e| format!("{e:?}"))?;
-        let store = tx.object_store(IDB_STORE).map_err(|e| format!("{e:?}"))?;
+            .map_err(format_js_err)?;
+        let watcher = TxWatcher::new(&tx);
+        let store = tx.object_store(IDB_STORE).map_err(format_js_err)?;
         let data = Uint8Array::from(bytes);
         let req = store
             .put_with_key(&data, &wasm_bindgen::JsValue::from_str(id))
-            .map_err(|e| format!("{e:?}"))?;
-        await_request(req).await?;
+            .map_err(format_js_err)?;
+        let req_res = await_request(req).await;
+        let tx_res = watcher.wait().await;
+        db.close();
+        req_res?;
+        tx_res?;
         Ok(())
     }
 
@@ -226,12 +331,17 @@ mod idb {
         let db = open_db().await?;
         let tx = db
             .transaction_with_str_and_mode(IDB_STORE, IdbTransactionMode::Readonly)
-            .map_err(|e| format!("{e:?}"))?;
-        let store = tx.object_store(IDB_STORE).map_err(|e| format!("{e:?}"))?;
+            .map_err(format_js_err)?;
+        let watcher = TxWatcher::new(&tx);
+        let store = tx.object_store(IDB_STORE).map_err(format_js_err)?;
         let req = store
             .get(&wasm_bindgen::JsValue::from_str(id))
-            .map_err(|e| format!("{e:?}"))?;
-        let val = await_request(req).await?;
+            .map_err(format_js_err)?;
+        let val = await_request(req).await;
+        let tx_res = watcher.wait().await;
+        db.close();
+        let val = val?;
+        tx_res?;
         if val.is_undefined() || val.is_null() {
             return Ok(None);
         }
@@ -245,12 +355,17 @@ mod idb {
         let db = open_db().await?;
         let tx = db
             .transaction_with_str_and_mode(IDB_STORE, IdbTransactionMode::Readwrite)
-            .map_err(|e| format!("{e:?}"))?;
-        let store = tx.object_store(IDB_STORE).map_err(|e| format!("{e:?}"))?;
+            .map_err(format_js_err)?;
+        let watcher = TxWatcher::new(&tx);
+        let store = tx.object_store(IDB_STORE).map_err(format_js_err)?;
         let req = store
             .delete(&wasm_bindgen::JsValue::from_str(id))
-            .map_err(|e| format!("{e:?}"))?;
-        await_request(req).await?;
+            .map_err(format_js_err)?;
+        let req_res = await_request(req).await;
+        let tx_res = watcher.wait().await;
+        db.close();
+        req_res?;
+        tx_res?;
         Ok(())
     }
 
@@ -273,7 +388,7 @@ mod idb {
             on_ok.forget();
             on_err.forget();
         });
-        JsFuture::from(promise).await.map_err(|e| format!("{e:?}"))
+        JsFuture::from(promise).await.map_err(format_js_err)
     }
 }
 
@@ -307,26 +422,6 @@ pub async fn delete_pdf_bytes(_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract a query parameter value from `location.search` (e.g. `saved` or `save`).
-#[cfg(target_arch = "wasm32")]
-pub fn query_param(name: &str) -> Option<String> {
-    let search = web_sys::window()?.location().search().ok()?;
-    let qs = search.strip_prefix('?').unwrap_or(&search);
-    for pair in qs.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == name
-        {
-            return crate::share_state::percent_decode_uri_component(v);
-        }
-    }
-    None
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn query_param(_name: &str) -> Option<String> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,16 +441,22 @@ mod tests {
             color: "#0033CC".into(),
             label: id.into(),
             suggested: true,
+            field_type: FormFieldType::Text,
+            max_length: None,
+            required: false,
         }
     }
 
     #[test]
-    fn percent_filled_handles_empty_and_whitespace() {
-        let fields = vec![field("a", "Demo"), field("b", "   "), field("c", "नमूना")];
+    fn percent_filled_handles_empty_whitespace_and_manual_only() {
+        let mut sig = field("sig", "");
+        sig.field_type = FormFieldType::Signature;
+        let fields = vec![field("a", "Demo"), field("b", "   "), field("c", "नमूना"), sig];
         let (filled, total) = compute_progress(&fields);
         assert_eq!((filled, total), (2, 3));
         let meta = SavedFormMeta {
             id: "form-1".into(),
+            pdf_sha256: "abc".into(),
             filename: "sample.pdf".into(),
             page_count: 1,
             updated_at_ms: 1.0,
@@ -375,9 +476,16 @@ mod tests {
     }
 
     #[test]
-    fn form_id_is_deterministic() {
-        assert_eq!(form_id_from_bytes(b"%PDF-1.4"), form_id_from_bytes(b"%PDF-1.4"));
-        assert_ne!(form_id_from_bytes(b"%PDF-1.4"), form_id_from_bytes(b"%PDF-1.5"));
+    fn form_id_is_sha256_hex() {
+        let id = form_id_from_bytes(b"%PDF-1.4");
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(id, form_id_from_bytes(b"%PDF-1.4"));
+        assert_ne!(id, form_id_from_bytes(b"%PDF-1.5"));
+        let d1 = new_draft_id(&id, 1000.0, 1);
+        let d2 = new_draft_id(&id, 1000.0, 2);
+        assert_ne!(d1, d2);
+        assert!(d1.starts_with("draft-"));
     }
 
     #[test]
@@ -388,6 +496,7 @@ mod tests {
             SavedFormRecord {
                 meta: SavedFormMeta {
                     id: "old".into(),
+                    pdf_sha256: "sha1".into(),
                     filename: "old.pdf".into(),
                     page_count: 1,
                     updated_at_ms: 10.0,
@@ -402,6 +511,7 @@ mod tests {
             SavedFormRecord {
                 meta: SavedFormMeta {
                     id: "new".into(),
+                    pdf_sha256: "sha1".into(),
                     filename: "new.pdf".into(),
                     page_count: 2,
                     updated_at_ms: 20.0,

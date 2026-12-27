@@ -677,14 +677,29 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         fill_tools = cdp.eval_js(
             "window.__aksharWebMcp.listTools().map(t => t.name).filter(n => n.startsWith('akshar_fill_'))"
         )
-        for expected in (
+        # Verify WebMCP diagnostics report unsupported/registered/failed explicitly.
+        # In a browser that exposes navigator.modelContext, require every /fill tool to be registered natively.
+        diag = cdp.eval_js("window.__aksharWebMcp.getDiagnostics()")
+        assert isinstance(diag, dict) and diag.get("totalTools", 0) >= 5, f"Unexpected WebMCP diagnostics: {diag}"
+        assert diag.get("nativeFailedCount", 0) == 0, f"Native WebMCP registration errors: {diag}"
+        expected_fill_tools = (
             "akshar_fill_list_fields",
             "akshar_fill_set_fields",
             "akshar_fill_add_field",
             "akshar_fill_preview",
             "akshar_fill_download",
-        ):
+        )
+        for expected in expected_fill_tools:
             assert expected in fill_tools, f"Missing WebMCP tool {expected} (got {fill_tools})"
+        if diag.get("navigatorModelContext"):
+            assert diag.get("nativeRegisteredCount", 0) >= len(expected_fill_tools), (
+                f"Browser exposes navigator.modelContext but tools were not registered natively: {diag}"
+            )
+            by_name = {t["name"]: t for t in diag.get("tools", [])}
+            for expected in expected_fill_tools:
+                assert by_name.get(expected, {}).get("nativeState") == "registered", (
+                    f"Tool {expected} not natively registered: {by_name.get(expected)}"
+                )
 
         cdp.eval_js(
             """(() => {
@@ -710,7 +725,7 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
             })()"""
         )
         cdp.wait_for(
-            "window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).page_count === 1",
+            "(async () => (await window.__aksharWebMcp.callTool('akshar_fill_list_fields', {})).page_count === 1)()",
             label="Synthetic PDF loaded in /fill",
         )
         added = cdp.eval_js(
@@ -725,12 +740,12 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         preview_res = cdp.eval_js("window.__aksharWebMcp.callTool('akshar_fill_preview', {})")
         assert preview_res.get("ok") is True, f"akshar_fill_preview failed: {preview_res}"
         cdp.wait_for(
-            "window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).busy === false && window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).previewing === true",
+            "(async () => { const s = await window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}); return s.busy === false && s.previewing === true; })()",
             label="/fill WebMCP preview render",
         )
         post_state = cdp.eval_js("window.__aksharWebMcp.callTool('akshar_fill_list_fields', {})")
         assert post_state.get("last_error") is None, f"Unexpected /fill error: {post_state.get('last_error')}"
-        print("[PASS] 7b. /fill WebMCP tools (list/add/set/preview) & SDK embed snippet verified")
+        print("[PASS] 7b. /fill WebMCP tools (list/add/set/preview), diagnostics & SDK embed snippet verified")
 
         # 8. Confirm Crowd Arena link is hidden from top navigation
         has_arena_nav = cdp.eval_js("!!document.querySelector('[data-testid=\"nav-arena\"]')")

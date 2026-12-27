@@ -489,7 +489,7 @@ pub fn DashboardPage(
                     <div class="saved-forms-grid">
                         <For
                             each=move || saved_form_records.get()
-                            key=|rec| format!("{}:{}", rec.meta.id, rec.meta.filled_count)
+                            key=|rec| format!("{}:{}:{}:{}", rec.meta.id, rec.meta.filled_count, rec.meta.total_count, rec.meta.filename)
                             children=move |rec| {
                                 let meta = rec.meta;
                                 let pct = meta.percent_filled();
@@ -514,11 +514,25 @@ pub fn DashboardPage(
                                                 data-testid="saved-form-remove"
                                                 on:click=move |_| {
                                                     let id = delete_id.clone();
-                                                    saved_forms::delete_form_record(&id);
                                                     spawn_local(async move {
-                                                        let _ = saved_forms::delete_pdf_bytes(&id).await;
+                                                        // Delete IndexedDB PDF bytes first so sensitive files are never orphaned.
+                                                        if let Err(err) = saved_forms::delete_pdf_bytes(&id).await {
+                                                            let _ = toast.try_set(Some(format!(
+                                                                "Could not remove stored PDF: {err}"
+                                                            )));
+                                                            return;
+                                                        }
+                                                        match saved_forms::delete_form_record(&id) {
+                                                            Ok(()) => {
+                                                                let _ = saved_form_records.try_set(saved_forms::list_saved_forms());
+                                                            }
+                                                            Err(err) => {
+                                                                let _ = toast.try_set(Some(format!(
+                                                                    "Could not remove saved form: {err}"
+                                                                )));
+                                                            }
+                                                        }
                                                     });
-                                                    saved_form_records.set(saved_forms::list_saved_forms());
                                                 }
                                             >
                                                 "Remove"

@@ -13,6 +13,7 @@
 pub mod a11y;
 pub mod api;
 pub mod demo_tour;
+pub mod form_schema;
 pub mod image_crop;
 pub mod issue_report;
 #[cfg(feature = "static-wasm")]

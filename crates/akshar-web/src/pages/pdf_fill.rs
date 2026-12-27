@@ -1,6 +1,10 @@
 //! Local, source-preserving form filling. Source bytes and answers live only in memory.
 
 use crate::api;
+use crate::form_schema::{
+    FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField, decode_schema_hash_fragment,
+    encode_schema_hash_fragment,
+};
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
@@ -14,6 +18,7 @@ use gloo_net::http::Request;
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos_router::hooks::use_query_map;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
@@ -73,6 +78,83 @@ struct EditorField {
     answer: FillField,
     label: String,
     suggested: bool,
+    field_type: FormFieldType,
+    max_length: Option<usize>,
+    required: bool,
+}
+
+fn editor_fields_to_schema(
+    pdf_sha256: String,
+    title: String,
+    page_count: usize,
+    fields: &[EditorField],
+) -> FormSchema {
+    FormSchema {
+        schema_version: FORM_SCHEMA_VERSION,
+        pdf_sha256,
+        title,
+        page_count,
+        fields: fields
+            .iter()
+            .map(|f| FormSchemaField {
+                id: f.answer.id.clone(),
+                page_number: f.answer.page_number,
+                label: f.label.clone(),
+                rect: f.answer.rect,
+                field_type: f.field_type,
+                max_length: f.max_length,
+                required: f.required,
+                font_size_pt: f.answer.font_size_pt,
+                color: f.answer.color.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn sanitize_hex_color(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        trimmed.to_ascii_uppercase()
+    } else {
+        "#0033CC".to_string()
+    }
+}
+
+fn next_manual_id_after(fields: &[EditorField]) -> usize {
+    fields
+        .iter()
+        .filter_map(|f| f.answer.id.strip_prefix("manual-")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn schema_to_editor_fields(schema: FormSchema, pages: &[PdfFormPage]) -> Vec<EditorField> {
+    schema
+        .fields
+        .into_iter()
+        .filter_map(|sf| {
+            let page = pages.iter().find(|p| p.page_number == sf.page_number)?;
+            Some(EditorField {
+                answer: FillField {
+                    id: sf.id,
+                    page_number: sf.page_number,
+                    rect: clamp_rect(sf.rect, page),
+                    text: String::new(),
+                    font_size_pt: sf.font_size_pt.clamp(4.0, 144.0),
+                    color: sanitize_hex_color(&sf.color),
+                },
+                label: sf.label,
+                suggested: false,
+                field_type: sf.field_type,
+                max_length: sf.max_length,
+                required: sf.required,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -203,8 +285,17 @@ fn download_pdf(url: &str, filename: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveStatus {
+    Off,
+    Saving,
+    Saved,
+    Failed(String),
+}
+
 #[component]
 pub fn PdfFillPage() -> impl IntoView {
+    let query = use_query_map();
     let source = StoredValue::new(Option::<Arc<Vec<u8>>>::None);
     let fonts = StoredValue::new(Option::<EmbeddedFontBytes>::None);
     let fields = RwSignal::new(Vec::<EditorField>::new());
@@ -213,10 +304,17 @@ pub fn PdfFillPage() -> impl IntoView {
     let current_page = RwSignal::new(1usize);
     let default_font_size = RwSignal::new(10.0f32);
     let save_enabled = RwSignal::new(
-        saved_forms::query_param("save").as_deref() == Some("1")
-            || saved_forms::query_param("saved").is_some(),
+        query.get_untracked().get("save").as_deref() == Some("1")
+            || query.get_untracked().get("saved").is_some(),
     );
+    let save_status = RwSignal::new(SaveStatus::Off);
+    let save_sequence = StoredValue::new(0u64);
+    let pdf_persisted_for_draft = StoredValue::new(Option::<String>::None);
+    let loaded_saved_id = RwSignal::new(Option::<String>::None);
+    let pending_saved_id = StoredValue::new(Option::<String>::None);
+    let draft_id = RwSignal::new(Option::<String>::None);
     let form_id = RwSignal::new(Option::<String>::None);
+    let pending_schema = RwSignal::new(Option::<FormSchema>::None);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -301,10 +399,16 @@ pub fn PdfFillPage() -> impl IntoView {
                             return;
                         }
                     }
-                    let new_id = saved_forms::form_id_from_bytes(&bytes);
+                    let new_sha = saved_forms::form_id_from_bytes(&bytes);
+                    let new_draft =
+                        saved_forms::new_draft_id(&new_sha, saved_forms::now_ms(), sequence);
                     let arc_bytes = Arc::new(bytes);
                     source.set_value(Some(arc_bytes.clone()));
-                    form_id.set(Some(new_id.clone()));
+                    form_id.set(Some(new_sha.clone()));
+                    draft_id.set(Some(new_draft.clone()));
+                    pdf_persisted_for_draft.set_value(None);
+                    loaded_saved_id.set(None);
+                    pending_saved_id.set_value(None);
                     fonts.set_value(Some(loaded_fonts));
                     filename.set(file.name());
                     current_page.set(1);
@@ -316,33 +420,57 @@ pub fn PdfFillPage() -> impl IntoView {
                     document_revision.set(sequence);
                     next_id.set_value(1);
                     warnings.set(inspection.warnings);
-                    pages.set(inspection.pages);
-                    fields.set(
-                        inspection
-                            .fields
-                            .into_iter()
-                            .map(|field| EditorField {
-                                answer: FillField {
-                                    id: field.id,
-                                    page_number: field.page_number,
-                                    rect: field.rect,
-                                    text: String::new(),
-                                    font_size_pt: suggested_font_size(&field.rect),
-                                    color: "#0033CC".into(),
-                                },
-                                label: field.label,
-                                suggested: true,
-                            })
-                            .collect(),
-                    );
-                    if save_enabled.get_untracked() {
-                        spawn_local(async move {
-                            let _ = saved_forms::save_pdf_bytes(&new_id, &arc_bytes).await;
-                        });
+                    let loaded_pages = inspection.pages;
+                    pages.set(loaded_pages.clone());
+                    let mut applied_schema = false;
+                    if let Some(schema) = pending_schema.get_untracked() {
+                        if schema.matches_pdf_sha256(&new_sha) {
+                            let mapped = schema_to_editor_fields(schema, &loaded_pages);
+                            next_id.set_value(next_manual_id_after(&mapped));
+                            fields.set(mapped);
+                            pending_schema.set(None);
+                            applied_schema = true;
+                        } else {
+                            warnings.update(|w| {
+                                w.push(
+                                    "Shared schema SHA-256 did not match this PDF — ignored to prevent misaligned fields."
+                                        .into(),
+                                );
+                            });
+                        }
                     }
-                    notice.set(Some(
-                        "Review the suggested fields, or use Add text to place your own.".into(),
-                    ));
+                    if !applied_schema {
+                        fields.set(
+                            inspection
+                                .fields
+                                .into_iter()
+                                .map(|field| EditorField {
+                                    answer: FillField {
+                                        id: field.id,
+                                        page_number: field.page_number,
+                                        rect: field.rect,
+                                        text: String::new(),
+                                        font_size_pt: suggested_font_size(&field.rect),
+                                        color: "#0033CC".into(),
+                                    },
+                                    label: field.label,
+                                    suggested: true,
+                                    field_type: if field.multiline {
+                                        FormFieldType::Multiline
+                                    } else {
+                                        FormFieldType::Text
+                                    },
+                                    max_length: None,
+                                    required: false,
+                                })
+                                .collect(),
+                        );
+                    }
+                    notice.set(Some(if applied_schema {
+                        "Applied shared form schema (SHA-256 verified).".into()
+                    } else {
+                        "Review the suggested fields, or use Add text to place your own.".into()
+                    }));
                 }
                 Err(message) => error.set(Some(message)),
             }
@@ -374,6 +502,9 @@ pub fn PdfFillPage() -> impl IntoView {
                     },
                     label: format!("Text {number}"),
                     suggested: false,
+                    field_type: FormFieldType::Text,
+                    max_length: None,
+                    required: false,
                 })
             });
             selected.set(Some(id));
@@ -567,7 +698,12 @@ pub fn PdfFillPage() -> impl IntoView {
             return;
         };
         let request = FillRequest {
-            fields: fields.with_untracked(|all| all.iter().map(|f| f.answer.clone()).collect()),
+            fields: fields.with_untracked(|all| {
+                all.iter()
+                    .filter(|f| !f.field_type.is_manual_only())
+                    .map(|f| f.answer.clone())
+                    .collect()
+            }),
             ..Default::default()
         };
         let print_window = if action == "print" {
@@ -677,15 +813,25 @@ pub fn PdfFillPage() -> impl IntoView {
         }
     });
 
-    // Auto-persist form state (localStorage + IndexedDB) only when opt-in save_enabled is true.
+    // Auto-persist form state (IndexedDB PDF bytes written once per draft, then
+    // synchronous localStorage metadata writes on every edit). Reports real status.
     Effect::new(move |_| {
         let should_save = save_enabled.get();
         let current_fields = fields.get();
         let current_pages = pages.get();
-        let Some(id) = form_id.get() else {
+        let Some(did) = draft_id.get() else {
+            if !should_save {
+                save_status.set(SaveStatus::Off);
+            }
+            return;
+        };
+        let Some(sha) = form_id.get_untracked() else {
             return;
         };
         if !should_save || current_pages.is_empty() {
+            if !should_save {
+                save_status.set(SaveStatus::Off);
+            }
             return;
         }
         let saved_fields: Vec<SavedFormField> = current_fields
@@ -699,12 +845,16 @@ pub fn PdfFillPage() -> impl IntoView {
                 color: f.answer.color,
                 label: f.label,
                 suggested: f.suggested,
+                field_type: f.field_type,
+                max_length: f.max_length,
+                required: f.required,
             })
             .collect();
         let (filled_count, total_count) = saved_forms::compute_progress(&saved_fields);
-        saved_forms::save_form_record(SavedFormRecord {
+        let record = SavedFormRecord {
             meta: SavedFormMeta {
-                id: id.clone(),
+                id: did.clone(),
+                pdf_sha256: sha,
                 filename: filename.get_untracked(),
                 page_count: current_pages.len(),
                 updated_at_ms: saved_forms::now_ms(),
@@ -712,29 +862,117 @@ pub fn PdfFillPage() -> impl IntoView {
                 total_count,
             },
             fields: saved_fields,
+        };
+        let seq = save_sequence.get_value() + 1;
+        save_sequence.set_value(seq);
+
+        // Fast path: PDF bytes already committed in IndexedDB for this draft.
+        if pdf_persisted_for_draft.get_value().as_deref() == Some(did.as_str()) {
+            match saved_forms::save_form_record(record) {
+                Ok(()) => save_status.set(SaveStatus::Saved),
+                Err(err) => {
+                    save_status.set(SaveStatus::Failed(err.clone()));
+                    error.set(Some(err));
+                }
+            }
+            return;
+        }
+
+        let Some(pdf_bytes) = source.get_value() else {
+            return;
+        };
+        save_status.set(SaveStatus::Saving);
+        spawn_local(async move {
+            // Commit PDF bytes to IndexedDB first so Library never points at an unresumable entry.
+            if let Err(err) = saved_forms::save_pdf_bytes(&did, &pdf_bytes).await {
+                if save_sequence.try_get_value() == Some(seq)
+                    && save_enabled.try_get_untracked() == Some(true)
+                {
+                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                    let _ = error.try_set(Some(format!(
+                        "Could not save PDF to browser storage: {err}"
+                    )));
+                }
+                return;
+            }
+            // If the page unmounted while awaiting IDB, do not touch disposed signals;
+            // still persist metadata and log loudly if storage rejects it.
+            let Some(live_seq) = save_sequence.try_get_value() else {
+                if let Err(err) = saved_forms::save_form_record(record) {
+                    web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                        "Failed persisting saved form metadata after unmount: {err}"
+                    )));
+                }
+                return;
+            };
+            if live_seq != seq || save_enabled.try_get_untracked() != Some(true) {
+                return;
+            }
+            pdf_persisted_for_draft.set_value(Some(did));
+            match saved_forms::save_form_record(record) {
+                Ok(()) => {
+                    let _ = save_status.try_set(SaveStatus::Saved);
+                }
+                Err(err) => {
+                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                    let _ = error.try_set(Some(err));
+                }
+            }
         });
-        if let Some(bytes) = source.get_value() {
-            spawn_local(async move {
-                let _ = saved_forms::save_pdf_bytes(&id, &bytes).await;
-            });
+    });
+
+    // Check URL hash fragment for a shared answer-free #schema=<base64url> payload
+    Effect::new(move |_| {
+        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok())
+            && let Some(parsed) = decode_schema_hash_fragment(&hash)
+        {
+            match parsed {
+                Ok(schema) => {
+                    notice.set(Some(format!(
+                        "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
+                        schema.title,
+                        &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
+                    )));
+                    pending_schema.set(Some(schema));
+                }
+                Err(msg) => error.set(Some(msg)),
+            }
         }
     });
 
-    // Resume a saved form when opened via /fill?saved=<id>
+    // Reactively resume a saved draft whenever router query `?saved=<id>` changes.
+    // Clears previous unsaved editor state BEFORE enabling save so private unsaved
+    // PDFs can never be persisted during navigation.
     Effect::new(move |_| {
-        let Some(saved_id) = saved_forms::query_param("saved") else {
+        let q = query.get();
+        let Some(saved_id) = q.get("saved").filter(|s| !s.is_empty()) else {
             return;
         };
-        if form_id.get_untracked().is_some() {
+        if loaded_saved_id.get_untracked().as_deref() == Some(saved_id.as_str())
+            && pending_saved_id.get_value().is_none()
+        {
             return;
         }
+        let sequence = load_sequence.get_value() + 1;
+        load_sequence.set_value(sequence);
         let Some(record) = saved_forms::get_saved_form(&saved_id) else {
+            pending_saved_id.set_value(None);
             error.set(Some("Saved form was not found in browser storage.".into()));
             return;
         };
-        let sequence = load_sequence.get_value() + 1;
-        load_sequence.set_value(sequence);
+        // Clear previous state BEFORE toggling save_enabled so an unsaved PDF is never leaked.
+        draft_id.set(None);
+        form_id.set(None);
+        pdf_persisted_for_draft.set_value(None);
+        source.set_value(None);
+        pages.set(Vec::new());
+        fields.set(Vec::new());
+        selected.set(None);
+        pending_saved_id.set_value(Some(saved_id.clone()));
+        save_enabled.set(true);
+        save_status.set(SaveStatus::Off);
         busy.set(true);
+        error.set(None);
         spawn_local(async move {
             let loaded = async {
                 let bytes = saved_forms::load_pdf_bytes(&saved_id)
@@ -746,23 +984,32 @@ pub fn PdfFillPage() -> impl IntoView {
                     .first()
                     .ok_or_else(|| "This PDF has no pages.".to_string())?;
                 let png = render_preview(&bytes, first_page)?;
-                let loaded_fonts = match fonts.get_value() {
+                let loaded_fonts = match fonts.try_get_value().flatten() {
                     Some(cached) => cached,
                     None => load_fonts().await?,
                 };
                 Ok((bytes, inspection, loaded_fonts, png))
             }
             .await;
-            if load_sequence.get_value() != sequence {
+            if load_sequence.try_get_value() != Some(sequence) {
                 return;
             }
+            pending_saved_id.set_value(None);
             match loaded {
                 Ok((bytes, inspection, loaded_fonts, png)) => {
                     if let Ok(url) = blob_url(&png, "image/png") {
                         replace_preview_url(preview_url, url);
                     }
+                    let pdf_sha = if record.meta.pdf_sha256.is_empty() {
+                        saved_forms::form_id_from_bytes(&bytes)
+                    } else {
+                        record.meta.pdf_sha256.clone()
+                    };
+                    pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
                     source.set_value(Some(Arc::new(bytes)));
-                    form_id.set(Some(record.meta.id.clone()));
+                    form_id.set(Some(pdf_sha));
+                    draft_id.set(Some(record.meta.id.clone()));
+                    loaded_saved_id.set(Some(record.meta.id.clone()));
                     fonts.set_value(Some(loaded_fonts));
                     filename.set(record.meta.filename);
                     current_page.set(1);
@@ -789,19 +1036,52 @@ pub fn PdfFillPage() -> impl IntoView {
                                     rect: f.rect,
                                     text: f.text,
                                     font_size_pt: f.font_size_pt,
-                                    color: f.color,
+                                    color: sanitize_hex_color(&f.color),
                                 },
                                 label: f.label,
                                 suggested: f.suggested,
+                                field_type: f.field_type,
+                                max_length: f.max_length,
+                                required: f.required,
                             })
                             .collect(),
                     );
-                    save_enabled.set(true);
-                    notice.set(Some("Resumed saved form from browser storage.".into()));
+                    // Preserve explicit opt-out if the user unchecked saving while this load was pending.
+                    if save_enabled.try_get_untracked() == Some(true) {
+                        save_status.set(SaveStatus::Saved);
+                        notice.set(Some("Resumed saved form from browser storage.".into()));
+                    } else {
+                        save_status.set(SaveStatus::Off);
+                        let del_id = saved_id.clone();
+                        spawn_local(async move {
+                            match saved_forms::delete_pdf_bytes(&del_id).await {
+                                Ok(()) => match saved_forms::delete_form_record(&del_id) {
+                                    Ok(()) => {
+                                        let _ = notice.try_set(Some(
+                                            "Resumed form with saving turned off; saved copy removed."
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let _ = error.try_set(Some(format!(
+                                            "Could not remove saved form metadata: {err}"
+                                        )));
+                                    }
+                                },
+                                Err(err) => {
+                                    let _ = error.try_set(Some(format!(
+                                        "Could not remove saved PDF: {err}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
                 }
-                Err(message) => error.set(Some(message)),
+                Err(message) => {
+                    let _ = error.try_set(Some(message));
+                }
             }
-            busy.set(false);
+            let _ = busy.try_set(false);
         });
     });
 
@@ -829,6 +1109,10 @@ pub fn PdfFillPage() -> impl IntoView {
                             "page_number": f.answer.page_number,
                             "label": f.label,
                             "suggested": f.suggested,
+                            "field_type": f.field_type.as_str(),
+                            "manual_only": f.field_type.is_manual_only(),
+                            "max_length": f.max_length,
+                            "required": f.required,
                             "text": f.answer.text,
                             "font_size_pt": f.answer.font_size_pt,
                             "color": f.answer.color,
@@ -842,8 +1126,12 @@ pub fn PdfFillPage() -> impl IntoView {
                     })
                     .collect()
             });
-            let total_count = field_list.len();
-            let filled_count = field_list
+            let fillable_fields: Vec<&Value> = field_list
+                .iter()
+                .filter(|f| !f.get("manual_only").and_then(|v| v.as_bool()).unwrap_or(false))
+                .collect();
+            let total_count = fillable_fields.len();
+            let filled_count = fillable_fields
                 .iter()
                 .filter(|f| {
                     f.get("text")
@@ -859,6 +1147,7 @@ pub fn PdfFillPage() -> impl IntoView {
             Ok(json!({
                 "filename": filename.get_untracked(),
                 "form_id": form_id.get_untracked(),
+                "draft_id": draft_id.get_untracked(),
                 "save_enabled": save_enabled.get_untracked(),
                 "filled_count": filled_count,
                 "total_count": total_count,
@@ -1086,6 +1375,9 @@ pub fn PdfFillPage() -> impl IntoView {
                     },
                     label: label.clone(),
                     suggested: false,
+                    field_type: FormFieldType::Text,
+                    max_length: None,
+                    required: false,
                 });
             });
             selected.set(Some(id.clone()));
@@ -1144,12 +1436,73 @@ pub fn PdfFillPage() -> impl IntoView {
         },
     );
 
+    let mcp_export_schema_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_export_schema",
+        "Export the answer-free, SHA-256-bound FormSchema JSON (labels, rects, field types, max_length, required) for sharing or reuse.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            let Some(sha) = form_id.get_untracked() else {
+                return Err("No PDF is currently loaded in /fill.".into());
+            };
+            let schema = fields.with_untracked(|all| {
+                editor_fields_to_schema(
+                    sha,
+                    filename.get_untracked(),
+                    pages.with_untracked(|p| p.len()),
+                    all,
+                )
+            });
+            serde_json::to_value(&schema).map_err(|e| e.to_string())
+        },
+    );
+
+    let mcp_import_schema_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_import_schema",
+        "Import a FormSchema JSON definition into the loaded PDF. Rejects SHA-256 mismatches unless force=true.",
+        json!({
+            "type": "object",
+            "required": ["schema"],
+            "properties": {
+                "schema": { "type": "object" },
+                "force": { "type": "boolean" }
+            }
+        }),
+        move |args| {
+            let Some(sha) = form_id.get_untracked() else {
+                return Err("No PDF is currently loaded in /fill.".into());
+            };
+            let schema_val = args
+                .get("schema")
+                .ok_or_else(|| "Missing required object 'schema'.".to_string())?;
+            let schema: FormSchema = serde_json::from_value(schema_val.clone())
+                .map_err(|e| format!("Invalid FormSchema JSON: {e}"))?;
+            if schema.schema_version != FORM_SCHEMA_VERSION {
+                return Err(format!(
+                    "Unsupported schema_version {} (expected {FORM_SCHEMA_VERSION}).",
+                    schema.schema_version
+                ));
+            }
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !force && !schema.matches_pdf_sha256(&sha) {
+                return Err("Schema pdf_sha256 does not match the loaded PDF.".into());
+            }
+            let page_snapshot = pages.get_untracked();
+            let applied = schema_to_editor_fields(schema, &page_snapshot);
+            let count = applied.len();
+            next_id.set_value(next_manual_id_after(&applied));
+            fields.set(applied);
+            Ok(json!({ "ok": true, "applied_fields": count, "pdf_sha256": sha }))
+        },
+    );
+
     on_cleanup(move || {
         webmcp::unregister_tool_owned("akshar_fill_list_fields", mcp_list_owner);
         webmcp::unregister_tool_owned("akshar_fill_set_fields", mcp_set_owner);
         webmcp::unregister_tool_owned("akshar_fill_add_field", mcp_add_owner);
         webmcp::unregister_tool_owned("akshar_fill_preview", mcp_preview_owner);
         webmcp::unregister_tool_owned("akshar_fill_download", mcp_download_owner);
+        webmcp::unregister_tool_owned("akshar_fill_export_schema", mcp_export_schema_owner);
+        webmcp::unregister_tool_owned("akshar_fill_import_schema", mcp_import_schema_owner);
         drag_move.remove();
         drag_up.remove();
         drag_cancel.remove();
@@ -1167,8 +1520,13 @@ pub fn PdfFillPage() -> impl IntoView {
             <header class="pdf-fill-heading">
                 <div><h1>"Fill a PDF"</h1><p>"Drop a form, add your answers, then download or print."</p></div>
                 <div class="pdf-fill-privacy-controls">
-                    <span class="pdf-fill-private">
-                        {move || if save_enabled.get() { "Saved locally in this browser" } else { "Files stay in this browser tab" }}
+                    <span class="pdf-fill-private" data-testid="pdf-fill-save-status">
+                        {move || match save_status.get() {
+                            SaveStatus::Off => "Files stay in this browser tab".to_string(),
+                            SaveStatus::Saving => "Saving locally…".to_string(),
+                            SaveStatus::Saved => "Saved locally in this browser".to_string(),
+                            SaveStatus::Failed(ref msg) => format!("Save failed: {msg}"),
+                        }}
                     </span>
                     <label class="pdf-fill-save-toggle">
                         <input
@@ -1181,12 +1539,48 @@ pub fn PdfFillPage() -> impl IntoView {
                                     .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
                                     .is_some_and(|input| input.checked());
                                 save_enabled.set(checked);
-                                if !checked && let Some(id) = form_id.get_untracked() {
-                                    saved_forms::delete_form_record(&id);
-                                    spawn_local(async move {
-                                        let _ = saved_forms::delete_pdf_bytes(&id).await;
-                                    });
-                                    notice.set(Some("Removed saved form from Library.".into()));
+                                if !checked {
+                                    let seq = save_sequence.get_value() + 1;
+                                    save_sequence.set_value(seq);
+                                    // Prefer pending_saved_id when switching drafts so we never delete the wrong form.
+                                    let target_id = pending_saved_id
+                                        .get_value()
+                                        .or_else(|| draft_id.get_untracked());
+                                    pdf_persisted_for_draft.set_value(None);
+                                    if let Some(id) = target_id {
+                                        save_status.set(SaveStatus::Saving);
+                                        spawn_local(async move {
+                                            // Delete IndexedDB bytes first so sensitive PDFs are never orphaned.
+                                            if let Err(err) = saved_forms::delete_pdf_bytes(&id).await {
+                                                if save_sequence.try_get_value() == Some(seq) {
+                                                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                                                    let _ = error.try_set(Some(format!(
+                                                        "Could not remove saved PDF: {err}"
+                                                    )));
+                                                }
+                                                return;
+                                            }
+                                            if save_sequence.try_get_value() != Some(seq) {
+                                                return;
+                                            }
+                                            match saved_forms::delete_form_record(&id) {
+                                                Ok(()) => {
+                                                    let _ = save_status.try_set(SaveStatus::Off);
+                                                    let _ = notice.try_set(Some(
+                                                        "Removed saved form from Library.".into(),
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                                                    let _ = error.try_set(Some(format!(
+                                                        "Could not remove saved form metadata: {err}"
+                                                    )));
+                                                }
+                                            }
+                                        });
+                                    } else {
+                                        save_status.set(SaveStatus::Off);
+                                    }
                                 }
                             }
                         />
@@ -1308,6 +1702,107 @@ pub fn PdfFillPage() -> impl IntoView {
                         <FieldInspector fields=fields pages=pages selected=selected previewing=previewing />
                         <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
                     </aside>
+                </div>
+            </Show>
+            <Show when=move || !pages.get().is_empty()>
+                <div class="row" style="gap: 0.5rem; flex-wrap: wrap; margin: 0.6rem 0;" data-testid="pdf-fill-schema-bar">
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="pdf-fill-copy-schema-link"
+                        on:click=move |_| {
+                            let Some(sha) = form_id.get_untracked() else { return; };
+                            let schema = fields.with_untracked(|all| {
+                                editor_fields_to_schema(sha, filename.get_untracked(), pages.with_untracked(|p| p.len()), all)
+                            });
+                            match encode_schema_hash_fragment(&schema) {
+                                Ok(frag) => {
+                                    if let Some(window) = web_sys::window() {
+                                        let base = window.location().href().unwrap_or_default();
+                                        // Strip both query params (?saved=, ?save=) and hash so recipients start clean.
+                                        let base = base.split('#').next().unwrap_or(&base);
+                                        let base = base.split('?').next().unwrap_or(base);
+                                        let link = format!("{base}#{frag}");
+                                        let promise = window.navigator().clipboard().write_text(&link);
+                                        notice.set(Some("Copied shareable form schema link (no answers included).".into()));
+                                        spawn_local(async move { let _ = JsFuture::from(promise).await; });
+                                    }
+                                }
+                                Err(msg) => error.set(Some(msg)),
+                            }
+                        }
+                    >
+                        "Copy schema link"
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="pdf-fill-export-schema"
+                        on:click=move |_| {
+                            let Some(sha) = form_id.get_untracked() else { return; };
+                            let schema = fields.with_untracked(|all| {
+                                editor_fields_to_schema(sha, filename.get_untracked(), pages.with_untracked(|p| p.len()), all)
+                            });
+                            if let Ok(json_bytes) = serde_json::to_vec_pretty(&schema)
+                                && let Ok(url) = blob_url(&json_bytes, "application/json")
+                            {
+                                let _ = download_pdf(&url, "form-map.json");
+                                notice.set(Some("Downloaded form-map.json (SHA-256 bound, no answers).".into()));
+                            }
+                        }
+                    >
+                        "Export form-map.json"
+                    </button>
+                    <label class="btn btn-sm" style="cursor: pointer;" data-testid="pdf-fill-import-schema-label">
+                        "Import form-map.json"
+                        <input
+                            type="file"
+                            accept="application/json,.json"
+                            style="display: none;"
+                            data-testid="pdf-fill-import-schema"
+                            on:change=move |ev| {
+                                let Some(file) = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    .and_then(|i| i.files())
+                                    .and_then(|f| f.get(0))
+                                else {
+                                    return;
+                                };
+                                spawn_local(async move {
+                                    let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
+                                        error.set(Some("Could not read schema JSON file.".into()));
+                                        return;
+                                    };
+                                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                                    let schema: FormSchema = match serde_json::from_slice(&bytes) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            error.set(Some(format!("Invalid form-map.json: {e}")));
+                                            return;
+                                        }
+                                    };
+                                    if schema.schema_version != FORM_SCHEMA_VERSION {
+                                        error.set(Some(format!(
+                                            "Unsupported schema_version {} (expected {FORM_SCHEMA_VERSION}).",
+                                            schema.schema_version
+                                        )));
+                                        return;
+                                    }
+                                    let Some(sha) = form_id.get_untracked() else { return; };
+                                    if !schema.matches_pdf_sha256(&sha) {
+                                        error.set(Some("Schema SHA-256 does not match this PDF. Import blocked to avoid misaligned fields.".into()));
+                                        return;
+                                    }
+                                    let applied = schema_to_editor_fields(schema, &pages.get_untracked());
+                                    next_id.set_value(next_manual_id_after(&applied));
+                                    fields.set(applied);
+                                    error.set(None);
+                                    notice.set(Some("Imported form-map.json (SHA-256 verified).".into()));
+                                });
+                            }
+                        />
+                    </label>
                 </div>
             </Show>
             <SdkEmbedPanel />
@@ -1465,6 +1960,24 @@ fn FieldInspector(
                 field.answer.text = value;
                 return;
             }
+            if property == "label" {
+                field.label = value;
+                return;
+            }
+            if property == "field_type" {
+                if let Some(ft) = FormFieldType::from_label(&value) {
+                    field.field_type = ft;
+                }
+                return;
+            }
+            if property == "max_length" {
+                field.max_length = value.trim().parse::<usize>().ok().filter(|n| *n > 0);
+                return;
+            }
+            if property == "required" {
+                field.required = value == "true";
+                return;
+            }
             let Ok(number) = value.parse::<f32>() else {
                 return;
             };
@@ -1492,6 +2005,29 @@ fn FieldInspector(
         <Show when=move || field().is_some()>
             <fieldset class="pdf-fill-inspector" disabled=move || previewing.get()>
                 <legend>{move || field().map(|f| f.label).unwrap_or_default()}</legend>
+                <label>"Label"<input class="input" type="text" data-testid="pdf-fill-inspector-label"
+                    prop:value=move || field().map(|f| f.label).unwrap_or_default()
+                    on:input=move |ev| edit.run(("label", api::event_target_value(&ev))) /></label>
+                <div class="pdf-fill-size-controls">
+                    <label>"Type"<select class="select" data-testid="pdf-fill-field-type"
+                        prop:value=move || field().map(|f| f.field_type.as_str()).unwrap_or("text")
+                        on:change=move |ev| edit.run(("field_type", api::event_target_value(&ev)))>
+                        <For each=|| FormFieldType::ALL.iter().copied() key=|ft| ft.as_str()
+                            children=|ft| view! { <option value=ft.as_str()>{ft.label()}</option> } />
+                    </select></label>
+                    <label>"Max length"<input class="input" type="number" min="1" placeholder="No limit" data-testid="pdf-fill-max-length"
+                        prop:value=move || field().and_then(|f| f.max_length).map(|n| n.to_string()).unwrap_or_default()
+                        on:change=move |ev| edit.run(("max_length", api::event_target_value(&ev))) /></label>
+                </div>
+                <label style="display:flex;align-items:center;gap:.4rem;font-size:.85rem;">
+                    <input type="checkbox" data-testid="pdf-fill-required"
+                        prop:checked=move || field().is_some_and(|f| f.required)
+                        on:change=move |ev| {
+                            let checked = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).is_some_and(|i| i.checked());
+                            edit.run(("required", checked.to_string()));
+                        } />
+                    "Required field"
+                </label>
                 <label>"Answer"<textarea class="input" data-testid="pdf-fill-inspector-answer" wrap="off"
                     prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
                     on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>

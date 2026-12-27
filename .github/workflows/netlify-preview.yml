@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pull-requests: write
   statuses: write
 
@@ -89,18 +90,44 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain (stable + wasm32)
+      - name: Reuse static Wasm bundle from WCAG audit if available for this exact checkout SHA
+        id: reuse_wasm
         if: steps.check_creds.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EXPECTED_CHECKOUT_SHA: ${{ github.sha }}
+          ARTIFACT_NAME: static-wasm-root-${{ github.sha }}
+        run: |
+          set +e
+          RUN_ID="$(gh run list --workflow=a11y-audit.yml --commit "$TARGET_HEAD_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -n "$RUN_ID" ]; then
+            mkdir -p target/static-dist
+            if gh run download "$RUN_ID" --name "$ARTIFACT_NAME" --dir target/static-dist 2>/dev/null \
+              && [ -f target/static-dist/index.html ] \
+              && [ -f target/static-dist/build-sha.txt ] \
+              && [ "$(cat target/static-dist/build-sha.txt)" = "$EXPECTED_CHECKOUT_SHA" ]; then
+              echo "reused=true" >> "$GITHUB_OUTPUT"
+              echo "Reused verified Wasm artifact $ARTIFACT_NAME (checkout=$EXPECTED_CHECKOUT_SHA) from run $RUN_ID"
+              exit 0
+            fi
+            rm -rf target/static-dist
+          fi
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+          echo "No cached Wasm artifact matching checkout SHA $EXPECTED_CHECKOUT_SHA; will build fresh."
+
+      - name: Install Rust toolchain (stable + wasm32)
+        if: steps.check_creds.outputs.enabled == 'true' && steps.reuse_wasm.outputs.reused != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
-        if: steps.check_creds.outputs.enabled == 'true'
+        if: steps.check_creds.outputs.enabled == 'true' && steps.reuse_wasm.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Ensure Trunk is installed
-        if: steps.check_creds.outputs.enabled == 'true'
+        if: steps.check_creds.outputs.enabled == 'true' && steps.reuse_wasm.outputs.reused != 'true'
         env:
           TRUNK_VERSION: "0.21.14"
         run: |
@@ -117,10 +144,13 @@ jobs:
           trunk --version
 
       - name: Build static Wasm bundle (root public URL for Netlify preview)
-        if: steps.check_creds.outputs.enabled == 'true'
+        if: steps.check_creds.outputs.enabled == 'true' && steps.reuse_wasm.outputs.reused != 'true'
         run: |
           cargo xtask build-static --public-url "/"
-          # Ensure SPA fallback works even on direct artifact deploys
+
+      - name: Ensure SPA fallback redirect and log bundle size
+        if: steps.check_creds.outputs.enabled == 'true'
+        run: |
           printf '/* /index.html 200\n' > target/static-dist/_redirects
           ls -lh target/static-dist/*.wasm
           du -sh target/static-dist

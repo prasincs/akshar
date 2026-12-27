@@ -13,12 +13,39 @@ use wasm_bindgen_futures::future_to_promise;
 
 type ToolHandler = Rc<dyn Fn(Value) -> Promise>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeRegistrationState {
+    Unsupported,
+    Pending,
+    Registered,
+    Failed(String),
+}
+
+impl NativeRegistrationState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Pending => "pending",
+            Self::Registered => "registered",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+}
+
 struct RegisteredTool {
     owner: u64,
     name: String,
     description: String,
     input_schema: Value,
     handler: ToolHandler,
+    native_state: NativeRegistrationState,
     // Keep the native `navigator.modelContext` execute closure alive only while this tool
     // registration owns the name, preventing `Closure::forget()` leaks on remounts.
     _mc_exec: Option<Closure<dyn Fn(JsValue) -> Promise>>,
@@ -101,6 +128,37 @@ pub fn init_bridge() {
     let has_mc = has_navigator_model_context(&win);
     let _ = Reflect::set(&obj, &"navigatorModelContext".into(), &JsValue::from_bool(has_mc));
 
+    // getDiagnostics(): { navigatorModelContext, tools: [{ name, nativeState, error }] }
+    let diag_fn = Closure::<dyn Fn() -> JsValue>::new(|| {
+        let has_mc_now = web_sys::window()
+            .map(|w| has_navigator_model_context(&w))
+            .unwrap_or(false);
+        let tools: Vec<Value> = REGISTRY.with(|reg| {
+            reg.borrow()
+                .values()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t.name,
+                        "nativeState": t.native_state.as_str(),
+                        "error": t.native_state.error(),
+                    })
+                })
+                .collect()
+        });
+        let registered = tools.iter().filter(|t| t["nativeState"] == "registered").count();
+        let failed = tools.iter().filter(|t| t["nativeState"] == "failed").count();
+        let payload = serde_json::json!({
+            "navigatorModelContext": has_mc_now,
+            "totalTools": tools.len(),
+            "nativeRegisteredCount": registered,
+            "nativeFailedCount": failed,
+            "tools": tools,
+        });
+        js_sys::JSON::parse(&payload.to_string()).unwrap_or(JsValue::NULL)
+    });
+    let _ = Reflect::set(&obj, &"getDiagnostics".into(), diag_fn.as_ref());
+    diag_fn.forget();
+
     let _ = Reflect::set(&win, &"__aksharWebMcp".into(), &obj);
     BRIDGE_INSTALLED.with(|b| *b.borrow_mut() = true);
 }
@@ -137,33 +195,83 @@ where
         })
     });
 
+    // Unregister any existing native registration with the same name first to avoid
+    // InvalidStateError and dropping a live Closure during component remounts.
+    if let Some(win) = web_sys::window()
+        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
+        && !mc.is_undefined()
+        && !mc.is_null()
+        && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
+        && let Ok(func) = unreg_fn.dyn_into::<Function>()
+        && REGISTRY.with(|reg| reg.borrow().contains_key(name))
+    {
+        let _ = func.call1(&mc, &JsValue::from_str(name));
+    }
+
     // Also register with native WebMCP `navigator.modelContext` if available in the browser
     let mut mc_exec = None;
+    let mut native_state = NativeRegistrationState::Unsupported;
+    let mut pending_promise: Option<Promise> = None;
     if let Some(win) = web_sys::window()
         && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
         && !mc.is_undefined()
         && !mc.is_null()
         && let Ok(reg_fn) = Reflect::get(&mc, &"registerTool".into())
-        && let Ok(func) = reg_fn.dyn_into::<Function>()
     {
-        let tool_obj = Object::new();
-        let _ = Reflect::set(&tool_obj, &"name".into(), &JsValue::from_str(name));
-        let _ = Reflect::set(&tool_obj, &"description".into(), &JsValue::from_str(description));
-        if let Ok(schema_js) = js_sys::JSON::parse(&input_schema.to_string()) {
-            let _ = Reflect::set(&tool_obj, &"inputSchema".into(), &schema_js);
+        match reg_fn.dyn_into::<Function>() {
+            Ok(func) => {
+                let tool_obj = Object::new();
+                let _ = Reflect::set(&tool_obj, &"name".into(), &JsValue::from_str(name));
+                let _ = Reflect::set(
+                    &tool_obj,
+                    &"description".into(),
+                    &JsValue::from_str(description),
+                );
+                if let Ok(schema_js) = js_sys::JSON::parse(&input_schema.to_string()) {
+                    let _ = Reflect::set(&tool_obj, &"inputSchema".into(), &schema_js);
+                }
+                let h_clone = async_handler.clone();
+                let exec = Closure::<dyn Fn(JsValue) -> Promise>::new(move |args_js: JsValue| {
+                    let args_val = if args_js.is_undefined() || args_js.is_null() {
+                        Value::Object(serde_json::Map::new())
+                    } else if let Some(s) = args_js.as_string() {
+                        serde_json::from_str(&s).unwrap_or(Value::Null)
+                    } else {
+                        js_sys::JSON::stringify(&args_js)
+                            .ok()
+                            .and_then(|s| s.as_string())
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or(Value::Null)
+                    };
+                    h_clone(args_val)
+                });
+                let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
+                match func.call1(&mc, &tool_obj) {
+                    Ok(ret) => {
+                        mc_exec = Some(exec);
+                        if ret.is_instance_of::<Promise>()
+                            && let Ok(promise) = ret.dyn_into::<Promise>()
+                        {
+                            // In Chromium 151+, registerTool returns a Promise; settle asynchronously
+                            // before reporting Registered vs Failed.
+                            native_state = NativeRegistrationState::Pending;
+                            pending_promise = Some(promise);
+                        } else {
+                            native_state = NativeRegistrationState::Registered;
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.as_string().unwrap_or_else(|| format!("{err:?}"));
+                        native_state = NativeRegistrationState::Failed(msg);
+                    }
+                }
+            }
+            Err(_) => {
+                native_state = NativeRegistrationState::Failed(
+                    "navigator.modelContext.registerTool is not callable".to_string(),
+                );
+            }
         }
-        let h_clone = async_handler.clone();
-        let exec = Closure::<dyn Fn(JsValue) -> Promise>::new(move |args_js| {
-            let args_val = js_sys::JSON::stringify(&args_js)
-                .ok()
-                .and_then(|s| s.as_string())
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(Value::Null);
-            h_clone(args_val)
-        });
-        let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
-        let _ = func.call1(&mc, &tool_obj);
-        mc_exec = Some(exec);
     }
 
     REGISTRY.with(|reg| {
@@ -175,10 +283,37 @@ where
                 description: description.to_string(),
                 input_schema,
                 handler: async_handler,
+                native_state,
                 _mc_exec: mc_exec,
             },
         );
     });
+
+    if let Some(promise) = pending_promise {
+        let name_owned = name.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = wasm_bindgen_futures::JsFuture::from(promise).await;
+            REGISTRY.with(|reg| {
+                let mut map = reg.borrow_mut();
+                if let Some(tool) = map.get_mut(&name_owned)
+                    && tool.owner == owner
+                {
+                    tool.native_state = match outcome {
+                        Ok(_) => NativeRegistrationState::Registered,
+                        Err(err) => {
+                            let msg = err.as_string().unwrap_or_else(|| {
+                                Reflect::get(&err, &"message".into())
+                                    .ok()
+                                    .and_then(|v| v.as_string())
+                                    .unwrap_or_else(|| format!("{err:?}"))
+                            });
+                            NativeRegistrationState::Failed(msg)
+                        }
+                    };
+                }
+            });
+        });
+    }
     owner
 }
 
