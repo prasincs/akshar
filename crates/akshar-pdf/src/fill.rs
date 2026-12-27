@@ -4,7 +4,7 @@
 //! Empty answers are left untouched. No files, network requests, or persistent
 //! document state are involved in this API.
 
-use crate::export::{EmbeddedFontBytes, fill_render::render_fill_overlay};
+use crate::export::{EmbeddedFontBytes, ExtraScriptFonts, fill_render::render_fill_overlay};
 use crate::form_fields::PdfFormPage;
 use image::{ImageFormat, ImageReader};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
@@ -748,6 +748,17 @@ pub fn fill_pdf(
     request: &FillRequest,
     fonts: &EmbeddedFontBytes,
 ) -> Result<FilledPdf, FillError> {
+    fill_pdf_with_scripts(source, request, fonts, &ExtraScriptFonts::default())
+}
+
+/// Fill an existing PDF using Unicode text with optional additional script fonts
+/// (such as Kannada) alongside the bundled Devanagari and Latin fonts.
+pub fn fill_pdf_with_scripts(
+    source: &[u8],
+    request: &FillRequest,
+    fonts: &EmbeddedFontBytes,
+    extra_scripts: &ExtraScriptFonts,
+) -> Result<FilledPdf, FillError> {
     let mut doc = Document::load_mem(source).map_err(pdf_error)?;
     let pages = page_geometries(&doc)?;
     let mut ids = HashSet::new();
@@ -841,7 +852,7 @@ pub fn fill_pdf(
             ),
         };
         let (overlay_bytes, filled_fields) =
-            render_fill_overlay(&dimensions, &encoded_fields, fonts)?;
+            render_fill_overlay(&dimensions, &encoded_fields, fonts, extra_scripts)?;
         let mut overlay = Document::load_mem(&overlay_bytes).map_err(pdf_error)?;
         overlay.renumber_objects_with(doc.max_id + 1);
         let overlay_pages: Vec<_> = overlay.get_pages().values().copied().collect();

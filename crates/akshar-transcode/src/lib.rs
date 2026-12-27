@@ -5,6 +5,7 @@ pub mod codec;
 pub mod fuzzy;
 pub mod grammar;
 pub mod indic_spec;
+pub mod kannada;
 pub mod reverse;
 pub mod romanized;
 pub use active_sampler::{RankedCandidate, ReviewCandidate, rank_review_candidates};
@@ -18,9 +19,9 @@ pub use char_bm25::{
     CharBm25Config, CharBm25Hit, CharBm25Index, CorrectionExample, format_few_shot_block,
 };
 pub use codec::{
-    BanglaCodec, BanglaFont, BanglaScript, GrammarLinter, IssueSummary, LegacyText, NepaliCodec,
-    NepaliScript, PhoneticIme, ReversibleCodec, ScriptCodec, ScriptMode, ScriptTag, UnicodeText,
-    should_convert, should_convert_as,
+    BanglaCodec, BanglaFont, BanglaScript, GrammarLinter, IssueSummary, KannadaCodec,
+    KannadaScript, LegacyText, NepaliCodec, NepaliScript, PhoneticIme, ReversibleCodec,
+    ScriptCodec, ScriptMode, ScriptTag, UnicodeText, should_convert, should_convert_as,
 };
 pub use fuzzy::{
     CompiledFuzzyQuery, CompiledSearchQuery, FuzzyMatch, FuzzyMatchKind, SearchOptions,
@@ -30,8 +31,13 @@ pub use grammar::{
     GrammarIssue, GrammarMode, GrammarReport, GrammarSeverity, check_nepali_grammar,
 };
 pub use indic_spec::{
-    ClusterDefect, ClusterDefectKind, IndicSyllableClass, NuktaPolicy, PuaNormalized,
-    classify_indic_syllable, normalize_bengali_nukta, validate_indic_clusters,
+    ChilluPolicy, ClusterDefect, ClusterDefectKind, IndicScript, IndicSyllableClass, NuktaPolicy,
+    PuaNormalized, classify_indic_syllable, normalize_bengali_nukta, normalize_malayalam_chillus,
+    validate_indic_clusters,
+};
+pub use kannada::{
+    KannadaFont, convert_kannada_mixed, convert_kannada_to_unicode, has_kannada_unicode,
+    looks_like_kannada_legacy, scan_unmapped as scan_kannada_unmapped,
 };
 pub use reverse::unicode_to_preeti;
 pub use romanized::romanized_to_devanagari;
@@ -1173,8 +1179,12 @@ pub fn resolve_font(
         };
     }
 
-    // Never route Bengali Unicode or known Bijoy/Bangla fonts into Tier-3 Nepali Preeti fallback.
-    if has_bengali_unicode(raw_text) {
+    // Never route Bengali or South Indian Unicode into Tier-3 Nepali Preeti fallback.
+    if has_bengali_unicode(raw_text)
+        || raw_text
+            .chars()
+            .any(|c| matches!(c, '\u{0B80}'..='\u{0BFF}' | '\u{0C00}'..='\u{0D7F}'))
+    {
         return FontResolution {
             font: LegacyFont::Unicode,
             tier: FontResolutionTier::AlreadyUnicode,
@@ -1202,6 +1212,13 @@ pub fn resolve_font(
         || compact_clean.contains("siyamrupali")
         || compact_clean.contains("vrinda")
         || compact_clean.contains("bijoy")
+        || compact_clean.contains("nudi")
+        || compact_clean.contains("baraha")
+        || compact_clean.contains("kuvempu")
+        || compact_clean.contains("bamini")
+        || compact_clean.contains("tscii")
+        || compact_clean.contains("mltt")
+        || compact_clean.contains("anuscript")
     {
         return FontResolution {
             font: LegacyFont::Unknown,

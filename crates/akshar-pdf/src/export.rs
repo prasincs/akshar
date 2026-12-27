@@ -63,6 +63,14 @@ pub struct EmbeddedFontBytes {
     pub latin_bold: Arc<Vec<u8>>,
 }
 
+/// Optional additional Unicode script font byte buffers (TTF/OTF/TTC) beyond the
+/// bundled Devanagari and Latin fonts.
+#[derive(Debug, Clone, Default)]
+pub struct ExtraScriptFonts {
+    pub kannada_regular: Option<Arc<Vec<u8>>>,
+    pub kannada_bold: Option<Arc<Vec<u8>>>,
+}
+
 struct MeasuredSegment {
     segment: ShapedSegment,
     advance_pt: f32,
@@ -92,6 +100,9 @@ struct FontSet<'a> {
     dev_bold_face: rustybuzz::Face<'a>,
     lat_reg_face: rustybuzz::Face<'a>,
     lat_bold_face: rustybuzz::Face<'a>,
+    /// Optional Kannada font bytes (TTF/OTF/TTC) supplied via `ExtraScriptFonts`.
+    kannada_reg: Option<(Font, rustybuzz::Face<'a>)>,
+    kannada_bold: Option<(Font, rustybuzz::Face<'a>)>,
     /// Optional original embedded Preeti TTF recovered from source PDF (for OriginalTtf mode)
     orig_preeti_reg: Option<(Font, rustybuzz::Face<'a>)>,
     orig_preeti_bold: Option<(Font, rustybuzz::Face<'a>)>,
@@ -104,6 +115,13 @@ struct FontSet<'a> {
 /// Scale factor converting NotoSansDevanagari point size to visually equivalent Preeti TTF point size.
 const PREETI_VISUAL_SCALE: f32 = 1.38;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptRun {
+    Devanagari,
+    Kannada,
+    Latin,
+}
+
 enum ShapedSegment {
     Preeti {
         text: String,
@@ -111,6 +129,11 @@ enum ShapedSegment {
         size: f32,
     },
     Devanagari {
+        text: String,
+        bold: bool,
+        size: f32,
+    },
+    Kannada {
         text: String,
         bold: bool,
         size: f32,
@@ -151,6 +174,18 @@ impl ShapedSegment {
                 },
             ) => b1 == b2 && s1.to_bits() == s2.to_bits(),
             (
+                Self::Kannada {
+                    bold: b1,
+                    size: s1,
+                    ..
+                },
+                Self::Kannada {
+                    bold: b2,
+                    size: s2,
+                    ..
+                },
+            ) => b1 == b2 && s1.to_bits() == s2.to_bits(),
+            (
                 Self::Latin {
                     bold: b1,
                     size: s1,
@@ -172,6 +207,7 @@ impl ShapedSegment {
         match self {
             Self::Preeti { text, .. }
             | Self::Devanagari { text, .. }
+            | Self::Kannada { text, .. }
             | Self::Latin { text, .. } => text,
         }
     }
@@ -180,6 +216,7 @@ impl ShapedSegment {
         match self {
             Self::Preeti { text, .. }
             | Self::Devanagari { text, .. }
+            | Self::Kannada { text, .. }
             | Self::Latin { text, .. } => text,
         }
     }
@@ -189,11 +226,20 @@ impl<'a> FontSet<'a> {
     fn from_embedded(
         fonts: &'a EmbeddedFontBytes,
         orig: Option<&'a OriginalTtfBundle>,
+        extra: &'a ExtraScriptFonts,
     ) -> Result<Self> {
         let load_safe_font = |bytes: &Arc<Vec<u8>>, fallback_name: &str| -> Option<Font> {
             let safe = ensure_krilla_safe_font(bytes.clone(), fallback_name)?;
             Font::new(safe.into(), 0)
         };
+        let load_optional_script_font =
+            |bytes: &'a Option<Arc<Vec<u8>>>, fallback_name: &str| -> Option<(Font, rustybuzz::Face<'a>)> {
+                let bytes = bytes.as_ref()?;
+                let font = load_safe_font(bytes, fallback_name)
+                    .or_else(|| Font::new(bytes.clone().into(), 0))?;
+                let face = rustybuzz::Face::from_slice(bytes, 0)?;
+                Some((font, face))
+            };
 
         let (dev_reg, dev_reg_face) = if let Some(pair) = orig
             .and_then(|o| o.unicode_dev_regular.as_ref())
@@ -210,6 +256,10 @@ impl<'a> FontSet<'a> {
                 .ok_or_else(|| anyhow!("failed to parse Devanagari regular face"))?;
             (font, face)
         };
+
+        let kannada_reg =
+            load_optional_script_font(&extra.kannada_regular, "NotoSansKannada-Regular");
+        let kannada_bold = load_optional_script_font(&extra.kannada_bold, "NotoSansKannada-Bold");
 
         let orig_preeti_reg = orig
             .and_then(|o| o.legacy_preeti_regular.as_ref())
@@ -248,11 +298,21 @@ impl<'a> FontSet<'a> {
                 .ok_or_else(|| anyhow!("failed to parse NotoSans-Regular face"))?,
             lat_bold_face: rustybuzz::Face::from_slice(&fonts.latin_bold, 0)
                 .ok_or_else(|| anyhow!("failed to parse NotoSans-Bold face"))?,
+            kannada_reg,
+            kannada_bold,
             orig_preeti_reg,
             orig_preeti_bold,
             orig_latin_reg,
             shape_buf: RefCell::new(Some(rustybuzz::UnicodeBuffer::new())),
         })
+    }
+
+    fn kannada_slot(&self, bold: bool) -> Option<&(Font, rustybuzz::Face<'a>)> {
+        if bold {
+            self.kannada_bold.as_ref().or(self.kannada_reg.as_ref())
+        } else {
+            self.kannada_reg.as_ref()
+        }
     }
 
     fn preeti_slot(&self, bold: bool) -> Option<&(Font, rustybuzz::Face<'a>)> {
@@ -268,6 +328,7 @@ impl<'a> FontSet<'a> {
     fn shape_width_with_face(&self, face: &rustybuzz::Face<'_>, text: &str, size: f32) -> f32 {
         let mut buf = self.shape_buf.borrow_mut().take().unwrap_or_default();
         buf.push_str(text);
+        buf.guess_segment_properties();
         let glyph_buf = rustybuzz::shape(face, &[], buf);
         let total_adv: i32 = glyph_buf
             .glyph_positions()
@@ -290,78 +351,88 @@ impl<'a> FontSet<'a> {
         let script_runs = split_script_runs(&cleaned);
         let mut out = Vec::with_capacity(script_runs.len());
 
-        for (is_dev, run) in script_runs {
-            if is_dev {
-                if let Some((_, pface)) = self.preeti_slot(bold) {
-                    // Encode word-by-word so if a single word has an un-subsetted glyph, ONLY that
-                    // word falls back to NotoSansDevanagari while the rest renders in exact Preeti TTF!
-                    for token in split_keep_whitespace(run) {
-                        if token.chars().all(char::is_whitespace) {
-                            if let Some(ShapedSegment::Preeti {
-                                text: prev,
-                                bold: pb,
-                                ..
-                            }) = out.last_mut()
-                                && *pb == bold
-                            {
-                                prev.push_str(token);
+        for (script, run) in script_runs {
+            match script {
+                ScriptRun::Devanagari => {
+                    if let Some((_, pface)) = self.preeti_slot(bold) {
+                        // Encode word-by-word so if a single word has an un-subsetted glyph, ONLY that
+                        // word falls back to NotoSansDevanagari while the rest renders in exact Preeti TTF!
+                        for token in split_keep_whitespace(run) {
+                            if token.chars().all(char::is_whitespace) {
+                                if let Some(ShapedSegment::Preeti {
+                                    text: prev,
+                                    bold: pb,
+                                    ..
+                                }) = out.last_mut()
+                                    && *pb == bold
+                                {
+                                    prev.push_str(token);
+                                } else {
+                                    out.push(ShapedSegment::Preeti {
+                                        text: token.to_string(),
+                                        bold,
+                                        size: size * PREETI_VISUAL_SCALE,
+                                    });
+                                }
+                                continue;
+                            }
+                            let encoded = unicode_to_preeti(token);
+                            let all_present = !encoded.is_empty()
+                                && encoded
+                                    .chars()
+                                    .all(|c| c.is_whitespace() || pface.glyph_index(c).is_some());
+                            if all_present {
+                                if let Some(ShapedSegment::Preeti {
+                                    text: prev,
+                                    bold: pb,
+                                    ..
+                                }) = out.last_mut()
+                                    && *pb == bold
+                                {
+                                    prev.push_str(&encoded);
+                                } else {
+                                    out.push(ShapedSegment::Preeti {
+                                        text: encoded,
+                                        bold,
+                                        size: size * PREETI_VISUAL_SCALE,
+                                    });
+                                }
                             } else {
-                                out.push(ShapedSegment::Preeti {
+                                out.push(ShapedSegment::Devanagari {
                                     text: token.to_string(),
                                     bold,
-                                    size: size * PREETI_VISUAL_SCALE,
+                                    size,
                                 });
                             }
-                            continue;
                         }
-                        let encoded = unicode_to_preeti(token);
-                        let all_present = !encoded.is_empty()
-                            && encoded
-                                .chars()
-                                .all(|c| c.is_whitespace() || pface.glyph_index(c).is_some());
-                        if all_present {
-                            if let Some(ShapedSegment::Preeti {
-                                text: prev,
-                                bold: pb,
-                                ..
-                            }) = out.last_mut()
-                                && *pb == bold
-                            {
-                                prev.push_str(&encoded);
-                            } else {
-                                out.push(ShapedSegment::Preeti {
-                                    text: encoded,
-                                    bold,
-                                    size: size * PREETI_VISUAL_SCALE,
-                                });
-                            }
-                        } else {
-                            out.push(ShapedSegment::Devanagari {
-                                text: token.to_string(),
-                                bold,
-                                size,
-                            });
-                        }
+                    } else {
+                        out.push(ShapedSegment::Devanagari {
+                            text: run.to_string(),
+                            bold,
+                            size,
+                        });
                     }
-                } else {
-                    out.push(ShapedSegment::Devanagari {
+                }
+                ScriptRun::Kannada => {
+                    out.push(ShapedSegment::Kannada {
                         text: run.to_string(),
                         bold,
                         size,
                     });
                 }
-            } else {
-                let use_orig_latin = !bold
-                    && self.orig_latin_reg.as_ref().is_some_and(|(_, lface)| {
-                        run.chars()
-                            .all(|c| c.is_whitespace() || lface.glyph_index(c).is_some())
+                ScriptRun::Latin => {
+                    let use_orig_latin = !bold
+                        && self.orig_latin_reg.as_ref().is_some_and(|(_, lface)| {
+                            run.chars()
+                                .all(|c| c.is_whitespace() || lface.glyph_index(c).is_some())
+                        });
+                    out.push(ShapedSegment::Latin {
+                        text: run.to_string(),
+                        bold,
+                        size,
+                        use_orig_latin,
                     });
-                out.push(ShapedSegment::Latin {
-                    text: run.to_string(),
-                    bold,
-                    size,
-                    use_orig_latin,
-                });
+                }
             }
         }
         out
@@ -383,6 +454,13 @@ impl<'a> FontSet<'a> {
                     &self.dev_reg_face
                 };
                 self.shape_width_with_face(face, text, *size)
+            }
+            ShapedSegment::Kannada { text, bold, size } => {
+                if let Some((_, face)) = self.kannada_slot(*bold) {
+                    self.shape_width_with_face(face, text, *size)
+                } else {
+                    self.shape_width_with_face(&self.lat_reg_face, text, *size)
+                }
             }
             ShapedSegment::Latin {
                 text,
@@ -437,6 +515,13 @@ impl<'a> FontSet<'a> {
                 };
                 self.shape_width_with_face(face, " ", *size)
             }
+            ShapedSegment::Kannada { bold, size, .. } => {
+                if let Some((_, face)) = self.kannada_slot(*bold) {
+                    self.shape_width_with_face(face, " ", *size)
+                } else {
+                    self.shape_width_with_face(&self.lat_reg_face, " ", *size)
+                }
+            }
             ShapedSegment::Latin {
                 bold,
                 size,
@@ -479,19 +564,21 @@ fn split_keep_whitespace(s: &str) -> Vec<&str> {
     parts
 }
 
-fn split_script_runs(text: &str) -> Vec<(bool, &str)> {
-    let mut runs: Vec<(bool, &str)> = Vec::new();
+fn split_script_runs(text: &str) -> Vec<(ScriptRun, &str)> {
+    let mut runs: Vec<(ScriptRun, &str)> = Vec::new();
     let bytes = text.as_bytes();
-    let mut cur_is_dev = text
-        .chars()
-        .next()
-        .is_some_and(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+    let mut cur_script = match text.chars().next() {
+        Some(c) if ('\u{0900}'..='\u{097F}').contains(&c) => ScriptRun::Devanagari,
+        Some(c) if ('\u{0C80}'..='\u{0CFF}').contains(&c) => ScriptRun::Kannada,
+        _ => ScriptRun::Latin,
+    };
     let mut run_start = 0usize;
-    let mut run_is_dev = cur_is_dev;
+    let mut run_script = cur_script;
     let mut has_started = false;
 
     for (idx, ch) in text.char_indices() {
         let ch_dev = ('\u{0900}'..='\u{097F}').contains(&ch);
+        let ch_knd = ('\u{0C80}'..='\u{0CFF}').contains(&ch);
         // ASCII letters, ASCII digits, and ASCII symbols that legacy Preeti hijacks into
         // Devanagari glyphs (`%`->`५`, `-`->`(`, `/`->`र`, `0-9`->`०-९`/`ड`/`द`/`छ`) MUST stay Latin!
         let is_ascii_symbol_for_latin = matches!(
@@ -527,27 +614,29 @@ fn split_script_runs(text: &str) -> Vec<(bool, &str)> {
             || ch.is_ascii_digit()
             || is_ascii_symbol_for_latin
             || is_numeric_punct;
-        let next_is_dev = if ch_dev {
-            true
+        let next_script = if ch_dev {
+            ScriptRun::Devanagari
+        } else if ch_knd {
+            ScriptRun::Kannada
         } else if ch_lat {
-            false
+            ScriptRun::Latin
         } else {
-            cur_is_dev
+            cur_script
         };
-        cur_is_dev = next_is_dev;
+        cur_script = next_script;
 
         if !has_started {
             run_start = idx;
-            run_is_dev = next_is_dev;
+            run_script = next_script;
             has_started = true;
-        } else if next_is_dev != run_is_dev {
-            runs.push((run_is_dev, &text[run_start..idx]));
+        } else if next_script != run_script {
+            runs.push((run_script, &text[run_start..idx]));
             run_start = idx;
-            run_is_dev = next_is_dev;
+            run_script = next_script;
         }
     }
     if has_started {
-        runs.push((run_is_dev, &text[run_start..]));
+        runs.push((run_script, &text[run_start..]));
     }
     runs
 }
@@ -592,7 +681,19 @@ pub fn export_unicode_pdf(
     mode: ExportPdfMode,
     fonts: &EmbeddedFontBytes,
 ) -> Result<Vec<u8>> {
-    let font_set = FontSet::from_embedded(fonts, None)?;
+    export_unicode_pdf_with_scripts(title, blocks, mode, fonts, &ExtraScriptFonts::default())
+}
+
+/// Export Unicode PDFs with optional additional script fonts (such as Kannada) alongside the
+/// bundled Devanagari and Latin fonts.
+pub fn export_unicode_pdf_with_scripts(
+    title: &str,
+    blocks: &[ExportPdfBlock],
+    mode: ExportPdfMode,
+    fonts: &EmbeddedFontBytes,
+    extra_scripts: &ExtraScriptFonts,
+) -> Result<Vec<u8>> {
+    let font_set = FontSet::from_embedded(fonts, None, extra_scripts)?;
     let has_layout_bboxes = matches!(mode, ExportPdfMode::Nepali | ExportPdfMode::OriginalTtf)
         && !blocks.is_empty()
         && blocks.iter().any(|b| b.bbox.is_some());
@@ -615,7 +716,8 @@ pub fn export_original_ttf_pdf(
     fallback_fonts: &EmbeddedFontBytes,
 ) -> Result<Vec<u8>> {
     let orig_bundle = extract_original_ttf_fonts(source_pdf_bytes);
-    let font_set = FontSet::from_embedded(fallback_fonts, Some(&orig_bundle))?;
+    let extra = ExtraScriptFonts::default();
+    let font_set = FontSet::from_embedded(fallback_fonts, Some(&orig_bundle), &extra)?;
     let has_layout_bboxes = !blocks.is_empty() && blocks.iter().any(|b| b.bbox.is_some());
     if has_layout_bboxes {
         export_layout_preserving_pdf(blocks, &font_set)
@@ -1046,6 +1148,23 @@ fn draw_styled_line(
                     TextDirection::Auto,
                 );
             }
+            ShapedSegment::Kannada { text, bold, size } => {
+                let font = if let Some((kfont, _)) = fonts.kannada_slot(*bold) {
+                    kfont.clone()
+                } else if *bold {
+                    fonts.lat_bold.clone()
+                } else {
+                    fonts.lat_reg.clone()
+                };
+                surface.draw_text(
+                    Point::from_xy(cur_x, cmd.y),
+                    font,
+                    *size,
+                    text,
+                    false,
+                    TextDirection::Auto,
+                );
+            }
             ShapedSegment::Latin {
                 text,
                 bold,
@@ -1135,7 +1254,7 @@ fn wrap_lines_by_width(
     fonts: &FontSet<'_>,
 ) -> Vec<MeasuredLine> {
     let mut lines = Vec::new();
-    let mut cached_space_widths: Option<(f32, f32, f32, f32)> = None;
+    let mut cached_space_widths: Option<(f32, f32, f32, f32, f32)> = None;
 
     for para in text.lines() {
         let trimmed = para.trim();
@@ -1155,35 +1274,41 @@ fn wrap_lines_by_width(
             }
         }
 
-        let (preeti_sp, dev_sp, lat_sp, orig_lat_sp) = *cached_space_widths.get_or_insert_with(|| {
-            let preeti_w = fonts.space_width_for_segment(&ShapedSegment::Preeti {
-                text: String::new(),
-                bold,
-                size: font_size * PREETI_VISUAL_SCALE,
-            });
-            let dev_w = fonts.space_width_for_segment(&ShapedSegment::Devanagari {
-                text: String::new(),
-                bold,
-                size: font_size,
-            });
-            let lat_w = fonts.space_width_for_segment(&ShapedSegment::Latin {
-                text: String::new(),
-                bold,
-                size: font_size,
-                use_orig_latin: false,
-            });
-            let orig_lat_w = if !bold && fonts.orig_latin_reg.is_some() {
-                fonts.space_width_for_segment(&ShapedSegment::Latin {
+        let (preeti_sp, dev_sp, knd_sp, lat_sp, orig_lat_sp) =
+            *cached_space_widths.get_or_insert_with(|| {
+                let preeti_w = fonts.space_width_for_segment(&ShapedSegment::Preeti {
+                    text: String::new(),
+                    bold,
+                    size: font_size * PREETI_VISUAL_SCALE,
+                });
+                let dev_w = fonts.space_width_for_segment(&ShapedSegment::Devanagari {
                     text: String::new(),
                     bold,
                     size: font_size,
-                    use_orig_latin: true,
-                })
-            } else {
-                lat_w
-            };
-            (preeti_w, dev_w, lat_w, orig_lat_w)
-        });
+                });
+                let knd_w = fonts.space_width_for_segment(&ShapedSegment::Kannada {
+                    text: String::new(),
+                    bold,
+                    size: font_size,
+                });
+                let lat_w = fonts.space_width_for_segment(&ShapedSegment::Latin {
+                    text: String::new(),
+                    bold,
+                    size: font_size,
+                    use_orig_latin: false,
+                });
+                let orig_lat_w = if !bold && fonts.orig_latin_reg.is_some() {
+                    fonts.space_width_for_segment(&ShapedSegment::Latin {
+                        text: String::new(),
+                        bold,
+                        size: font_size,
+                        use_orig_latin: true,
+                    })
+                } else {
+                    lat_w
+                };
+                (preeti_w, dev_w, knd_w, lat_w, orig_lat_w)
+            });
 
         let mut current = MeasuredLine {
             segments: Vec::new(),
@@ -1194,6 +1319,7 @@ fn wrap_lines_by_width(
             let space_w = match current.segments.last().map(|m| &m.segment) {
                 Some(ShapedSegment::Preeti { .. }) => preeti_sp,
                 Some(ShapedSegment::Devanagari { .. }) => dev_sp,
+                Some(ShapedSegment::Kannada { .. }) => knd_sp,
                 Some(ShapedSegment::Latin {
                     use_orig_latin: true,
                     ..
@@ -1291,6 +1417,97 @@ mod tests {
         assert!(
             y0 < 0.45,
             "overflow block should flow near top of page 2 (got y0={y0:.3})"
+        );
+    }
+
+    #[test]
+    fn spike_krilla_rustybuzz_kannada_shaping() {
+        let ttc_path = PathBuf::from("/System/Library/Fonts/NotoSansKannada.ttc");
+        if !ttc_path.exists() {
+            return;
+        }
+        let bytes = Arc::new(std::fs::read(&ttc_path).expect("read NotoSansKannada.ttc"));
+        let face = rustybuzz::Face::from_slice(&bytes, 0).expect("parse Kannada face 0");
+        let sample = "ಕರ್ನಾಟಕ ಸರ್ಕಾರ ಕರ್ಮ ರಾಷ್ಟ್ರ ಕನ್ನಡ";
+
+        // 1. Check rustybuzz shaping with implicit guess_segment_properties
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(sample);
+        buf.guess_segment_properties();
+        let shaped = rustybuzz::shape(&face, &[], buf);
+        let infos = shaped.glyph_infos();
+        assert!(!infos.is_empty(), "rustybuzz emitted zero glyphs");
+        let missing = infos.iter().filter(|g| g.glyph_id == 0).count();
+        assert_eq!(missing, 0, "expected 0 missing glyphs in NotoSansKannada.ttc");
+        let total_adv: i32 = shaped.glyph_positions().iter().map(|p| p.x_advance).sum();
+        assert!(total_adv > 0, "expected positive shaped advance width");
+
+        // 2. Check krilla 0.8 subsetting & PDF generation
+        let font = Font::new(bytes.clone().into(), 0).expect("krilla Font::new for Kannada TTC");
+        let mut doc = Document::new();
+        let settings = PageSettings::from_wh(400.0, 120.0).unwrap();
+        let mut page = doc.start_page_with(settings);
+        let mut surface = page.surface();
+        surface.set_fill(Some(Fill {
+            paint: rgb::Color::new(20, 20, 24).into(),
+            opacity: NormalizedF32::ONE,
+            rule: Default::default(),
+        }));
+        surface.draw_text(
+            Point::from_xy(24.0, 64.0),
+            font,
+            18.0,
+            sample,
+            false,
+            TextDirection::Auto,
+        );
+        surface.finish();
+        page.finish();
+        let pdf_bytes = doc.finish().expect("krilla finish Kannada PDF");
+        assert!(pdf_bytes.len() > 500, "unexpectedly tiny Kannada PDF");
+
+        // 3. Check hayro 0.9 rasterization produces dark ink pixels
+        let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(pdf_bytes.clone()))
+            .expect("hayro parse Kannada PDF");
+        let pixmap = hayro::render(
+            &pdf.pages()[0],
+            &hayro::RenderCache::new(),
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: 2.0,
+                y_scale: 2.0,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        let dark_pixels = pixmap
+            .data_as_u8_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 128 && px[1] < 128 && px[2] < 128)
+            .count();
+        assert!(dark_pixels > 200, "expected rendered Kannada ink, got {dark_pixels} dark pixels");
+
+        // 4. Report round-trip text extraction status (informational)
+        let extracted = extract_document_from_bytes(&pdf_bytes, None).expect("extract Kannada PDF");
+        let extracted_text: String = extracted
+            .pages
+            .iter()
+            .flat_map(|p| p.blocks.iter())
+            .map(|b| b.transcoded_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "KANNADA_SPIKE: shaped_glyphs={} pdf_bytes={} dark_pixels={} extracted={:?}",
+            infos.len(),
+            pdf_bytes.len(),
+            dark_pixels,
+            extracted_text
+        );
+        assert!(
+            akshar_transcode::has_kannada_unicode(&extracted_text),
+            "expected Kannada Unicode in extracted PDF text, got {extracted_text:?}"
         );
     }
 }

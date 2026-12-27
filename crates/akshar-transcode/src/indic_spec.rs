@@ -1,5 +1,6 @@
 //! Normative **Unicode** (UAX #15, UAX #44) and **OpenType / TrueType**
-//! (`cmap` Symbol `3/0`, `dev2`, `bng2`) invariants, types, and validators.
+//! (`cmap` Symbol `3/0`, `dev2`, `bng2`, `tml2`, `tel2`, `knd2`, `mlm2`)
+//! invariants, types, and validators.
 //!
 //! Pure-Rust, zero-unsafe, zero-allocation fast-paths for both native and `wasm32`.
 
@@ -8,6 +9,33 @@
 use std::borrow::Cow;
 
 use crate::normalize_pua_cow;
+
+/// Indic script family identifier shared across `indic_spec` validators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndicScript {
+    Devanagari,
+    Bengali,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+}
+
+impl IndicScript {
+    /// Classify a Unicode scalar into its [`IndicScript`] block, if any.
+    #[inline]
+    pub const fn from_char(ch: char) -> Option<Self> {
+        match ch {
+            '\u{0900}'..='\u{097F}' => Some(Self::Devanagari),
+            '\u{0980}'..='\u{09FF}' => Some(Self::Bengali),
+            '\u{0B80}'..='\u{0BFF}' => Some(Self::Tamil),
+            '\u{0C00}'..='\u{0C7F}' => Some(Self::Telugu),
+            '\u{0C80}'..='\u{0CFF}' => Some(Self::Kannada),
+            '\u{0D00}'..='\u{0D7F}' => Some(Self::Malayalam),
+            _ => None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. OpenType `cmap` Symbol Encoding (`Platform ID 3`, `Encoding ID 0`)
@@ -155,13 +183,126 @@ pub fn normalize_bengali_nukta(text: &str, policy: NuktaPolicy) -> Cow<'_, str> 
 }
 
 // ---------------------------------------------------------------------------
-// 3. UAX #44 `Indic_Syllabic_Category` + OpenType `dev2`/`bng2` Cluster Checks
+// 3. Unicode UAX #15 — Malayalam Atomic Chillus vs. Legacy Virama + ZWJ
+//    (Unicode 5.1: `U+0D7A..=U+0D7F`, Unicode 9.0: `U+0D54..=U+0D56`)
 // ---------------------------------------------------------------------------
 
-/// Simplified UAX #44 `Indic_Syllabic_Category` covering Devanagari & Bengali.
+/// Explicit policy for Malayalam chillu letters.
+///
+/// Pre-5.1 `<Consonant, U+0D4D, U+200D>` sequences are **not** canonically
+/// equivalent to atomic chillu codepoints (`U+0D7A..=U+0D7F`, `U+0D54..=U+0D56`)
+/// under NFC/NFD due to Unicode stability policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChilluPolicy {
+    /// Normalize legacy `<C, 0D4D, ZWJ>` to atomic chillu codepoints — modern Unicode 5.1+/9.0+.
+    #[default]
+    Atomic,
+    /// Expand atomic chillu codepoints to legacy `<C, 0D4D, ZWJ>` sequences.
+    ViramaZwj,
+}
+
+const MALAYALAM_VIRAMA: char = '\u{0D4D}';
+const ZWJ: char = '\u{200D}';
+const ML_VIRAMA_ZWJ_UTF8: &[u8] = &[0xE0, 0xB5, 0x8D, 0xE2, 0x80, 0x8D];
+
+#[inline]
+fn chillu_from_base(base: char) -> Option<char> {
+    match base {
+        '\u{0D23}' => Some('\u{0D7A}'), // ണ -> ൺ
+        '\u{0D28}' => Some('\u{0D7B}'), // ന -> ൻ
+        '\u{0D30}' | '\u{0D31}' => Some('\u{0D7C}'), // ര / റ -> ർ
+        '\u{0D32}' => Some('\u{0D7D}'), // ല -> ൽ
+        '\u{0D33}' => Some('\u{0D7E}'), // ള -> ൾ
+        '\u{0D15}' => Some('\u{0D7F}'), // ക -> ൿ
+        '\u{0D2E}' => Some('\u{0D54}'), // മ -> ൔ
+        '\u{0D2F}' => Some('\u{0D55}'), // യ -> ൕ
+        '\u{0D34}' => Some('\u{0D56}'), // ഴ -> ൖ
+        _ => None,
+    }
+}
+
+#[inline]
+fn chillu_to_base(ch: char) -> Option<char> {
+    match ch {
+        '\u{0D7A}' => Some('\u{0D23}'), // ൺ -> ണ
+        '\u{0D7B}' => Some('\u{0D28}'), // ൻ -> ന
+        '\u{0D7C}' => Some('\u{0D30}'), // ർ -> ര
+        '\u{0D7D}' => Some('\u{0D32}'), // ൽ -> ല
+        '\u{0D7E}' => Some('\u{0D33}'), // ൾ -> ള
+        '\u{0D7F}' => Some('\u{0D15}'), // ൿ -> ക
+        '\u{0D54}' => Some('\u{0D2E}'), // ൔ -> മ
+        '\u{0D55}' => Some('\u{0D2F}'), // ൕ -> യ
+        '\u{0D56}' => Some('\u{0D34}'), // ൖ -> ഴ
+        _ => None,
+    }
+}
+
+/// Normalize Malayalam chillu letters according to `policy`.
+///
+/// Zero-allocation (`Cow::Borrowed`) when no convertible sequence exists.
+pub fn normalize_malayalam_chillus(text: &str, policy: ChilluPolicy) -> Cow<'_, str> {
+    match policy {
+        ChilluPolicy::Atomic => {
+            if memchr::memmem::find(text.as_bytes(), ML_VIRAMA_ZWJ_UTF8).is_none() {
+                return Cow::Borrowed(text);
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let mut changed = false;
+            let mut out = String::with_capacity(text.len());
+            let mut i = 0usize;
+            while i < chars.len() {
+                if i + 2 < chars.len()
+                    && chars[i + 1] == MALAYALAM_VIRAMA
+                    && chars[i + 2] == ZWJ
+                    && let Some(atomic) = chillu_from_base(chars[i])
+                {
+                    out.push(atomic);
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            if changed {
+                Cow::Owned(out)
+            } else {
+                Cow::Borrowed(text)
+            }
+        }
+        ChilluPolicy::ViramaZwj => {
+            if memchr::memchr(0xE0, text.as_bytes()).is_none() {
+                return Cow::Borrowed(text);
+            }
+            let count = text.chars().filter(|&c| chillu_to_base(c).is_some()).count();
+            if count == 0 {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len() + count * 6);
+            for ch in text.chars() {
+                if let Some(base) = chillu_to_base(ch) {
+                    out.push(base);
+                    out.push(MALAYALAM_VIRAMA);
+                    out.push(ZWJ);
+                } else {
+                    out.push(ch);
+                }
+            }
+            Cow::Owned(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. UAX #44 `Indic_Syllabic_Category` + OpenType Indic-2 Cluster Checks
+// ---------------------------------------------------------------------------
+
+/// Simplified UAX #44 `Indic_Syllabic_Category` covering Devanagari, Bengali,
+/// Tamil, Telugu, Kannada, and Malayalam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicSyllableClass {
     Consonant,
+    Chillu,
     IndependentVowel,
     PreBaseMatra,
     PostBaseMatra,
@@ -193,21 +334,63 @@ pub fn classify_indic_syllable(ch: char) -> IndicSyllableClass {
         | '\u{09DF}'
         | '\u{09F0}'
         | '\u{09F1}' => IndicSyllableClass::Consonant,
-        // Independent vowels (Devanagari & assigned Bengali)
+        // Tamil assigned consonants (note: U+0B83 aytham is `cat=Lo`, NOT combining)
+        '\u{0B95}'
+        | '\u{0B99}'..='\u{0B9A}'
+        | '\u{0B9C}'
+        | '\u{0B9E}'..='\u{0B9F}'
+        | '\u{0BA3}'..='\u{0BA4}'
+        | '\u{0BA8}'..='\u{0BAA}'
+        | '\u{0BAE}'..='\u{0BB9}' => IndicSyllableClass::Consonant,
+        // Telugu consonants
+        '\u{0C15}'..='\u{0C28}' | '\u{0C2A}'..='\u{0C39}' | '\u{0C58}'..='\u{0C5A}' => {
+            IndicSyllableClass::Consonant
+        }
+        // Kannada consonants (incl. obsolete U+0CDE ೞ)
+        '\u{0C95}'..='\u{0CA8}'
+        | '\u{0CAA}'..='\u{0CB3}'
+        | '\u{0CB5}'..='\u{0CB9}'
+        | '\u{0CDD}'..='\u{0CDE}' => IndicSyllableClass::Consonant,
+        // Malayalam consonants (note: U+0D4E dot reph is `cat=Lo`, handled as Other)
+        '\u{0D15}'..='\u{0D3A}' => IndicSyllableClass::Consonant,
+        // Malayalam atomic chillus (Unicode 5.1 & 9.0)
+        '\u{0D54}'..='\u{0D56}' | '\u{0D7A}'..='\u{0D7F}' => IndicSyllableClass::Chillu,
+        // Independent vowels across all 6 Indic scripts
         '\u{0904}'..='\u{0914}'
         | '\u{0960}'..='\u{0961}'
         | '\u{0972}'..='\u{0977}'
         | '\u{0985}'..='\u{098C}'
         | '\u{098F}'..='\u{0990}'
         | '\u{0993}'..='\u{0994}'
-        | '\u{09E0}'..='\u{09E1}' => IndicSyllableClass::IndependentVowel,
-        // Pre-base matras (Devanagari `ि`/`ॎ`, Bengali `ি`/`ৈ`)
-        '\u{093F}' | '\u{094E}' | '\u{09BF}' | '\u{09C8}' => IndicSyllableClass::PreBaseMatra,
-        // Bengali left half of two-part matra (`ে` U+09C7 -> `ো`/`ৌ`)
-        '\u{09C7}' => IndicSyllableClass::SplitLeftMatra,
-        // Bengali right half of two-part matra (`া` U+09BE, `ৗ` U+09D7)
-        '\u{09BE}' | '\u{09D7}' => IndicSyllableClass::SplitRightMatra,
-        // Post-base / above / below matras
+        | '\u{09E0}'..='\u{09E1}'
+        | '\u{0B85}'..='\u{0B8A}'
+        | '\u{0B8E}'..='\u{0B90}'
+        | '\u{0B92}'..='\u{0B94}'
+        | '\u{0C05}'..='\u{0C0C}'
+        | '\u{0C0E}'..='\u{0C10}'
+        | '\u{0C12}'..='\u{0C14}'
+        | '\u{0C60}'..='\u{0C61}'
+        | '\u{0C85}'..='\u{0C8C}'
+        | '\u{0C8E}'..='\u{0C90}'
+        | '\u{0C92}'..='\u{0C94}'
+        | '\u{0CE0}'..='\u{0CE1}'
+        | '\u{0D05}'..='\u{0D0C}'
+        | '\u{0D0E}'..='\u{0D10}'
+        | '\u{0D12}'..='\u{0D14}'
+        | '\u{0D5F}'..='\u{0D61}' => IndicSyllableClass::IndependentVowel,
+        // Pre-base matras (Devanagari, Bengali, Tamil, Malayalam; Kannada/Telugu have none!)
+        '\u{093F}' | '\u{094E}' | '\u{09BF}' | '\u{09C8}' | '\u{0BC8}' | '\u{0D48}' => {
+            IndicSyllableClass::PreBaseMatra
+        }
+        // Left halves of split two-part matras (Bengali `ে`, Tamil `ெ`/`ே`, Malayalam `െ`/`േ`)
+        '\u{09C7}' | '\u{0BC6}' | '\u{0BC7}' | '\u{0D46}' | '\u{0D47}' => {
+            IndicSyllableClass::SplitLeftMatra
+        }
+        // Right halves of split two-part matras (Bengali `া`/`ৗ`, Tamil `ா`/`ௗ`, Malayalam `ാ`/`ൗ`)
+        '\u{09BE}' | '\u{09D7}' | '\u{0BBE}' | '\u{0BD7}' | '\u{0D3E}' | '\u{0D57}' => {
+            IndicSyllableClass::SplitRightMatra
+        }
+        // Post-base / above / below matras (incl. Kannada U+0CC6 & Telugu U+0C46/0C55/0C56)
         '\u{093A}'..='\u{093B}'
         | '\u{093E}'
         | '\u{0940}'..='\u{094C}'
@@ -216,24 +399,46 @@ pub fn classify_indic_syllable(ch: char) -> IndicSyllableClass {
         | '\u{0962}'..='\u{0963}'
         | '\u{09C0}'..='\u{09C4}'
         | '\u{09CB}'..='\u{09CC}'
-        | '\u{09E2}'..='\u{09E3}' => IndicSyllableClass::PostBaseMatra,
-        // Virama / Halant
-        '\u{094D}' | '\u{09CD}' => IndicSyllableClass::Halant,
+        | '\u{09E2}'..='\u{09E3}'
+        | '\u{0BBF}'..='\u{0BC2}'
+        | '\u{0BCA}'..='\u{0BCC}'
+        | '\u{0C3E}'..='\u{0C44}'
+        | '\u{0C46}'..='\u{0C48}'
+        | '\u{0C4A}'..='\u{0C4C}'
+        | '\u{0C55}'..='\u{0C56}'
+        | '\u{0C62}'..='\u{0C63}'
+        | '\u{0CBE}'..='\u{0CC4}'
+        | '\u{0CC6}'..='\u{0CC8}'
+        | '\u{0CCA}'..='\u{0CCC}'
+        | '\u{0CD5}'..='\u{0CD6}'
+        | '\u{0CE2}'..='\u{0CE3}'
+        | '\u{0D3F}'..='\u{0D44}'
+        | '\u{0D4A}'..='\u{0D4C}'
+        | '\u{0D62}'..='\u{0D63}' => IndicSyllableClass::PostBaseMatra,
+        // Virama / Halant / Pulli / Chandrakkala
+        '\u{094D}' | '\u{09CD}' | '\u{0BCD}' | '\u{0C4D}' | '\u{0CCD}' | '\u{0D3B}'
+        | '\u{0D3C}' | '\u{0D4D}' => IndicSyllableClass::Halant,
         // Nukta
-        '\u{093C}' | '\u{09BC}' => IndicSyllableClass::Nukta,
-        // Candrabindu (incl. Devanagari inverted U+0900), Anusvara, Visarga
-        '\u{0900}'..='\u{0903}' | '\u{0981}'..='\u{0983}' => IndicSyllableClass::BinduVisarga,
+        '\u{093C}' | '\u{09BC}' | '\u{0C3C}' | '\u{0CBC}' => IndicSyllableClass::Nukta,
+        // Candrabindu, Anusvara, Visarga (excluding Tamil U+0B83 aytham which is `cat=Lo`)
+        '\u{0900}'..='\u{0903}'
+        | '\u{0981}'..='\u{0983}'
+        | '\u{0B82}'
+        | '\u{0C00}'..='\u{0C04}'
+        | '\u{0C80}'..='\u{0C83}'
+        | '\u{0D00}'..='\u{0D03}' => IndicSyllableClass::BinduVisarga,
         // ZWNJ / ZWJ
         '\u{200C}' | '\u{200D}' => IndicSyllableClass::Joiner,
         _ => IndicSyllableClass::Other,
     }
 }
 
-/// Specific OpenType `dev2`/`bng2` cluster ordering defect.
+/// Specific OpenType Indic-2 cluster ordering defect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterDefectKind {
     OrphanPreBaseMatra,
     SplitBengaliTwoPartMatra,
+    SplitTwoPartMatra,
     DoubleHalantWithoutJoiner,
     HalantAfterBoundaryOrVowel,
 }
@@ -245,8 +450,21 @@ pub struct ClusterDefect {
     pub kind: ClusterDefectKind,
 }
 
-/// Validate a Unicode Devanagari/Bengali string against core OpenType `dev2`/`bng2`
-/// cluster ordering rules. Zero allocation on clean/non-Indic strings (SIMD `memchr` fast-path).
+#[inline]
+fn split_defect_for_pair(left: char, right: char) -> Option<ClusterDefectKind> {
+    match (left, right) {
+        ('\u{09C7}', '\u{09BE}' | '\u{09D7}') => Some(ClusterDefectKind::SplitBengaliTwoPartMatra),
+        ('\u{0BC6}', '\u{0BBE}' | '\u{0BD7}')
+        | ('\u{0BC7}', '\u{0BBE}')
+        | ('\u{0D46}', '\u{0D3E}' | '\u{0D57}')
+        | ('\u{0D47}', '\u{0D3E}') => Some(ClusterDefectKind::SplitTwoPartMatra),
+        _ => None,
+    }
+}
+
+/// Validate a Unicode Indic string (Devanagari, Bengali, Tamil, Telugu, Kannada, Malayalam)
+/// against core OpenType Indic-2 cluster ordering rules.
+/// Zero allocation on clean/non-Indic strings (SIMD `memchr` fast-path).
 pub fn validate_indic_clusters(text: &str) -> Vec<ClusterDefect> {
     if memchr::memchr(0xE0, text.as_bytes()).is_none() {
         return Vec::new();
@@ -254,7 +472,7 @@ pub fn validate_indic_clusters(text: &str) -> Vec<ClusterDefect> {
     let mut defects = Vec::new();
     let mut prev: Option<(char, IndicSyllableClass)> = None;
     let mut has_base_for_pre_matra = false;
-    let mut open_bengali_e_matra = false;
+    let mut open_split_left: Option<char> = None;
 
     let mut chars = text.chars().enumerate().peekable();
     while let Some((idx, ch)) = chars.next() {
@@ -269,17 +487,23 @@ pub fn validate_indic_clusters(text: &str) -> Vec<ClusterDefect> {
                         kind: ClusterDefectKind::OrphanPreBaseMatra,
                     });
                 }
-                open_bengali_e_matra = ch == '\u{09C7}';
+                open_split_left = if cls == IndicSyllableClass::SplitLeftMatra {
+                    Some(ch)
+                } else {
+                    None
+                };
                 has_base_for_pre_matra = false;
             }
             IndicSyllableClass::SplitRightMatra => {
-                if open_bengali_e_matra && matches!(ch, '\u{09BE}' | '\u{09D7}') {
+                if let Some(left) = open_split_left
+                    && let Some(kind) = split_defect_for_pair(left, ch)
+                {
                     defects.push(ClusterDefect {
                         char_index: idx,
-                        kind: ClusterDefectKind::SplitBengaliTwoPartMatra,
+                        kind,
                     });
                 }
-                open_bengali_e_matra = false;
+                open_split_left = None;
                 has_base_for_pre_matra = false;
             }
             IndicSyllableClass::Halant => {
@@ -308,28 +532,32 @@ pub fn validate_indic_clusters(text: &str) -> Vec<ClusterDefect> {
                         });
                     }
                 }
-                open_bengali_e_matra = false;
+                open_split_left = None;
                 has_base_for_pre_matra = false;
             }
             IndicSyllableClass::Consonant => {
                 has_base_for_pre_matra = true;
-                open_bengali_e_matra = false;
+                open_split_left = None;
+            }
+            IndicSyllableClass::Chillu => {
+                has_base_for_pre_matra = false;
+                open_split_left = None;
             }
             IndicSyllableClass::Nukta => {
                 // Nukta preserves base eligibility if immediately following a consonant
                 has_base_for_pre_matra = matches!(prev, Some((_, IndicSyllableClass::Consonant)));
-                // Also preserve open `ে` if nukta sits between `ে` and `া`/`ৗ`
+                // Also preserve open split-left matra if nukta sits between left and right halves
             }
             IndicSyllableClass::BinduVisarga => {
                 has_base_for_pre_matra = false;
-                // Preserve `open_bengali_e_matra` so `কেঁা` / `কেঁৗ` are still caught!
+                // Preserve `open_split_left` so `কেঁা` / `কেঁৗ` are still caught!
             }
             IndicSyllableClass::IndependentVowel
             | IndicSyllableClass::PostBaseMatra
             | IndicSyllableClass::Joiner
             | IndicSyllableClass::Other => {
                 has_base_for_pre_matra = false;
-                open_bengali_e_matra = false;
+                open_split_left = None;
             }
         }
         prev = Some((ch, cls));
@@ -415,6 +643,41 @@ mod tests {
             validate_indic_clusters("अ\u{094D}क")[0].kind,
             ClusterDefectKind::HalantAfterBoundaryOrVowel
         );
+
+        // South Indian Indic-2 checks: valid strings
+        assert!(validate_indic_clusters("ಕರ್ನಾಟಕ ಸರ್ಕಾರ தமிழ் മലയാളം తెలుగు").is_empty());
+        // Malayalam chillu normalization (Unicode 5.1 & 9.0)
+        let atomic = "\u{0D7A}\u{0D7B}\u{0D7C}\u{0D7D}\u{0D7E}\u{0D7F}\u{0D54}\u{0D55}\u{0D56}";
+        let legacy_zwj = "\u{0D23}\u{0D4D}\u{200D}\u{0D28}\u{0D4D}\u{200D}\u{0D30}\u{0D4D}\u{200D}\u{0D32}\u{0D4D}\u{200D}\u{0D33}\u{0D4D}\u{200D}\u{0D15}\u{0D4D}\u{200D}\u{0D2E}\u{0D4D}\u{200D}\u{0D2F}\u{0D4D}\u{200D}\u{0D34}\u{0D4D}\u{200D}";
+        assert_eq!(
+            normalize_malayalam_chillus(legacy_zwj, ChilluPolicy::Atomic).as_ref(),
+            atomic
+        );
+        assert_eq!(
+            normalize_malayalam_chillus(atomic, ChilluPolicy::ViramaZwj).as_ref(),
+            legacy_zwj
+        );
+        assert!(matches!(
+            normalize_malayalam_chillus("plain ascii", ChilluPolicy::Atomic),
+            Cow::Borrowed(_)
+        ));
+        // Tamil & Malayalam split two-part matra detection
+        assert_eq!(
+            validate_indic_clusters("\u{0B95}\u{0BC6}\u{0BBE}")[0].kind,
+            ClusterDefectKind::SplitTwoPartMatra
+        );
+        assert_eq!(
+            validate_indic_clusters("\u{0D15}\u{0D46}\u{0D3E}")[0].kind,
+            ClusterDefectKind::SplitTwoPartMatra
+        );
+        // Tamil aytham U+0B83 is `Other`, not combining; Kannada U+0CC6 is PostBaseMatra, not PreBaseMatra
+        assert_eq!(classify_indic_syllable('\u{0B83}'), IndicSyllableClass::Other);
+        assert_eq!(classify_indic_syllable('\u{0CC6}'), IndicSyllableClass::PostBaseMatra);
+        assert_eq!(classify_indic_syllable('\u{0D7B}'), IndicSyllableClass::Chillu);
+        assert_eq!(IndicScript::from_char('ಕ'), Some(IndicScript::Kannada));
+        assert_eq!(IndicScript::from_char('ത'), Some(IndicScript::Malayalam));
+        assert_eq!(IndicScript::from_char('த'), Some(IndicScript::Tamil));
+        assert_eq!(IndicScript::from_char('త'), Some(IndicScript::Telugu));
     }
 
     proptest! {

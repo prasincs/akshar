@@ -4,16 +4,21 @@
 //! directly to Python with zero HTTP, zero server, and zero outbound calls.
 
 use akshar_transcode::{
-    GrammarMode, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
+    GrammarMode, KannadaFont, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
     convert_bijoy_mixed as rs_convert_bijoy_mixed,
     convert_bijoy_to_unicode as rs_convert_bijoy_to_unicode,
+    convert_kannada_mixed as rs_convert_kannada_mixed,
+    convert_kannada_to_unicode as rs_convert_kannada_to_unicode,
     has_bengali_unicode as rs_has_bengali_unicode,
+    has_kannada_unicode as rs_has_kannada_unicode,
     lint_unicode_confidence as rs_lint_unicode_confidence,
-    looks_like_bijoy as rs_looks_like_bijoy, resolve_font as rs_resolve_font,
+    looks_like_bijoy as rs_looks_like_bijoy,
+    looks_like_kannada_legacy as rs_looks_like_kannada_legacy, resolve_font as rs_resolve_font,
     romanized_to_devanagari as rs_romanized_to_devanagari,
-    scan_bijoy_unmapped as rs_scan_bijoy_unmapped, should_convert_as as rs_should_convert_as,
-    transcode as rs_transcode,
-    transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
+    scan_bijoy_unmapped as rs_scan_bijoy_unmapped,
+    scan_kannada_unmapped as rs_scan_kannada_unmapped, should_convert_as as rs_should_convert_as,
+    transcode as rs_transcode, transcode_mixed as rs_transcode_mixed,
+    unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
 use pyo3::exceptions::PyValueError;
@@ -220,6 +225,45 @@ fn scan_bijoy_unmapped_json(text: &str) -> PyResult<String> {
     serde_json::to_string(&map).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+fn parse_kannada_font(font: Option<&str>) -> PyResult<KannadaFont> {
+    match font.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(KannadaFont::Nudi),
+        Some(label) => KannadaFont::from_label(label)
+            .ok_or_else(|| PyValueError::new_err(format!("Unknown Kannada font: {label}"))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, font = None))]
+fn convert_kannada(text: &str, font: Option<&str>) -> PyResult<String> {
+    Ok(rs_convert_kannada_to_unicode(text, parse_kannada_font(font)?))
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, font = None))]
+fn convert_kannada_mixed(text: &str, font: Option<&str>) -> PyResult<String> {
+    Ok(rs_convert_kannada_mixed(text, parse_kannada_font(font)?))
+}
+
+#[pyfunction]
+fn looks_like_kannada_legacy(text: &str) -> bool {
+    rs_looks_like_kannada_legacy(text)
+}
+
+#[pyfunction]
+fn has_kannada_unicode(text: &str) -> bool {
+    rs_has_kannada_unicode(text)
+}
+
+#[pyfunction]
+fn scan_kannada_unmapped_json(text: &str) -> PyResult<String> {
+    let map: std::collections::BTreeMap<String, usize> = rs_scan_kannada_unmapped(text)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    serde_json::to_string(&map).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 #[pyfunction]
 #[pyo3(signature = (text, script="nepali", font_hint=None))]
 fn should_convert(text: &str, script: &str, font_hint: Option<bool>) -> PyResult<bool> {
@@ -241,6 +285,11 @@ fn akshar_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(looks_like_bijoy, m)?)?;
     m.add_function(wrap_pyfunction!(has_bengali_unicode, m)?)?;
     m.add_function(wrap_pyfunction!(scan_bijoy_unmapped_json, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_kannada, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_kannada_mixed, m)?)?;
+    m.add_function(wrap_pyfunction!(looks_like_kannada_legacy, m)?)?;
+    m.add_function(wrap_pyfunction!(has_kannada_unicode, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_kannada_unmapped_json, m)?)?;
     m.add_function(wrap_pyfunction!(should_convert, m)?)?;
     m.add_function(wrap_pyfunction!(lint_unicode_confidence_json, m)?)?;
     m.add_function(wrap_pyfunction!(check_nepali_grammar_json, m)?)?;

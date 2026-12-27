@@ -54,7 +54,13 @@ export function convertBijoyMixed(text: string): string;
 export function looksLikeBijoy(text: string): boolean;
 export function hasBengaliUnicode(text: string): boolean;
 export function scanBijoyUnmapped(text: string): Record<string, number>;
-export type ScriptMode = "nepali" | "bangla";
+export type KannadaFont = "nudi" | "baraha" | "kuvempu" | "unicode";
+export function convertKannada(text: string, font?: KannadaFont | string): string;
+export function convertKannadaMixed(text: string, font?: KannadaFont | string): string;
+export function looksLikeKannadaLegacy(text: string): boolean;
+export function hasKannadaUnicode(text: string): boolean;
+export function scanKannadaUnmapped(text: string): Record<string, number>;
+export type ScriptMode = "nepali" | "bangla" | "kannada";
 export function shouldConvert(text: string, script?: ScriptMode, fontHint?: boolean | null): boolean;
 
 export interface PdfFormPage {

@@ -14,7 +14,8 @@ pub mod zkp_poc;
 pub mod zkp_qr;
 
 pub use export::{
-    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
+    EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, ExtraScriptFonts, export_original_ttf_pdf,
+    export_unicode_pdf, export_unicode_pdf_with_scripts,
 };
 pub use extract::{
     CollectorSpan, ExtractedBlock, ExtractedDocument, ExtractedPage, RawSpan, SpanCollectorDev,
@@ -23,7 +24,7 @@ pub use extract::{
 pub use fill::{
     FillError, FillExportEncoding, FillField, FillImage, FillImageFit, FillRect, FillReport,
     FillRequest, FillTextAlign, FilledFieldReport, FilledImageReport, FilledPdf, fill_pdf,
-    inspect_form_pages,
+    fill_pdf_with_scripts, inspect_form_pages,
 };
 pub use form_fields::{FieldSource, FormInspection, PdfFormPage, SuggestedField, inspect_form_fields};
 pub use form_schema::{

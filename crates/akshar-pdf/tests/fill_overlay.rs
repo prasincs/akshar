@@ -1,7 +1,13 @@
 //! Generated fixtures only: no user documents, identifiers, or addresses.
 use akshar_pdf::{
+<<<<<<< HEAD
     EmbeddedFontBytes, FillField, FillImage, FillImageFit, FillRect, FillRequest, FillTextAlign,
     extract_document_from_bytes, fill_pdf, inspect_form_pages, render_page_png,
+=======
+    EmbeddedFontBytes, ExtraScriptFonts, FillField, FillRect, FillRequest,
+    extract_document_from_bytes, fill_pdf, fill_pdf_with_scripts, inspect_form_pages,
+    render_page_png,
+>>>>>>> 0d7d8c3 (feat(kannada): add South Indian Indic-2 spec, KannadaCodec, PDF export/forms routing, bindings, and Scratchpad UI)
 };
 use lopdf::{Document, Object, Stream, dictionary};
 use std::sync::Arc;
@@ -463,6 +469,7 @@ fn compact_14pt_single_line_field_accepts_12pt_nepali_and_latin() {
     }
 }
 
+<<<<<<< HEAD
 fn blue_ink_centroid_x(source: &[u8], output: &[u8], rect: FillRect) -> (f32, usize) {
     let before = image::load_from_memory(&render_page_png(source, 1, 72.).unwrap())
         .unwrap()
@@ -995,4 +1002,110 @@ fn image_only_fill_request_and_validation_errors() {
     )
     .unwrap_err();
     assert_eq!(bomb.code(), "IMAGE_TOO_LARGE");
+}
+
+#[test]
+fn kannada_form_fill_renders_ink_without_missing_glyph() {
+    let ttc_path = std::path::PathBuf::from("/System/Library/Fonts/NotoSansKannada.ttc");
+    if !ttc_path.exists() {
+        return;
+    }
+    let kannada_bytes = Arc::new(std::fs::read(&ttc_path).expect("read NotoSansKannada.ttc"));
+    let extra_scripts = ExtraScriptFonts {
+        kannada_regular: Some(kannada_bytes),
+        kannada_bold: None,
+    };
+
+    let source = fixture(0, false, 1);
+    let field = FillField {
+        id: "kannada_name".into(),
+        page_number: 1,
+        rect: FillRect {
+            x: 80.,
+            y: 100.,
+            width: 300.,
+            height: 45.,
+        },
+        text: "ಕರ್ನಾಟಕ ಸರ್ಕಾರ".into(),
+        font_size_pt: 14.,
+        color: "#111111".into(),
+        align: FillTextAlign::Left,
+    };
+
+    // Without Kannada font bytes, fill_pdf must return MISSING_GLYPH mentioning Kannada.
+    let err = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![field.clone()],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "MISSING_GLYPH", "{err}");
+    assert!(
+        err.to_string().contains("Kannada"),
+        "expected error mentioning Kannada, got: {err}"
+    );
+
+    // With ExtraScriptFonts containing NotoSansKannada.ttc, fill succeeds cleanly.
+    let result = fill_pdf_with_scripts(
+        &source,
+        &FillRequest {
+            fields: vec![field.clone()],
+            ..Default::default()
+        },
+        &fonts(),
+        &extra_scripts,
+    )
+    .expect("fill Kannada form field without MISSING_GLYPH");
+    assert_eq!(result.report.filled_fields.len(), 1);
+    assert!(result.report.skipped_field_ids.is_empty());
+
+    // Verify rendered dark ink pixels in the field region via hayro (at 2x scale).
+    let scale = 2.0_f32;
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(result.pdf_bytes.clone()))
+        .expect("hayro parse filled Kannada PDF");
+    let pixmap = hayro::render(
+        &pdf.pages()[0],
+        &hayro::RenderCache::new(),
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
+    let w = pixmap.width() as usize;
+    let data = pixmap.data_as_u8_slice();
+    let x0 = (field.rect.x * scale).floor() as usize;
+    let y0 = (field.rect.y * scale).floor() as usize;
+    let x1 = ((field.rect.x + field.rect.width) * scale).ceil() as usize;
+    let y1 = ((field.rect.y + field.rect.height) * scale).ceil() as usize;
+    let mut dark_pixels = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = (y * w + x) * 4;
+            if let Some(px) = data.get(idx..idx + 3)
+                && px[0] < 128
+                && px[1] < 128
+                && px[2] < 128
+            {
+                dark_pixels += 1;
+            }
+        }
+    }
+    let mut total_dark = 0usize;
+    for px in data.as_chunks::<4>().0 {
+        if px[0] < 128 && px[1] < 128 && px[2] < 128 {
+            total_dark += 1;
+        }
+    }
+    assert!(
+        dark_pixels > 200,
+        "expected dark Kannada ink pixels in field region ({x0}..{x1}, {y0}..{y1}), got {dark_pixels} (total_dark={total_dark}, size={}x{})",
+        pixmap.width(),
+        pixmap.height(),
+    );
 }
