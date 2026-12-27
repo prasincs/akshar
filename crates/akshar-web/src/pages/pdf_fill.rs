@@ -94,9 +94,9 @@ fn selected_field_rect(rect: RedactionRect, page: &PdfFormPage) -> FillRect {
 }
 
 fn suggested_font_size(rect: &FillRect) -> f32 {
-    // Match the editor's line height and leave room for the exported font's
-    // ascenders/descenders in compact table cells.
-    (rect.height / 1.5).clamp(6.0, 12.0)
+    // Match the editor's line height and leave room for ascenders/descenders
+    // in compact government form lines and table cells (down to 4 pt min).
+    (rect.height / 1.65).clamp(4.0, 12.0)
 }
 
 fn pointer_position(

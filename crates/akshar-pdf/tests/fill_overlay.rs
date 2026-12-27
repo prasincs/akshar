@@ -439,3 +439,25 @@ fn json_defaults_and_unknown_field_rejection_are_explicit() {
     assert_eq!(field.color, "#0033CC");
     assert!(serde_json::from_str::<FillRequest>(r#"{"fields":[],"unexpected":true}"#).is_err());
 }
+
+#[test]
+fn compact_14pt_single_line_field_accepts_12pt_nepali_and_latin() {
+    let source = fixture(0, false, 1);
+    for text in ["राम बहादुर थापा", "2083-09-11", "Kathmandu"] {
+        let mut field = answer();
+        field.id = "manual-3".to_owned();
+        field.rect.height = 14.0;
+        field.font_size_pt = 12.0;
+        field.text = text.to_owned();
+        let filled = fill_pdf(
+            &source,
+            &FillRequest {
+                fields: vec![field],
+                ..Default::default()
+            },
+            &fonts(),
+        )
+        .unwrap_or_else(|e| panic!("expected 14pt box to fit 12pt {text:?}, got {e}"));
+        assert_eq!(filled.report.filled_fields.len(), 1);
+    }
+}
