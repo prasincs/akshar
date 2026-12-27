@@ -4,6 +4,7 @@ use crate::api;
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
+use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, PdfFormPage, fill_pdf,
@@ -211,6 +212,11 @@ pub fn PdfFillPage() -> impl IntoView {
     let selected = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(1usize);
     let default_font_size = RwSignal::new(10.0f32);
+    let save_enabled = RwSignal::new(
+        saved_forms::query_param("save").as_deref() == Some("1")
+            || saved_forms::query_param("saved").is_some(),
+    );
+    let form_id = RwSignal::new(Option::<String>::None);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -295,7 +301,10 @@ pub fn PdfFillPage() -> impl IntoView {
                             return;
                         }
                     }
-                    source.set_value(Some(Arc::new(bytes)));
+                    let new_id = saved_forms::form_id_from_bytes(&bytes);
+                    let arc_bytes = Arc::new(bytes);
+                    source.set_value(Some(arc_bytes.clone()));
+                    form_id.set(Some(new_id.clone()));
                     fonts.set_value(Some(loaded_fonts));
                     filename.set(file.name());
                     current_page.set(1);
@@ -326,6 +335,11 @@ pub fn PdfFillPage() -> impl IntoView {
                             })
                             .collect(),
                     );
+                    if save_enabled.get_untracked() {
+                        spawn_local(async move {
+                            let _ = saved_forms::save_pdf_bytes(&new_id, &arc_bytes).await;
+                        });
+                    }
                     notice.set(Some(
                         "Review the suggested fields, or use Add text to place your own.".into(),
                     ));
@@ -663,6 +677,134 @@ pub fn PdfFillPage() -> impl IntoView {
         }
     });
 
+    // Auto-persist form state (localStorage + IndexedDB) only when opt-in save_enabled is true.
+    Effect::new(move |_| {
+        let should_save = save_enabled.get();
+        let current_fields = fields.get();
+        let current_pages = pages.get();
+        let Some(id) = form_id.get() else {
+            return;
+        };
+        if !should_save || current_pages.is_empty() {
+            return;
+        }
+        let saved_fields: Vec<SavedFormField> = current_fields
+            .into_iter()
+            .map(|f| SavedFormField {
+                id: f.answer.id,
+                page_number: f.answer.page_number,
+                rect: f.answer.rect,
+                text: f.answer.text,
+                font_size_pt: f.answer.font_size_pt,
+                color: f.answer.color,
+                label: f.label,
+                suggested: f.suggested,
+            })
+            .collect();
+        let (filled_count, total_count) = saved_forms::compute_progress(&saved_fields);
+        saved_forms::save_form_record(SavedFormRecord {
+            meta: SavedFormMeta {
+                id: id.clone(),
+                filename: filename.get_untracked(),
+                page_count: current_pages.len(),
+                updated_at_ms: saved_forms::now_ms(),
+                filled_count,
+                total_count,
+            },
+            fields: saved_fields,
+        });
+        if let Some(bytes) = source.get_value() {
+            spawn_local(async move {
+                let _ = saved_forms::save_pdf_bytes(&id, &bytes).await;
+            });
+        }
+    });
+
+    // Resume a saved form when opened via /fill?saved=<id>
+    Effect::new(move |_| {
+        let Some(saved_id) = saved_forms::query_param("saved") else {
+            return;
+        };
+        if form_id.get_untracked().is_some() {
+            return;
+        }
+        let Some(record) = saved_forms::get_saved_form(&saved_id) else {
+            error.set(Some("Saved form was not found in browser storage.".into()));
+            return;
+        };
+        let sequence = load_sequence.get_value() + 1;
+        load_sequence.set_value(sequence);
+        busy.set(true);
+        spawn_local(async move {
+            let loaded = async {
+                let bytes = saved_forms::load_pdf_bytes(&saved_id)
+                    .await?
+                    .ok_or_else(|| "Saved PDF bytes are missing from browser storage.".to_string())?;
+                let inspection = inspect_form_fields(&bytes).map_err(|e| e.to_string())?;
+                let first_page = inspection
+                    .pages
+                    .first()
+                    .ok_or_else(|| "This PDF has no pages.".to_string())?;
+                let png = render_preview(&bytes, first_page)?;
+                let loaded_fonts = match fonts.get_value() {
+                    Some(cached) => cached,
+                    None => load_fonts().await?,
+                };
+                Ok((bytes, inspection, loaded_fonts, png))
+            }
+            .await;
+            if load_sequence.get_value() != sequence {
+                return;
+            }
+            match loaded {
+                Ok((bytes, inspection, loaded_fonts, png)) => {
+                    if let Ok(url) = blob_url(&png, "image/png") {
+                        replace_preview_url(preview_url, url);
+                    }
+                    source.set_value(Some(Arc::new(bytes)));
+                    form_id.set(Some(record.meta.id.clone()));
+                    fonts.set_value(Some(loaded_fonts));
+                    filename.set(record.meta.filename);
+                    current_page.set(1);
+                    selected.set(None);
+                    previewing.set(false);
+                    document_revision.set(sequence);
+                    warnings.set(inspection.warnings);
+                    pages.set(inspection.pages);
+                    let max_manual = record
+                        .fields
+                        .iter()
+                        .filter_map(|f| f.id.strip_prefix("manual-")?.parse::<usize>().ok())
+                        .max()
+                        .unwrap_or(0);
+                    next_id.set_value(max_manual + 1);
+                    fields.set(
+                        record
+                            .fields
+                            .into_iter()
+                            .map(|f| EditorField {
+                                answer: FillField {
+                                    id: f.id,
+                                    page_number: f.page_number,
+                                    rect: f.rect,
+                                    text: f.text,
+                                    font_size_pt: f.font_size_pt,
+                                    color: f.color,
+                                },
+                                label: f.label,
+                                suggested: f.suggested,
+                            })
+                            .collect(),
+                    );
+                    save_enabled.set(true);
+                    notice.set(Some("Resumed saved form from browser storage.".into()));
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    });
+
     let mcp_list_owner = webmcp::register_sync_tool_owned(
         "akshar_fill_list_fields",
         "List the loaded PDF form metadata, pages, current page, last error, and all form fields (id, label, rect in top-left PDF points, text, font_size_pt, color, suggested).",
@@ -700,8 +842,27 @@ pub fn PdfFillPage() -> impl IntoView {
                     })
                     .collect()
             });
+            let total_count = field_list.len();
+            let filled_count = field_list
+                .iter()
+                .filter(|f| {
+                    f.get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+                .count();
+            let percent_filled = if total_count == 0 {
+                0
+            } else {
+                ((filled_count as f64 / total_count as f64) * 100.0).round() as u32
+            };
             Ok(json!({
                 "filename": filename.get_untracked(),
+                "form_id": form_id.get_untracked(),
+                "save_enabled": save_enabled.get_untracked(),
+                "filled_count": filled_count,
+                "total_count": total_count,
+                "percent_filled": percent_filled,
                 "current_page": current_page.get_untracked(),
                 "page_count": page_list.len(),
                 "pages": page_list,
@@ -1005,7 +1166,33 @@ pub fn PdfFillPage() -> impl IntoView {
         <div class="container pdf-fill" data-testid="pdf-fill-editor">
             <header class="pdf-fill-heading">
                 <div><h1>"Fill a PDF"</h1><p>"Drop a form, add your answers, then download or print."</p></div>
-                <span class="pdf-fill-private">"Files stay in this browser tab"</span>
+                <div class="pdf-fill-privacy-controls">
+                    <span class="pdf-fill-private">
+                        {move || if save_enabled.get() { "Saved locally in this browser" } else { "Files stay in this browser tab" }}
+                    </span>
+                    <label class="pdf-fill-save-toggle">
+                        <input
+                            type="checkbox"
+                            data-testid="pdf-fill-save-toggle"
+                            prop:checked=move || save_enabled.get()
+                            on:change=move |ev| {
+                                let checked = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    .is_some_and(|input| input.checked());
+                                save_enabled.set(checked);
+                                if !checked && let Some(id) = form_id.get_untracked() {
+                                    saved_forms::delete_form_record(&id);
+                                    spawn_local(async move {
+                                        let _ = saved_forms::delete_pdf_bytes(&id).await;
+                                    });
+                                    notice.set(Some("Removed saved form from Library.".into()));
+                                }
+                            }
+                        />
+                        <span>"Save state to Library"</span>
+                    </label>
+                </div>
             </header>
             <section class="pdf-fill-drop" class:dragging=move || dragging_file.get()
                 on:dragover=move |ev| { ev.prevent_default(); dragging_file.set(true); }

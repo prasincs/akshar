@@ -1,6 +1,7 @@
 use crate::a11y;
 use crate::api;
 use crate::image_crop::ImageCropModal;
+use crate::saved_forms;
 use crate::share_state;
 use crate::vim::{VimPrefixState, VimPrefixStep, goto_1based_index, step_index};
 use akshar_transcode::{SearchOptions, resolve_font, romanized_to_devanagari};
@@ -23,6 +24,7 @@ pub fn DashboardPage(
     toast: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let documents = RwSignal::new(Vec::<DocumentSummary>::new());
+    let saved_form_records = RwSignal::new(saved_forms::list_saved_forms());
     let loading = RwSignal::new(true);
     let domain_filter = RwSignal::new("all".to_string());
     let upload_domain = RwSignal::new("private".to_string());
@@ -476,6 +478,59 @@ pub fn DashboardPage(
                     </div>
                 </Show>
             </div>
+
+            // Browser-local Saved Forms (only shown when user opts in via /fill "Save state to Library")
+            <Show when=move || !saved_form_records.with(|r| r.is_empty())>
+                <div class="card" data-testid="saved-forms-section" style="margin-bottom: 1rem;">
+                    <div class="row" style="justify-content: space-between; align-items: center;">
+                        <h2 style="margin: 0; font-size: 1.05rem;">"Saved Forms"</h2>
+                        <span style="font-size: 0.8rem; color: var(--ink-muted);">"Stored locally in this browser"</span>
+                    </div>
+                    <div class="saved-forms-grid">
+                        <For
+                            each=move || saved_form_records.get()
+                            key=|rec| format!("{}:{}", rec.meta.id, rec.meta.filled_count)
+                            children=move |rec| {
+                                let meta = rec.meta;
+                                let pct = meta.percent_filled();
+                                let resume_id = meta.id.clone();
+                                let delete_id = meta.id.clone();
+                                let resume_href = api::app_route(&format!("/fill?saved={resume_id}"));
+                                view! {
+                                    <div class="saved-form-card" data-testid="saved-form-card">
+                                        <div style="font-weight: 600; word-break: break-word;">{meta.filename.clone()}</div>
+                                        <div class="saved-form-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=pct.to_string()>
+                                            <div class="saved-form-progress-fill" style=format!("width: {pct}%;")></div>
+                                        </div>
+                                        <div class="saved-form-meta">
+                                            <span>{format!("{pct}% filled")}</span>
+                                            <span>{format!("{}/{} fields · {}p", meta.filled_count, meta.total_count, meta.page_count)}</span>
+                                        </div>
+                                        <div class="saved-form-actions">
+                                            <A href=resume_href attr:class="btn btn-sm btn-primary" attr:data-testid="saved-form-resume">"Resume"</A>
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm"
+                                                data-testid="saved-form-remove"
+                                                on:click=move |_| {
+                                                    let id = delete_id.clone();
+                                                    saved_forms::delete_form_record(&id);
+                                                    spawn_local(async move {
+                                                        let _ = saved_forms::delete_pdf_bytes(&id).await;
+                                                    });
+                                                    saved_form_records.set(saved_forms::list_saved_forms());
+                                                }
+                                            >
+                                                "Remove"
+                                            </button>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        />
+                    </div>
+                </div>
+            </Show>
 
             // Instant Library Find Bar (Exact / Regex / Opt-in Fuzzy Nepali & Romanized)
             <div class="card" style="margin-bottom: 1rem;">
