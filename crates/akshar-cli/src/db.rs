@@ -3,7 +3,7 @@ use akshar_feedback::{
     update_annotator_trust,
 };
 use akshar_llm::LlmConfig;
-use akshar_pdf::ExtractedDocument;
+use akshar_pdf::{ExtractedDocument, FormSchema, FormSchemaSummary};
 use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
     ApiFormat, ArenaCandidateChoice, ArenaStatsDto, ArenaTaskDto, ArenaVoteRequest,
@@ -156,6 +156,15 @@ impl Database {
                 font_override TEXT,
                 failure_tags_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS form_schemas (
+                pdf_sha256 TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                page_count INTEGER NOT NULL,
+                field_count INTEGER NOT NULL,
+                schema_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_pages_doc ON pages(document_id, page_number);
@@ -1809,6 +1818,91 @@ impl Database {
 
         Ok(results)
     }
+
+    pub fn list_form_schemas(&self) -> Result<Vec<FormSchemaSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT pdf_sha256, title, page_count, field_count, updated_at
+             FROM form_schemas
+             ORDER BY updated_at DESC, pdf_sha256 ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FormSchemaSummary {
+                    pdf_sha256: r.get(0)?,
+                    title: r.get(1)?,
+                    page_count: r.get::<_, i64>(2)?.max(0) as usize,
+                    field_count: r.get::<_, i64>(3)?.max(0) as usize,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_form_schema(&self, sha256: &str) -> Result<Option<FormSchema>> {
+        let key = sha256.trim().to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT schema_json FROM form_schemas WHERE LOWER(pdf_sha256) = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                let schema: FormSchema = serde_json::from_str(&json)
+                    .with_context(|| format!("failed to parse stored form_schema JSON for {key}"))?;
+                Ok(Some(schema))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_form_schema(&self, schema: &FormSchema) -> Result<FormSchemaSummary> {
+        let mut normalized = schema.clone();
+        normalized.pdf_sha256 = schema.pdf_sha256.trim().to_ascii_lowercase();
+        let schema_json = serde_json::to_string(&normalized)?;
+        let field_count = normalized.fields.len();
+        let updated_at = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO form_schemas (pdf_sha256, title, page_count, field_count, schema_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pdf_sha256) DO UPDATE SET
+                 title = excluded.title,
+                 page_count = excluded.page_count,
+                 field_count = excluded.field_count,
+                 schema_json = excluded.schema_json,
+                 updated_at = excluded.updated_at",
+            params![
+                normalized.pdf_sha256,
+                normalized.title,
+                normalized.page_count as i64,
+                field_count as i64,
+                schema_json,
+                updated_at,
+            ],
+        )?;
+        Ok(FormSchemaSummary {
+            pdf_sha256: normalized.pdf_sha256,
+            title: normalized.title,
+            page_count: normalized.page_count,
+            field_count,
+            updated_at,
+        })
+    }
+
+    pub fn delete_form_schema(&self, sha256: &str) -> Result<bool> {
+        let key = sha256.trim().to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM form_schemas WHERE LOWER(pdf_sha256) = ?1",
+            params![key],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 pub fn hash_session_token(token: &str) -> String {
@@ -3033,5 +3127,91 @@ mod tests {
             failure_tags: vec![],
         });
         assert!(r3.unwrap_err().to_string().contains("immutable verified_gold"));
+    }
+
+    #[test]
+    fn form_schemas_crud_and_case_insensitive_sha256() {
+        use akshar_pdf::{FORM_SCHEMA_VERSION, FillRect, FormFieldType, FormSchemaField};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("form_schemas.sqlite")).unwrap();
+
+        let sha_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha_upper = sha_lower.to_ascii_uppercase();
+
+        assert!(db.list_form_schemas().unwrap().is_empty());
+        assert!(db.get_form_schema(sha_lower).unwrap().is_none());
+        assert!(!db.delete_form_schema(sha_lower).unwrap());
+
+        let schema_v1 = FormSchema {
+            schema_version: FORM_SCHEMA_VERSION,
+            pdf_sha256: sha_upper.clone(),
+            title: "Citizenship Application".to_string(),
+            page_count: 2,
+            fields: vec![FormSchemaField {
+                id: "full_name".to_string(),
+                page_number: 1,
+                label: "Full Name".to_string(),
+                rect: FillRect {
+                    x: 100.0,
+                    y: 120.0,
+                    width: 200.0,
+                    height: 18.0,
+                },
+                field_type: FormFieldType::Text,
+                max_length: Some(80),
+                required: true,
+                font_size_pt: 10.0,
+                color: "#0033CC".to_string(),
+            }],
+        };
+
+        let summary = db.upsert_form_schema(&schema_v1).unwrap();
+        assert_eq!(summary.pdf_sha256, sha_lower);
+        assert_eq!(summary.title, "Citizenship Application");
+        assert_eq!(summary.page_count, 2);
+        assert_eq!(summary.field_count, 1);
+
+        // Case-insensitive lookup works with both lower and upper hex.
+        let fetched_upper = db.get_form_schema(&sha_upper).unwrap().unwrap();
+        let fetched_lower = db.get_form_schema(sha_lower).unwrap().unwrap();
+        assert_eq!(fetched_upper, fetched_lower);
+        assert_eq!(fetched_lower.pdf_sha256, sha_lower);
+        assert_eq!(fetched_lower.fields.len(), 1);
+
+        // Update existing schema via upsert.
+        let mut schema_v2 = schema_v1;
+        schema_v2.title = "Citizenship Application (v2)".to_string();
+        schema_v2.fields.push(FormSchemaField {
+            id: "dob".to_string(),
+            page_number: 1,
+            label: "Date of Birth".to_string(),
+            rect: FillRect {
+                x: 100.0,
+                y: 150.0,
+                width: 120.0,
+                height: 18.0,
+            },
+            field_type: FormFieldType::Date,
+            max_length: None,
+            required: false,
+            font_size_pt: 10.0,
+            color: "#0033CC".to_string(),
+        });
+        let updated = db.upsert_form_schema(&schema_v2).unwrap();
+        assert_eq!(updated.pdf_sha256, sha_lower);
+        assert_eq!(updated.title, "Citizenship Application (v2)");
+        assert_eq!(updated.field_count, 2);
+
+        let listed = db.list_form_schemas().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pdf_sha256, sha_lower);
+        assert_eq!(listed[0].field_count, 2);
+
+        // Case-insensitive delete works, second delete returns false.
+        assert!(db.delete_form_schema(&sha_upper).unwrap());
+        assert!(!db.delete_form_schema(sha_lower).unwrap());
+        assert!(db.list_form_schemas().unwrap().is_empty());
+        assert!(db.get_form_schema(sha_lower).unwrap().is_none());
     }
 }
