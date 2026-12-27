@@ -1820,6 +1820,94 @@ pub fn PdfFillPage() -> impl IntoView {
                 } data-testid="pdf-fill-add-checkbox">
                     "Add checkbox"
                 </button>
+                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
+                    let page = pages.with_untracked(|all| {
+                        all.iter()
+                            .find(|p| p.page_number == current_page.get_untracked())
+                            .cloned()
+                    });
+                    if let Some(page) = page {
+                        let number = next_id.get_value();
+                        next_id.set_value(number + 1);
+                        let id = format!("manual-{number}");
+                        let rect = clamp_rect(
+                            FillRect {
+                                x: (page.width_pt * 0.5 - 80.0).max(0.0),
+                                y: (page.height_pt * 0.5 - 24.0).max(0.0),
+                                width: 160.0_f32.min(page.width_pt),
+                                height: 48.0_f32.min(page.height_pt),
+                            },
+                            &page,
+                        );
+                        fields.update(|all| {
+                            all.push(EditorField {
+                                answer: FillField {
+                                    id: id.clone(),
+                                    page_number: page.page_number,
+                                    rect,
+                                    text: String::new(),
+                                    font_size_pt: 10.0,
+                                    color: "#0033CC".into(),
+                                    align: FillTextAlign::Left,
+                                },
+                                label: format!("Signature {number}"),
+                                suggested: false,
+                                field_type: FormFieldType::Signature,
+                                max_length: None,
+                                required: false,
+                                image_data: None,
+                                image_preview_url: None,
+                            });
+                        });
+                        selected.set(Some(id));
+                    }
+                } data-testid="pdf-fill-add-signature">
+                    "Add signature"
+                </button>
+                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
+                    let page = pages.with_untracked(|all| {
+                        all.iter()
+                            .find(|p| p.page_number == current_page.get_untracked())
+                            .cloned()
+                    });
+                    if let Some(page) = page {
+                        let number = next_id.get_value();
+                        next_id.set_value(number + 1);
+                        let id = format!("manual-{number}");
+                        let rect = clamp_rect(
+                            FillRect {
+                                x: (page.width_pt * 0.5 - 36.0).max(0.0),
+                                y: (page.height_pt * 0.5 - 36.0).max(0.0),
+                                width: 72.0_f32.min(page.width_pt),
+                                height: 72.0_f32.min(page.height_pt),
+                            },
+                            &page,
+                        );
+                        fields.update(|all| {
+                            all.push(EditorField {
+                                answer: FillField {
+                                    id: id.clone(),
+                                    page_number: page.page_number,
+                                    rect,
+                                    text: String::new(),
+                                    font_size_pt: 10.0,
+                                    color: "#0033CC".into(),
+                                    align: FillTextAlign::Center,
+                                },
+                                label: format!("Thumbprint / QR {number}"),
+                                suggested: false,
+                                field_type: FormFieldType::Thumbprint,
+                                max_length: None,
+                                required: false,
+                                image_data: None,
+                                image_preview_url: None,
+                            });
+                        });
+                        selected.set(Some(id));
+                    }
+                } data-testid="pdf-fill-add-thumbprint">
+                    "Add thumbprint / QR"
+                </button>
                     <button class="btn" disabled=move || busy.get() on:click=move |_| {
                         if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
                     } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
