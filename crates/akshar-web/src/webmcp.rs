@@ -193,6 +193,19 @@ where
         })
     });
 
+    // Unregister any existing native registration with the same name first to avoid
+    // InvalidStateError and dropping a live Closure during component remounts.
+    if let Some(win) = web_sys::window()
+        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
+        && !mc.is_undefined()
+        && !mc.is_null()
+        && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
+        && let Ok(func) = unreg_fn.dyn_into::<Function>()
+        && REGISTRY.with(|reg| reg.borrow().contains_key(name))
+    {
+        let _ = func.call1(&mc, &JsValue::from_str(name));
+    }
+
     // Also register with native WebMCP `navigator.modelContext` if available in the browser
     let mut mc_exec = None;
     let mut native_state = NativeRegistrationState::Unsupported;
@@ -215,12 +228,18 @@ where
                     let _ = Reflect::set(&tool_obj, &"inputSchema".into(), &schema_js);
                 }
                 let h_clone = async_handler.clone();
-                let exec = Closure::<dyn Fn(JsValue) -> Promise>::new(move |args_js| {
-                    let args_val = js_sys::JSON::stringify(&args_js)
-                        .ok()
-                        .and_then(|s| s.as_string())
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or(Value::Null);
+                let exec = Closure::<dyn Fn(JsValue) -> Promise>::new(move |args_js: JsValue| {
+                    let args_val = if args_js.is_undefined() || args_js.is_null() {
+                        Value::Object(serde_json::Map::new())
+                    } else if let Some(s) = args_js.as_string() {
+                        serde_json::from_str(&s).unwrap_or(Value::Null)
+                    } else {
+                        js_sys::JSON::stringify(&args_js)
+                            .ok()
+                            .and_then(|s| s.as_string())
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or(Value::Null)
+                    };
                     h_clone(args_val)
                 });
                 let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
