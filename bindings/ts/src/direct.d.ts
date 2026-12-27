@@ -36,6 +36,11 @@ export function initAkshar(
   moduleOrPath?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
 ): Promise<void>;
 export function version(): string;
+export interface SdkCapabilities {
+  version: string;
+  capabilities: string[];
+}
+export function capabilities(): SdkCapabilities;
 export function detectFont(text: string, fontName?: string): DetectedFont;
 export function transcode(text: string, font?: LegacyFont | "auto" | string): string;
 export function transcodeMixed(text: string, font?: LegacyFont | "auto" | string): string;
@@ -51,3 +56,104 @@ export function hasBengaliUnicode(text: string): boolean;
 export function scanBijoyUnmapped(text: string): Record<string, number>;
 export type ScriptMode = "nepali" | "bangla";
 export function shouldConvert(text: string, script?: ScriptMode, fontHint?: boolean | null): boolean;
+
+export interface PdfFormPage {
+  page_number: number;
+  width_pt: number;
+  height_pt: number;
+}
+
+export interface FillRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type FieldSource = "printed_blank" | "ruled_line" | "empty_rectangle" | "table_cell";
+
+export interface SuggestedField {
+  id: string;
+  page_number: number;
+  rect: FillRect;
+  label: string;
+  confidence: number;
+  source: FieldSource;
+  multiline: boolean;
+}
+
+export interface FormInspection {
+  pages: PdfFormPage[];
+  fields: SuggestedField[];
+  warnings: string[];
+}
+
+export type FormTemplateKind =
+  | "leave_application"
+  | "bank_kyc"
+  | "tax_registration"
+  | "invoice"
+  | "general_table";
+
+export interface FormClassification {
+  kind: FormTemplateKind;
+  confidence: number;
+  matched_keywords: number;
+}
+
+export interface FillProfile {
+  full_name: string;
+  designation: string;
+  department: string;
+  address: string;
+  phone: string;
+  email: string;
+  date: string;
+  date_to: string;
+  leave_type: string;
+  reason: string;
+  account_no: string;
+  branch: string;
+  citizenship_no: string;
+  occupation: string;
+  pan_no: string;
+  fiscal_year: string;
+  invoice_no: string;
+  item_description: string;
+  qty: string;
+  amount: string;
+  total: string;
+  notes: string;
+}
+
+export type FillExportEncoding = "unicode" | "preeti_legacy";
+
+export interface FillField {
+  id: string;
+  page_number: number;
+  rect: FillRect;
+  text: string;
+  font_size_pt?: number;
+  color?: string;
+}
+
+export interface FillRequest {
+  fields: FillField[];
+  encoding?: FillExportEncoding;
+}
+
+export interface FillFontBytes {
+  devanagariRegular: Uint8Array;
+  devanagariBold: Uint8Array;
+  latinRegular: Uint8Array;
+  latinBold: Uint8Array;
+}
+
+export function inspectFormFields(pdfBytes: Uint8Array): FormInspection;
+export function classifyFormTemplate(labels: string[]): FormClassification | null;
+export function autofillFormFields(fields: SuggestedField[], profile: FillProfile): FillField[];
+export function fillPdf(
+  pdfBytes: Uint8Array,
+  request: FillRequest,
+  fonts: FillFontBytes,
+): Uint8Array;

@@ -56,6 +56,11 @@
 .pdf-fill-inspector details { margin-bottom: .8rem; }
 .pdf-fill-inspector summary { font-size: .85rem; cursor: pointer; }
 .pdf-fill-help { border-top: 1px solid var(--border); padding-top: .8rem; }
+.pdf-fill-sdk { margin-top: 1.5rem; border: 1px solid var(--border); border-radius: .75rem; padding: .85rem 1rem; background: var(--surface, #fff); }
+.pdf-fill-sdk summary { cursor: pointer; font-weight: 600; font-size: .95rem; }
+.pdf-fill-sdk-note { margin: .6rem 0; font-size: .88rem; color: var(--ink-muted); }
+.pdf-fill-sdk-actions { display: flex; justify-content: flex-end; margin-bottom: .5rem; }
+.pdf-fill-sdk-code { margin: 0; padding: .85rem; border-radius: .5rem; background: #141923; color: #e8eefc; font-size: .82rem; line-height: 1.45; overflow-x: auto; max-width: 100%; }
 @media (max-width: 860px) {
   .pdf-fill-layout { grid-template-columns: minmax(0, 1fr); }
   .pdf-fill-sidebar { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1rem; }

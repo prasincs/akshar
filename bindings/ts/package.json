@@ -37,5 +37,8 @@
     "generated",
     "wasm",
     "README.md"
-  ]
+  ],
+  "scripts": {
+    "test": "node test/direct_forms.mjs"
+  }
 }

@@ -4,6 +4,7 @@ use crate::api;
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
+use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, PdfFormPage, fill_pdf,
     inspect_form_fields, render_page_png,
@@ -12,12 +13,35 @@ use gloo_net::http::Request;
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PREVIEW_PIXELS: f64 = 12_000_000.0;
+
+const SDK_EMBED_SNIPPET: &str = r##"import { initAkshar, inspectFormFields, fillPdf } from "@akshar/sdk/direct";
+
+await initAkshar();
+
+// 1. Detect writable blanks, ruled lines, boxes & tables locally in Wasm
+const pdfBytes = new Uint8Array(await pdfFile.arrayBuffer());
+const { pages, fields, warnings } = inspectFormFields(pdfBytes);
+
+// 2. Render your own HTML inputs from `fields`, then collect user values
+const filledFields = fields.map((field) => ({
+  id: field.id,
+  page_number: field.page_number,
+  rect: field.rect,
+  text: answers[field.id] ?? "",
+  font_size_pt: Math.max(4, Math.min(12, field.rect.height / 1.65)),
+  color: "#0033CC",
+}));
+
+// 3. Fill the PDF locally (zero uploads, zero server)
+const outBytes = fillPdf(pdfBytes, { fields: filledFields, encoding: "unicode" }, fonts);
+const blob = new Blob([outBytes], { type: "application/pdf" });"##;
 
 fn preview_dpi(page: &PdfFormPage) -> Result<f32, String> {
     if !page.width_pt.is_finite()
@@ -639,7 +663,332 @@ pub fn PdfFillPage() -> impl IntoView {
         }
     });
 
+    let mcp_list_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_list_fields",
+        "List the loaded PDF form metadata, pages, current page, last error, and all form fields (id, label, rect in top-left PDF points, text, font_size_pt, color, suggested).",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            let page_list: Vec<Value> = pages.with_untracked(|all| {
+                all.iter()
+                    .map(|p| {
+                        json!({
+                            "page_number": p.page_number,
+                            "width_pt": p.width_pt,
+                            "height_pt": p.height_pt,
+                        })
+                    })
+                    .collect()
+            });
+            let field_list: Vec<Value> = fields.with_untracked(|all| {
+                all.iter()
+                    .map(|f| {
+                        json!({
+                            "id": f.answer.id,
+                            "page_number": f.answer.page_number,
+                            "label": f.label,
+                            "suggested": f.suggested,
+                            "text": f.answer.text,
+                            "font_size_pt": f.answer.font_size_pt,
+                            "color": f.answer.color,
+                            "rect": {
+                                "x": f.answer.rect.x,
+                                "y": f.answer.rect.y,
+                                "width": f.answer.rect.width,
+                                "height": f.answer.rect.height,
+                            },
+                        })
+                    })
+                    .collect()
+            });
+            Ok(json!({
+                "filename": filename.get_untracked(),
+                "current_page": current_page.get_untracked(),
+                "page_count": page_list.len(),
+                "pages": page_list,
+                "previewing": previewing.get_untracked(),
+                "busy": busy.get_untracked(),
+                "last_error": error.get_untracked(),
+                "warnings": warnings.get_untracked(),
+                "fields": field_list,
+            }))
+        },
+    );
+
+    let mcp_set_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_set_fields",
+        "Bulk-update one or more PDF form fields by id (text, font_size_pt, color #RRGGBB, and/or rect in top-left PDF points). Leaves omitted properties unchanged.",
+        json!({
+            "type": "object",
+            "required": ["fields"],
+            "properties": {
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "text": { "type": "string" },
+                            "font_size_pt": { "type": "number", "minimum": 4, "maximum": 144 },
+                            "color": { "type": "string", "description": "#RRGGBB hex color" },
+                            "rect": {
+                                "type": "object",
+                                "properties": {
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" },
+                                    "width": { "type": "number" },
+                                    "height": { "type": "number" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        move |args| {
+            let items = args
+                .get("fields")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "Missing required array 'fields'.".to_string())?;
+            let page_snapshot = pages.get_untracked();
+            if page_snapshot.is_empty() {
+                return Err("No PDF is currently loaded in /fill.".into());
+            }
+            let mut updated = Vec::new();
+            let mut missing = Vec::new();
+            fields.update(|all| {
+                for item in items {
+                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(field) = all.iter_mut().find(|f| f.answer.id == id) else {
+                        missing.push(id.to_string());
+                        continue;
+                    };
+                    if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                        field.answer.text = text.to_string();
+                    }
+                    if let Some(sz) = item.get("font_size_pt").and_then(|v| v.as_f64())
+                        && sz.is_finite()
+                    {
+                        field.answer.font_size_pt = (sz as f32).clamp(4.0, 144.0);
+                    }
+                    if let Some(color) = item.get("color").and_then(|v| v.as_str()) {
+                        let c = color.trim();
+                        if c.len() == 7
+                            && c.starts_with('#')
+                            && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            field.answer.color = c.to_ascii_uppercase();
+                        }
+                    }
+                    if let Some(rect_obj) = item.get("rect").and_then(|v| v.as_object()) {
+                        let mut r = field.answer.rect;
+                        if let Some(x) = rect_obj.get("x").and_then(|v| v.as_f64())
+                            && x.is_finite()
+                        {
+                            r.x = x as f32;
+                        }
+                        if let Some(y) = rect_obj.get("y").and_then(|v| v.as_f64())
+                            && y.is_finite()
+                        {
+                            r.y = y as f32;
+                        }
+                        if let Some(w) = rect_obj.get("width").and_then(|v| v.as_f64())
+                            && w.is_finite()
+                        {
+                            r.width = w as f32;
+                        }
+                        if let Some(h) = rect_obj.get("height").and_then(|v| v.as_f64())
+                            && h.is_finite()
+                        {
+                            r.height = h as f32;
+                        }
+                        if let Some(page) = page_snapshot
+                            .iter()
+                            .find(|p| p.page_number == field.answer.page_number)
+                        {
+                            field.answer.rect = clamp_rect(r, page);
+                        }
+                    }
+                    updated.push(id.to_string());
+                }
+            });
+            Ok(json!({
+                "ok": true,
+                "updated": updated,
+                "missing": missing,
+            }))
+        },
+    );
+
+    let mcp_add_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_add_field",
+        "Add a new text field at explicit top-left PDF point coordinates (page_number, x, y, width, height).",
+        json!({
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+                "page_number": { "type": "integer", "minimum": 1 },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "width": { "type": "number" },
+                "height": { "type": "number" },
+                "label": { "type": "string" },
+                "text": { "type": "string" },
+                "font_size_pt": { "type": "number", "minimum": 4, "maximum": 144 },
+                "color": { "type": "string" }
+            }
+        }),
+        move |args| {
+            let page_number = args
+                .get("page_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or_else(|| current_page.get_untracked());
+            let page = pages
+                .with_untracked(|all| all.iter().find(|p| p.page_number == page_number).cloned())
+                .ok_or_else(|| format!("Page {page_number} is not available in the loaded PDF."))?;
+            let x = args
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "Missing finite number 'x'.".to_string())? as f32;
+            let y = args
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "Missing finite number 'y'.".to_string())? as f32;
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+                .unwrap_or_else(|| 180.0_f32.min(page.width_pt));
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+                .unwrap_or(30.0);
+            let clamped = clamp_rect(
+                FillRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                &page,
+            );
+            let number = next_id.get_value();
+            next_id.set_value(number + 1);
+            let id = format!("manual-{number}");
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Text {number}"));
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let font_size_pt = args
+                .get("font_size_pt")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f32).clamp(4.0, 144.0))
+                .unwrap_or_else(|| default_font_size.get_untracked().clamp(4.0, 144.0));
+            let color = args
+                .get("color")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|c| {
+                    c.len() == 7
+                        && c.starts_with('#')
+                        && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or_else(|| "#0033CC".into());
+
+            fields.update(|all| {
+                all.push(EditorField {
+                    answer: FillField {
+                        id: id.clone(),
+                        page_number: page.page_number,
+                        rect: clamped,
+                        text: text.clone(),
+                        font_size_pt,
+                        color: color.clone(),
+                    },
+                    label: label.clone(),
+                    suggested: false,
+                });
+            });
+            selected.set(Some(id.clone()));
+            if current_page.get_untracked() != page.page_number {
+                render_original.run(page.page_number);
+            }
+            Ok(json!({
+                "ok": true,
+                "field": {
+                    "id": id,
+                    "page_number": page.page_number,
+                    "label": label,
+                    "text": text,
+                    "font_size_pt": font_size_pt,
+                    "color": color,
+                    "rect": {
+                        "x": clamped.x,
+                        "y": clamped.y,
+                        "width": clamped.width,
+                        "height": clamped.height,
+                    },
+                }
+            }))
+        },
+    );
+
+    let mcp_preview_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_preview",
+        "Render the filled PDF preview and run the fit check. Inspect last_error via akshar_fill_list_fields if any field overflows.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            if pages.with_untracked(|p| p.is_empty()) {
+                return Err("No PDF is currently loaded in /fill.".into());
+            }
+            if busy.get_untracked() {
+                return Err("PDF fill editor is currently busy.".into());
+            }
+            export.run("preview");
+            Ok(json!({ "ok": true, "status": "preview_triggered" }))
+        },
+    );
+
+    let mcp_download_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_download",
+        "Export and trigger download of the filled PDF locally (zero server upload).",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            if pages.with_untracked(|p| p.is_empty()) {
+                return Err("No PDF is currently loaded in /fill.".into());
+            }
+            if busy.get_untracked() {
+                return Err("PDF fill editor is currently busy.".into());
+            }
+            export.run("download");
+            Ok(json!({ "ok": true, "status": "download_triggered" }))
+        },
+    );
+
     on_cleanup(move || {
+        webmcp::unregister_tool_owned("akshar_fill_list_fields", mcp_list_owner);
+        webmcp::unregister_tool_owned("akshar_fill_set_fields", mcp_set_owner);
+        webmcp::unregister_tool_owned("akshar_fill_add_field", mcp_add_owner);
+        webmcp::unregister_tool_owned("akshar_fill_preview", mcp_preview_owner);
+        webmcp::unregister_tool_owned("akshar_fill_download", mcp_download_owner);
         drag_move.remove();
         drag_up.remove();
         drag_cancel.remove();
@@ -774,7 +1123,50 @@ pub fn PdfFillPage() -> impl IntoView {
                     </aside>
                 </div>
             </Show>
+            <SdkEmbedPanel />
         </div>
+    }
+}
+
+#[component]
+fn SdkEmbedPanel() -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let copy_sdk = move |_| {
+        if let Some(window) = web_sys::window() {
+            let clipboard = window.navigator().clipboard();
+            let promise = clipboard.write_text(SDK_EMBED_SNIPPET);
+            copied.set(true);
+            let _ = set_timeout_with_handle(
+                move || {
+                    copied.set(false);
+                },
+                std::time::Duration::from_secs(2),
+            );
+            spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        }
+    };
+    view! {
+        <details class="pdf-fill-sdk" data-testid="pdf-fill-sdk">
+            <summary>"Embed this form engine in your own site (JS/TS SDK)"</summary>
+            <p class="pdf-fill-sdk-note">
+                "Use "
+                <code>"@akshar/sdk/direct"</code>
+                " to detect fields and fill Nepali/Bangla PDFs directly in the browser with WebAssembly — no backend or file uploads."
+            </p>
+            <div class="pdf-fill-sdk-actions">
+                <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-testid="pdf-fill-copy-sdk"
+                    on:click=copy_sdk
+                >
+                    {move || if copied.get() { "Copied!" } else { "Copy SDK code" }}
+                </button>
+            </div>
+            <pre class="pdf-fill-sdk-code"><code>{SDK_EMBED_SNIPPET}</code></pre>
+        </details>
     }
 }
 
