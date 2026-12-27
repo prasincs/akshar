@@ -25,6 +25,14 @@ export function version() {
 }
 
 /**
+ * Return the exact SDK version and supported in-process capabilities.
+ * @returns {import("./direct.d.ts").SdkCapabilities}
+ */
+export function capabilities() {
+  return JSON.parse(wasm.capabilitiesJson());
+}
+
+/**
  * Auto-detect legacy Nepali font (or Unicode/Latin) using akshar's 3-tier resolver.
  * @param {string} text
  * @param {string} [fontName] Optional font-name hint (e.g. from PDF/DOCX metadata)
@@ -124,4 +132,53 @@ export function scanBijoyUnmapped(text) {
  */
 export function shouldConvert(text, script = "nepali", fontHint = null) {
   return wasm.shouldConvert(text, script, fontHint ?? undefined);
+}
+
+/**
+ * Detect writable blank regions, ruled lines, empty boxes, and borderless table cells in a flat PDF.
+ * Runs 100% locally in WebAssembly — the PDF never leaves the browser.
+ * @param {Uint8Array} pdfBytes
+ * @returns {import("./direct.d.ts").FormInspection}
+ */
+export function inspectFormFields(pdfBytes) {
+  return JSON.parse(wasm.inspectFormFieldsJson(pdfBytes));
+}
+
+/**
+ * Classify a PDF form archetype from extracted/suggested field labels.
+ * @param {string[]} labels
+ * @returns {import("./direct.d.ts").FormClassification | null}
+ */
+export function classifyFormTemplate(labels) {
+  return JSON.parse(wasm.classifyFormTemplateJson(JSON.stringify(labels)));
+}
+
+/**
+ * Map a profile object onto detected form fields to produce a ready-to-fill field list.
+ * @param {import("./direct.d.ts").SuggestedField[]} fields
+ * @param {import("./direct.d.ts").FillProfile} profile
+ * @returns {import("./direct.d.ts").FillField[]}
+ */
+export function autofillFormFields(fields, profile) {
+  return JSON.parse(
+    wasm.autofillFormFieldsJson(JSON.stringify(fields), JSON.stringify(profile)),
+  );
+}
+
+/**
+ * Render shaped Unicode (or legacy Preeti) text onto an existing PDF without reconstructing its pages.
+ * @param {Uint8Array} pdfBytes
+ * @param {import("./direct.d.ts").FillRequest} request
+ * @param {import("./direct.d.ts").FillFontBytes} fonts
+ * @returns {Uint8Array}
+ */
+export function fillPdf(pdfBytes, request, fonts) {
+  return wasm.fillPdf(
+    pdfBytes,
+    JSON.stringify(request),
+    fonts.devanagariRegular,
+    fonts.devanagariBold,
+    fonts.latinRegular,
+    fonts.latinBold,
+  );
 }

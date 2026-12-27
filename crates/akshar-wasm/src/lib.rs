@@ -4,6 +4,11 @@
 //! and zero HTTP calls, exposing the exact same pure-Rust `akshar-transcode` and
 //! `akshar-types` engines used by the CLI and Web UI.
 
+use akshar_pdf::{
+    EmbeddedFontBytes, FillProfile, FillRequest, SuggestedField,
+    autofill_fields as rs_autofill_fields, classify_form_template as rs_classify_form_template,
+    fill_pdf as rs_fill_pdf, inspect_form_fields as rs_inspect_form_fields,
+};
 use akshar_transcode::{
     GrammarMode, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
     convert_bijoy_mixed as rs_convert_bijoy_mixed,
@@ -17,6 +22,7 @@ use akshar_transcode::{
     transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 fn resolve_or_parse_font(text: &str, font: Option<&str>) -> Result<LegacyFont, JsValue> {
@@ -38,6 +44,29 @@ fn parse_grammar_mode(label: &str) -> Result<GrammarMode, JsValue> {
 #[wasm_bindgen]
 pub fn version() -> String {
     BUILD_VERSION.to_string()
+}
+
+#[wasm_bindgen(js_name = capabilitiesJson)]
+pub fn capabilities_json() -> Result<String, JsValue> {
+    serde_json::to_string(&serde_json::json!({
+        "version": BUILD_VERSION,
+        "capabilities": [
+            "transcode",
+            "transcode_mixed",
+            "unicode_to_preeti",
+            "romanized_to_devanagari",
+            "lint_unicode_confidence",
+            "check_nepali_grammar",
+            "extract_bs_dates",
+            "convert_bijoy",
+            "should_convert",
+            "inspect_form_fields",
+            "classify_form_template",
+            "autofill_form_fields",
+            "fill_pdf",
+        ],
+    }))
+    .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 #[wasm_bindgen(js_name = detectFontJson)]
@@ -130,4 +159,54 @@ pub fn should_convert(
     let mode = ScriptMode::from_label(raw)
         .ok_or_else(|| JsValue::from_str(&format!("Unknown script mode: {raw}")))?;
     Ok(rs_should_convert_as(mode, text, font_hint))
+}
+
+#[wasm_bindgen(js_name = inspectFormFieldsJson)]
+pub fn inspect_form_fields_json(pdf_bytes: &[u8]) -> Result<String, JsValue> {
+    let inspection = rs_inspect_form_fields(pdf_bytes)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&inspection).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = classifyFormTemplateJson)]
+pub fn classify_form_template_json(labels_json: &str) -> Result<String, JsValue> {
+    let labels: Vec<String> = serde_json::from_str(labels_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid labels JSON: {e}")))?;
+    serde_json::to_string(&rs_classify_form_template(&labels))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = autofillFormFieldsJson)]
+pub fn autofill_form_fields_json(
+    fields_json: &str,
+    profile_json: &str,
+) -> Result<String, JsValue> {
+    let fields: Vec<SuggestedField> = serde_json::from_str(fields_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid fields JSON: {e}")))?;
+    let profile: FillProfile = serde_json::from_str(profile_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid profile JSON: {e}")))?;
+    serde_json::to_string(&rs_autofill_fields(&fields, &profile))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen(js_name = fillPdf)]
+pub fn fill_pdf(
+    pdf_bytes: &[u8],
+    request_json: &str,
+    devanagari_regular: &[u8],
+    devanagari_bold: &[u8],
+    latin_regular: &[u8],
+    latin_bold: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let request: FillRequest = serde_json::from_str(request_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid fill request JSON: {e}")))?;
+    let fonts = EmbeddedFontBytes {
+        devanagari_regular: Arc::new(devanagari_regular.to_vec()),
+        devanagari_bold: Arc::new(devanagari_bold.to_vec()),
+        latin_regular: Arc::new(latin_regular.to_vec()),
+        latin_bold: Arc::new(latin_bold.to_vec()),
+    };
+    let filled = rs_fill_pdf(pdf_bytes, &request, &fonts)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(filled.pdf_bytes)
 }

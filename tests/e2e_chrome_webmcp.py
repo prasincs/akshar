@@ -657,6 +657,81 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         )
         print("[PASS] 7. Wasm Scratchpad verified (`gyaan nyaayaalaya ullanghan Prashaasan sammaan` → `ज्ञान न्यायालय उल्लङ्घन प्रशासन सम्मान`)")
 
+        # 7b. Test /fill WebMCP tools & copyable SDK embed panel (synthetic 1-page PDF)
+        cdp.send("Page.navigate", {"url": f"{app_url.rstrip('/')}/fill"})
+        cdp.wait_for("!!document.querySelector('[data-testid=\"pdf-fill-editor\"]')", label="/fill mount")
+        cdp.wait_for("!!document.querySelector('[data-testid=\"pdf-fill-sdk\"]')", label="SDK embed panel")
+        sdk_text = cdp.eval_js(
+            """(() => {
+                const d = document.querySelector('[data-testid="pdf-fill-sdk"]');
+                d.open = true;
+                return d.innerText;
+            })()"""
+        )
+        assert "inspectFormFields" in sdk_text and "fillPdf" in sdk_text, (
+            f"SDK snippet missing expected helpers: {sdk_text[:200]}"
+        )
+        assert cdp.eval_js("!!document.querySelector('[data-testid=\"pdf-fill-copy-sdk\"]')"), (
+            "Missing Copy SDK code button"
+        )
+        fill_tools = cdp.eval_js(
+            "window.__aksharWebMcp.listTools().map(t => t.name).filter(n => n.startsWith('akshar_fill_'))"
+        )
+        for expected in (
+            "akshar_fill_list_fields",
+            "akshar_fill_set_fields",
+            "akshar_fill_add_field",
+            "akshar_fill_preview",
+            "akshar_fill_download",
+        ):
+            assert expected in fill_tools, f"Missing WebMCP tool {expected} (got {fill_tools})"
+
+        cdp.eval_js(
+            """(() => {
+                const objs = [
+                    "1 0 obj\\n<< /Type /Catalog /Pages 2 0 R >>\\nendobj\\n",
+                    "2 0 obj\\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\\nendobj\\n",
+                    "3 0 obj\\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>\\nendobj\\n",
+                    "4 0 obj\\n<< /Length 42 >>\\nstream\\n0.2 w 72 700 m 320 700 l S\\nendstream\\nendobj\\n",
+                ];
+                let body = "%PDF-1.4\\n";
+                const offsets = [0];
+                for (const o of objs) { offsets.push(body.length); body += o; }
+                const xref = body.length;
+                body += `xref\\n0 ${objs.length + 1}\\n0000000000 65535 f \\n`;
+                for (let i = 1; i <= objs.length; i++) body += String(offsets[i]).padStart(10, "0") + " 00000 n \\n";
+                body += `trailer\\n<< /Size ${objs.length + 1} /Root 1 0 R >>\\nstartxref\\n${xref}\\n%%EOF\\n`;
+                const file = new File([body], "synthetic-form.pdf", { type: "application/pdf" });
+                const dt = new DataTransfer();
+                dt.items.add(file);
+                const input = document.querySelector('[data-testid="pdf-fill-file"]');
+                input.files = dt.files;
+                input.dispatchEvent(new Event("change", { bubbles: true }));
+            })()"""
+        )
+        cdp.wait_for(
+            "window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).page_count === 1",
+            label="Synthetic PDF loaded in /fill",
+        )
+        added = cdp.eval_js(
+            "window.__aksharWebMcp.callTool('akshar_fill_add_field', { page_number: 1, x: 72, y: 74, width: 220, height: 14, label: 'Name' })"
+        )
+        assert added.get("ok") is True, f"akshar_fill_add_field failed: {added}"
+        fid = added["field"]["id"]
+        updated = cdp.eval_js(
+            f"window.__aksharWebMcp.callTool('akshar_fill_set_fields', {{ fields: [{{ id: {fid!r}, text: 'नमूना नाम / Demo', font_size_pt: 10, color: '#0033CC' }}] }})"
+        )
+        assert fid in updated.get("updated", []), f"akshar_fill_set_fields failed: {updated}"
+        preview_res = cdp.eval_js("window.__aksharWebMcp.callTool('akshar_fill_preview', {})")
+        assert preview_res.get("ok") is True, f"akshar_fill_preview failed: {preview_res}"
+        cdp.wait_for(
+            "window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).busy === false && window.__aksharWebMcp.callTool('akshar_fill_list_fields', {}).previewing === true",
+            label="/fill WebMCP preview render",
+        )
+        post_state = cdp.eval_js("window.__aksharWebMcp.callTool('akshar_fill_list_fields', {})")
+        assert post_state.get("last_error") is None, f"Unexpected /fill error: {post_state.get('last_error')}"
+        print("[PASS] 7b. /fill WebMCP tools (list/add/set/preview) & SDK embed snippet verified")
+
         # 8. Confirm Crowd Arena link is hidden from top navigation
         has_arena_nav = cdp.eval_js("!!document.querySelector('[data-testid=\"nav-arena\"]')")
         assert not has_arena_nav, "Expected Crowd Arena nav link to be removed"

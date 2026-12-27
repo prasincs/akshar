@@ -77,3 +77,11 @@ jobs:
           assert not missing, f"Stale bindings/ts/wasm: missing {missing}"
           print(f"Verified {len(exports)} wasm-bindgen exports in akshar_wasm.d.ts")
           PY
+
+      - name: Setup Node.js for direct SDK smoke test
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run @akshar/sdk/direct PDF form smoke test
+        run: node bindings/ts/test/direct_forms.mjs

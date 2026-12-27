@@ -13,5 +13,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 akshar-types = { path = "../akshar-types" }
 akshar-transcode = { path = "../akshar-transcode" }
+akshar-pdf = { path = "../akshar-pdf" }
 serde_json = "1"
 wasm-bindgen = "=0.2.130"
