@@ -46,6 +46,8 @@ jobs:
 
       - name: Run workspace unit test coverage
         run: |
+          mkdir -p target/trunk-dist
+          printf '<!doctype html><title>coverage</title>\n' > target/trunk-dist/index.html
           cargo llvm-cov --workspace --lib --lcov --output-path lcov.info
 
       - name: Publish coverage summary to step summary
