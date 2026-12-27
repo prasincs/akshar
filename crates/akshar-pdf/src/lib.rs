@@ -10,6 +10,7 @@ pub mod render;
 pub mod routing;
 pub mod ttf_embed;
 pub mod visual_verify;
+pub mod zkp_poc;
 
 pub use export::{
     EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, export_original_ttf_pdf, export_unicode_pdf,
@@ -53,4 +54,8 @@ pub use visual_verify::{
     PageVisualReport, SemanticTextSimilarity, VisualReportStatus, VisualVerdict,
     VisualVerifyConfig, classify_akshara_errors, compare_block_visual_against_text,
     semantic_text_similarity, verify_document_visually, verify_extracted_document_visually,
+};
+pub use zkp_poc::{
+    MerkleSibling, VerifierPolicy, ZKP_POC_SCHEMA, ZkpError, ZkpIdentityBundle,
+    build_merkle_tree_proof, prove_identity_poc, verify_identity_poc,
 };
