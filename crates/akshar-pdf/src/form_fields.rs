@@ -363,7 +363,7 @@ fn colon_trailing_blanks(
 /// Collapse spurious single-glyph kerning spaces emitted by Word/pdf-extract inside
 /// legacy Nepali TTF spans (e.g. `"g fd"` -> `"gfd"`, `"p d ]/"` -> `"pd]/"`) while
 /// preserving double-space word boundaries and leaving Unicode/Latin spans untouched.
-fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
+pub(crate) fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
     let lower = font_name.to_ascii_lowercase();
     let is_legacy_nepali = lower.contains("preeti")
         || lower.contains("kantipur")

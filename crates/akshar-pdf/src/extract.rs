@@ -693,8 +693,10 @@ pub fn extract_document_from_bytes(
                 };
                 (span.raw_text.clone(), res)
             } else {
+                let transcoded_input =
+                    crate::form_fields::collapse_kerning_spaces(&span.raw_text, &span.raw_font_name);
                 transcode_span_no_lint(
-                    &span.raw_text,
+                    &transcoded_input,
                     &span.raw_font_name,
                     if span.font_fingerprint.is_empty() {
                         None
