@@ -17,11 +17,18 @@
 .pdf-fill-drop label { font-weight: 700; }
 .pdf-fill-drop input { max-width: 100%; }
 .pdf-fill-drop span { color: var(--ink-muted); font-size: .85rem; overflow-wrap: anywhere; }
-.pdf-fill-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; }
-.pdf-fill-default-size { display: inline-flex; align-items: center; gap: .35rem; font-size: .8rem; }
+.pdf-fill-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; padding: .45rem .6rem; border: 1px solid var(--border); border-radius: 10px; background: var(--surface, #fff); }
+.pdf-fill-tool-strip { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg-soft, #f8fafc); }
+.pdf-fill-tool-btn { appearance: none; border: 0; border-right: 1px solid var(--border); background: transparent; color: inherit; padding: .42rem .72rem; font-size: .84rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.pdf-fill-tool-btn:last-child { border-right: 0; }
+.pdf-fill-tool-btn:hover:not(:disabled) { background: #e8eefc; }
+.pdf-fill-tool-btn.active { background: #0033cc; color: #fff; }
+.pdf-fill-tool-btn:disabled { opacity: .5; cursor: not-allowed; }
+.pdf-fill-format-strip, .pdf-fill-action-strip { display: inline-flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.pdf-fill-default-size { display: inline-flex; align-items: center; gap: .3rem; font-size: .8rem; }
 .pdf-fill-default-size label { font-weight: 600; white-space: nowrap; }
-.pdf-fill-default-size .input { width: 4.5rem; padding: .28rem .4rem; }
-.pdf-fill-pagination { display: flex; align-items: center; gap: .5rem; margin-inline: auto; font-size: .85rem; }
+.pdf-fill-default-size .input { width: 4rem; padding: .28rem .35rem; text-align: center; }
+.pdf-fill-pagination { display: inline-flex; align-items: center; gap: .35rem; font-size: .84rem; font-variant-numeric: tabular-nums; padding-left: .4rem; border-left: 1px solid var(--border); }
 .pdf-fill-error, .pdf-fill-warning, .pdf-fill-notice { padding: .7rem .9rem; border-radius: 8px; font-size: .9rem; overflow-wrap: anywhere; }
 .pdf-fill-error { color: #991b1b; background: #fef2f2; border: 1px solid #fecaca; }
 .pdf-fill-warning { color: #854d0e; background: #fffbeb; border: 1px solid #fde68a; }
@@ -85,7 +92,10 @@
 @media (max-width: 520px) {
   .pdf-fill-heading { display: block; }
   .pdf-fill-private { display: inline-block; margin-top: .75rem; }
-  .pdf-fill-pagination { order: 1; width: 100%; justify-content: center; margin-top: .35rem; }
+  .pdf-fill-pagination { order: 1; width: 100%; justify-content: center; margin-top: .25rem; border-left: 0; padding-left: 0; }
+  .pdf-fill-tool-strip { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
+  .pdf-fill-tool-btn { min-height: 40px; padding: .4rem .25rem; font-size: .78rem; text-align: center; }
+  .pdf-fill-format-strip, .pdf-fill-action-strip { width: 100%; justify-content: space-between; }
   .pdf-fill-toolbar .btn { min-height: 40px; }
   .pdf-fill-default-size { width: 100%; justify-content: flex-start; }
   .pdf-fill-default-size .input { font-size: 16px; width: 5.2rem; }

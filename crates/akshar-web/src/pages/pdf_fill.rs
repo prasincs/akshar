@@ -1768,194 +1768,253 @@ pub fn PdfFillPage() -> impl IntoView {
             <Show when=move || notice.get().is_some()><p class="pdf-fill-notice" role="status">{move || notice.get().unwrap_or_default()}</p></Show>
             <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
             <Show when=move || !pages.get().is_empty()>
-                <div class="pdf-fill-toolbar">
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    placement.set(SelectionDrag::Idle);
-                    adding.set(!adding.get_untracked());
-                    if adding.get_untracked() && let Some(page)=page_ref.get() { let _=page.focus(); }
-                } data-testid="pdf-fill-add">
-                    {move || if adding.get() { "Cancel placement" } else { "Add text" }}
-                </button>
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    let page = pages.with_untracked(|all| {
-                        all.iter()
-                            .find(|p| p.page_number == current_page.get_untracked())
-                            .cloned()
-                    });
-                    if let Some(page) = page {
-                        let number = next_id.get_value();
-                        next_id.set_value(number + 1);
-                        let id = format!("manual-{number}");
-                        let rect = clamp_rect(
-                            FillRect {
-                                x: (page.width_pt * 0.5 - 7.0).max(0.0),
-                                y: (page.height_pt * 0.5 - 7.0).max(0.0),
-                                width: 14.0,
-                                height: 14.0,
-                            },
-                            &page,
-                        );
-                        fields.update(|all| {
-                            all.push(EditorField {
-                                answer: FillField {
-                                    id: id.clone(),
-                                    page_number: page.page_number,
-                                    rect,
-                                    text: "✓".into(),
-                                    font_size_pt: 12.0,
-                                    color: "#0033CC".into(),
-                                    align: FillTextAlign::Center,
-                                },
-                                label: format!("Checkbox {number}"),
-                                suggested: false,
-                                field_type: FormFieldType::Checkbox,
-                                max_length: None,
-                                required: false,
-                                image_data: None,
-                                image_preview_url: None,
-                            });
-                        });
-                        selected.set(Some(id));
-                    }
-                } data-testid="pdf-fill-add-checkbox">
-                    "Add checkbox"
-                </button>
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    let page = pages.with_untracked(|all| {
-                        all.iter()
-                            .find(|p| p.page_number == current_page.get_untracked())
-                            .cloned()
-                    });
-                    if let Some(page) = page {
-                        let number = next_id.get_value();
-                        next_id.set_value(number + 1);
-                        let id = format!("manual-{number}");
-                        let rect = clamp_rect(
-                            FillRect {
-                                x: (page.width_pt * 0.5 - 80.0).max(0.0),
-                                y: (page.height_pt * 0.5 - 24.0).max(0.0),
-                                width: 160.0_f32.min(page.width_pt),
-                                height: 48.0_f32.min(page.height_pt),
-                            },
-                            &page,
-                        );
-                        fields.update(|all| {
-                            all.push(EditorField {
-                                answer: FillField {
-                                    id: id.clone(),
-                                    page_number: page.page_number,
-                                    rect,
-                                    text: String::new(),
-                                    font_size_pt: 10.0,
-                                    color: "#0033CC".into(),
-                                    align: FillTextAlign::Left,
-                                },
-                                label: format!("Signature {number}"),
-                                suggested: false,
-                                field_type: FormFieldType::Signature,
-                                max_length: None,
-                                required: false,
-                                image_data: None,
-                                image_preview_url: None,
-                            });
-                        });
-                        selected.set(Some(id));
-                    }
-                } data-testid="pdf-fill-add-signature">
-                    "Add signature"
-                </button>
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    let page = pages.with_untracked(|all| {
-                        all.iter()
-                            .find(|p| p.page_number == current_page.get_untracked())
-                            .cloned()
-                    });
-                    if let Some(page) = page {
-                        let number = next_id.get_value();
-                        next_id.set_value(number + 1);
-                        let id = format!("manual-{number}");
-                        let rect = clamp_rect(
-                            FillRect {
-                                x: (page.width_pt * 0.5 - 36.0).max(0.0),
-                                y: (page.height_pt * 0.5 - 36.0).max(0.0),
-                                width: 72.0_f32.min(page.width_pt),
-                                height: 72.0_f32.min(page.height_pt),
-                            },
-                            &page,
-                        );
-                        fields.update(|all| {
-                            all.push(EditorField {
-                                answer: FillField {
-                                    id: id.clone(),
-                                    page_number: page.page_number,
-                                    rect,
-                                    text: String::new(),
-                                    font_size_pt: 10.0,
-                                    color: "#0033CC".into(),
-                                    align: FillTextAlign::Center,
-                                },
-                                label: format!("Thumbprint / QR {number}"),
-                                suggested: false,
-                                field_type: FormFieldType::Thumbprint,
-                                max_length: None,
-                                required: false,
-                                image_data: None,
-                                image_preview_url: None,
-                            });
-                        });
-                        selected.set(Some(id));
-                    }
-                } data-testid="pdf-fill-add-thumbprint">
-                    "Add thumbprint / QR"
-                </button>
-                    <button class="btn" disabled=move || busy.get() on:click=move |_| {
-                        if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
-                    } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
-                    <div class="pdf-fill-default-size" role="group" aria-label="Default text size">
-                        <label for="pdf-fill-default-font-size">"Size (pt)"</label>
-                        <input
-                            id="pdf-fill-default-font-size"
-                            data-testid="pdf-fill-default-font-size"
-                            class="input"
-                            type="number"
-                            min="4"
-                            max="144"
-                            step="0.5"
-                            prop:value=move || format!("{:.1}", default_font_size.get())
-                            on:change=move |ev| {
-                                if let Ok(v) = api::event_target_value(&ev).trim().parse::<f32>()
-                                    && v.is_finite()
-                                {
-                                    default_font_size.set(v.clamp(4.0, 144.0));
+                <div class="pdf-fill-toolbar" role="toolbar" aria-label="PDF Fill & Sign tools">
+                    <div class="pdf-fill-tool-strip" role="group" aria-label="Insert tools">
+                        <button
+                            class="pdf-fill-tool-btn"
+                            class:active=move || adding.get()
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add text box"
+                            data-testid="pdf-fill-add"
+                            on:click=move |_| {
+                                placement.set(SelectionDrag::Idle);
+                                adding.set(!adding.get_untracked());
+                                if adding.get_untracked() && let Some(page) = page_ref.get() {
+                                    let _ = page.focus();
                                 }
                             }
-                        />
+                        >
+                            {move || if adding.get() { "✕ Cancel" } else { "T Text" }}
+                        </button>
                         <button
-                            type="button"
-                            class="btn btn-sm"
-                            data-testid="pdf-fill-apply-font-size"
-                            disabled=move || busy.get() || previewing.get() || fields.with(|f| f.is_empty())
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add checkbox mark (✓ / ×)"
+                            data-testid="pdf-fill-add-checkbox"
                             on:click=move |_| {
-                                let sz = default_font_size.get_untracked().clamp(4.0, 144.0);
-                                fields.update(|all| {
-                                    for f in all.iter_mut() {
-                                        f.answer.font_size_pt = sz;
-                                    }
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
                                 });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 7.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 7.0).max(0.0),
+                                            width: 14.0,
+                                            height: 14.0,
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: "✓".into(),
+                                                font_size_pt: 12.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Center,
+                                            },
+                                            label: format!("Checkbox {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Checkbox,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
                             }
                         >
-                            "Apply all"
+                            "✓ Check"
+                        </button>
+                        <button
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add signature box (draw, upload, or QR stamp)"
+                            data-testid="pdf-fill-add-signature"
+                            on:click=move |_| {
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
+                                });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 80.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 24.0).max(0.0),
+                                            width: 160.0_f32.min(page.width_pt),
+                                            height: 48.0_f32.min(page.height_pt),
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: String::new(),
+                                                font_size_pt: 10.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Left,
+                                            },
+                                            label: format!("Signature {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Signature,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
+                            }
+                        >
+                            "✎ Sign"
+                        </button>
+                        <button
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add thumbprint scan or branded QR stamp (demo)"
+                            data-testid="pdf-fill-add-thumbprint"
+                            on:click=move |_| {
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
+                                });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 36.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 36.0).max(0.0),
+                                            width: 72.0_f32.min(page.width_pt),
+                                            height: 72.0_f32.min(page.height_pt),
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: String::new(),
+                                                font_size_pt: 10.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Center,
+                                            },
+                                            label: format!("Thumbprint / QR {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Thumbprint,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
+                            }
+                        >
+                            "▦ Thumb/QR"
                         </button>
                     </div>
-                    <div class="pdf-fill-pagination" aria-label="PDF page navigation">
-                        <button class="btn" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
-                            on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
-                        <span>{move || format!("Page {} of {}", current_page.get(), pages.with(|p| p.len()))}</span>
-                        <button class="btn" aria-label="Next page" disabled=move || { busy.get() || current_page.get() >= pages.with(|p| p.len()) }
-                            on:click=move |_| change_page.run(current_page.get_untracked() + 1)>"→"</button>
+
+                    <div class="pdf-fill-format-strip">
+                        <div class="pdf-fill-default-size" role="group" aria-label="Default text size">
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                aria-label="Decrease default text size"
+                                disabled=move || busy.get() || previewing.get()
+                                on:click=move |_| {
+                                    let next = (default_font_size.get_untracked() - 0.5).clamp(4.0, 144.0);
+                                    default_font_size.set(next);
+                                }
+                            >
+                                "A−"
+                            </button>
+                            <input
+                                id="pdf-fill-default-font-size"
+                                data-testid="pdf-fill-default-font-size"
+                                aria-label="Default text size in points"
+                                class="input"
+                                type="number"
+                                min="4"
+                                max="144"
+                                step="0.5"
+                                prop:value=move || format!("{:.1}", default_font_size.get())
+                                on:change=move |ev| {
+                                    if let Ok(v) = api::event_target_value(&ev).trim().parse::<f32>()
+                                        && v.is_finite()
+                                    {
+                                        default_font_size.set(v.clamp(4.0, 144.0));
+                                    }
+                                }
+                            />
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                aria-label="Increase default text size"
+                                disabled=move || busy.get() || previewing.get()
+                                on:click=move |_| {
+                                    let next = (default_font_size.get_untracked() + 0.5).clamp(4.0, 144.0);
+                                    default_font_size.set(next);
+                                }
+                            >
+                                "A+"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                data-testid="pdf-fill-apply-font-size"
+                                disabled=move || busy.get() || previewing.get() || fields.with(|f| f.is_empty())
+                                on:click=move |_| {
+                                    let sz = default_font_size.get_untracked().clamp(4.0, 144.0);
+                                    fields.update(|all| {
+                                        for f in all.iter_mut() {
+                                            f.answer.font_size_pt = sz;
+                                        }
+                                    });
+                                }
+                            >
+                                "Apply all"
+                            </button>
+                        </div>
+                        <div class="pdf-fill-pagination" aria-label="PDF page navigation">
+                            <button class="btn btn-sm" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
+                                on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
+                            <span>{move || format!("{}/{}", current_page.get(), pages.with(|p| p.len()))}</span>
+                            <button class="btn btn-sm" aria-label="Next page" disabled=move || { busy.get() || current_page.get() >= pages.with(|p| p.len()) }
+                                on:click=move |_| change_page.run(current_page.get_untracked() + 1)>"→"</button>
+                        </div>
                     </div>
-                    <button class="btn btn-primary" disabled=move || busy.get() on:click=move |_| export.run("download") data-testid="pdf-fill-download">"Download PDF"</button>
-                    <button class="btn" disabled=move || busy.get() on:click=move |_| export.run("print") data-testid="pdf-fill-print" title="Open the filled PDF in a new tab for printing">"Open for printing"</button>
+
+                    <div class="pdf-fill-action-strip" role="group" aria-label="Preview and export">
+                        <button class="btn btn-sm" disabled=move || busy.get() on:click=move |_| {
+                            if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
+                        } data-testid="pdf-fill-preview">{move || if previewing.get() { "Edit" } else { "Preview" }}</button>
+                        <button class="btn btn-sm" disabled=move || busy.get() on:click=move |_| export.run("print") data-testid="pdf-fill-print" title="Open the filled PDF in a new tab for printing">"Print"</button>
+                        <button class="btn btn-sm btn-primary" disabled=move || busy.get() on:click=move |_| export.run("download") data-testid="pdf-fill-download">"Download"</button>
+                    </div>
                 </div>
                 <Show when=move || adding.get()><p role="status">"Drag a box on the page, click to place one, or focus the page and press Enter."</p></Show>
                 <div class="pdf-fill-layout">
