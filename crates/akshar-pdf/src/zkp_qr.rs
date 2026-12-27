@@ -7,7 +7,7 @@
 //! **DEMO / POC — NOT AUDITED.** For Nepali government submissions requiring physical
 //! wet ink (**औंठाको छाप**), use [`QrStampMode::SecondaryFactor`] alongside a real print.
 
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{ImageFormat, Rgba, RgbaImage, imageops};
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -54,6 +54,8 @@ pub struct QrStampSpec {
     pub doc_sha256: String,
     pub short_nullifier: Option<String>,
     pub payload_url: String,
+    /// Optional PNG/JPEG logo bytes drawn inside the white-padded `EcLevel::H` center badge.
+    pub center_logo: Option<Vec<u8>>,
 }
 
 /// Sanitize issuer text for both QR card display and URL fragments.
@@ -165,20 +167,41 @@ pub fn render_zkp_qr_stamp_png(spec: &QrStampSpec) -> Result<Vec<u8>, String> {
     }
 
     // Subtle center badge (safe under EcLevel::H ~30% error correction; covers < 10% area).
-    let badge_w = (qr_inner_px / 7).max(40);
-    let badge_h = (qr_inner_px / 10).max(28);
+    let badge_w = (qr_inner_px / 7).max(44);
+    let badge_h = if spec.center_logo.is_some() {
+        badge_w
+    } else {
+        (qr_inner_px / 10).max(28)
+    };
     let badge_x = border + (qr_inner_px - badge_w) / 2;
     let badge_y = border + header_h + (qr_inner_px - badge_h) / 2;
     fill_rect(&mut img, badge_x - 4, badge_y - 4, badge_w + 8, badge_h + 8, white);
-    fill_rect(&mut img, badge_x, badge_y, badge_w, badge_h, accent);
-    let initials: String = issuer_text.chars().take(2).collect();
-    draw_centered_text(
-        &mut img,
-        &initials,
-        (badge_x, badge_y, badge_w, badge_h),
-        2,
-        white,
-    );
+    if let Some(logo_bytes) = spec.center_logo.as_deref() {
+        let decoded = image::load_from_memory(logo_bytes)
+            .map_err(|e| format!("Could not decode badge logo image: {e}"))?
+            .to_rgba8();
+        let (lw, lh) = decoded.dimensions();
+        if lw == 0 || lh == 0 {
+            return Err("Badge logo has zero dimensions.".to_owned());
+        }
+        let scale = (badge_w as f32 / lw as f32).min(badge_h as f32 / lh as f32);
+        let tw = ((lw as f32 * scale).round() as u32).clamp(1, badge_w);
+        let th = ((lh as f32 * scale).round() as u32).clamp(1, badge_h);
+        let resized = imageops::resize(&decoded, tw, th, imageops::FilterType::Triangle);
+        let ox = badge_x + (badge_w - tw) / 2;
+        let oy = badge_y + (badge_h - th) / 2;
+        imageops::overlay(&mut img, &resized, i64::from(ox), i64::from(oy));
+    } else {
+        fill_rect(&mut img, badge_x, badge_y, badge_w, badge_h, accent);
+        let initials: String = issuer_text.chars().take(2).collect();
+        draw_centered_text(
+            &mut img,
+            &initials,
+            (badge_x, badge_y, badge_w, badge_h),
+            2,
+            white,
+        );
+    }
 
     // Footer separator + explicit mode & short hash.
     let footer_y = border + header_h + qr_inner_px;
@@ -330,6 +353,7 @@ mod tests {
             doc_sha256: "0123456789abcdef".into(),
             short_nullifier: Some("abcdef1234".into()),
             payload_url: url_sec,
+            center_logo: None,
         })
         .unwrap();
         let png_in_lieu = render_zkp_qr_stamp_png(&QrStampSpec {
@@ -338,11 +362,39 @@ mod tests {
             doc_sha256: "0123456789abcdef".into(),
             short_nullifier: Some("abcdef1234".into()),
             payload_url: "https://nextdoorhacker.com/akshar/fill#zkp=v1&m=in_lieu".into(),
+            center_logo: None,
         })
         .unwrap();
         assert!(png_sec.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png_in_lieu.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(png_sec, png_in_lieu);
+    }
+
+    #[test]
+    fn renders_custom_center_logo_in_qr_badge() {
+        let logo_img = RgbaImage::from_pixel(16, 16, Rgba([0x10, 0xB9, 0x81, 0xFF]));
+        let mut logo_buf = Cursor::new(Vec::new());
+        logo_img.write_to(&mut logo_buf, ImageFormat::Png).unwrap();
+        let base_png = render_zkp_qr_stamp_png(&QrStampSpec {
+            mode: QrStampMode::SecondaryFactor,
+            issuer: "secondfactor.ai".into(),
+            doc_sha256: "0123456789abcdef".into(),
+            short_nullifier: None,
+            payload_url: "https://nextdoorhacker.com/akshar/fill#zkp=v1".into(),
+            center_logo: None,
+        })
+        .unwrap();
+        let logo_png = render_zkp_qr_stamp_png(&QrStampSpec {
+            mode: QrStampMode::SecondaryFactor,
+            issuer: "secondfactor.ai".into(),
+            doc_sha256: "0123456789abcdef".into(),
+            short_nullifier: None,
+            payload_url: "https://nextdoorhacker.com/akshar/fill#zkp=v1".into(),
+            center_logo: Some(logo_buf.into_inner()),
+        })
+        .unwrap();
+        assert!(logo_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(base_png, logo_png);
     }
 
     #[test]

@@ -2337,6 +2337,8 @@ fn ImageFieldControls(
     let remove_bg = RwSignal::new(true);
     let qr_mode = RwSignal::new(QrStampMode::SecondaryFactor);
     let qr_issuer = RwSignal::new("secondfactor.ai".to_string());
+    let qr_logo = StoredValue::new(Option::<Vec<u8>>::None);
+    let qr_logo_name = RwSignal::new(String::new());
     let img_error = RwSignal::new(Option::<String>::None);
     let sig_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let drawing = RwSignal::new(false);
@@ -2460,6 +2462,7 @@ fn ImageFieldControls(
             doc_sha256: doc_sha,
             short_nullifier: None,
             payload_url,
+            center_logo: qr_logo.get_value(),
         })
         .and_then(|bytes| {
             let url = blob_url(&bytes, "image/png")?;
@@ -2517,6 +2520,45 @@ fn ImageFieldControls(
                             <option value="in_lieu">"Demo in lieu of wet print (not audited)"</option>
                         </select>
                     </label>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.35rem;">
+                        "Badge logo (optional PNG/JPEG)"
+                        <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            data-testid="pdf-fill-qr-logo"
+                            on:change=move |ev| {
+                                let Some(file) = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    .and_then(|i| i.files())
+                                    .and_then(|f| f.get(0))
+                                else {
+                                    return;
+                                };
+                                let name = file.name();
+                                spawn_local(async move {
+                                    match JsFuture::from(file.array_buffer()).await {
+                                        Ok(buf) => {
+                                            let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                                            qr_logo.set_value(Some(bytes));
+                                            qr_logo_name.set(name);
+                                            img_error.set(None);
+                                        }
+                                        Err(e) => img_error.set(Some(js_error(e))),
+                                    }
+                                });
+                            }
+                        />
+                    </label>
+                    <Show when=move || !qr_logo_name.get().is_empty()>
+                        <div style="display:flex;justify-content:space-between;align-items:center;font-size:.74rem;color:var(--ink-muted);margin-bottom:.35rem;">
+                            <span>{move || qr_logo_name.get()}</span>
+                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                qr_logo.set_value(None);
+                                qr_logo_name.set(String::new());
+                            }>"Clear logo"</button>
+                        </div>
+                    </Show>
                     <button
                         type="button"
                         class="btn btn-sm btn-primary"
