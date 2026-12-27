@@ -61,6 +61,14 @@
 .pdf-fill-sdk-note { margin: .6rem 0; font-size: .88rem; color: var(--ink-muted); }
 .pdf-fill-sdk-actions { display: flex; justify-content: flex-end; margin-bottom: .5rem; }
 .pdf-fill-sdk-code { margin: 0; padding: .85rem; border-radius: .5rem; background: #141923; color: #e8eefc; font-size: .82rem; line-height: 1.45; overflow-x: auto; max-width: 100%; }
+.pdf-fill-privacy-controls { display: flex; flex-direction: column; align-items: flex-end; gap: .35rem; }
+.pdf-fill-save-toggle { display: inline-flex; align-items: center; gap: .4rem; font-size: .84rem; cursor: pointer; color: var(--ink-muted); }
+.saved-forms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .75rem; margin-top: .65rem; }
+.saved-form-card { border: 1px solid var(--border); border-radius: .65rem; padding: .75rem; display: flex; flex-direction: column; gap: .45rem; }
+.saved-form-progress { height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.saved-form-progress-fill { height: 100%; background: var(--accent, #0033CC); transition: width 150ms ease; }
+.saved-form-meta { display: flex; justify-content: space-between; font-size: .8rem; color: var(--ink-muted); }
+.saved-form-actions { display: flex; gap: .45rem; align-items: center; margin-top: .15rem; }
 @media (max-width: 860px) {
   .pdf-fill-layout { grid-template-columns: minmax(0, 1fr); }
   .pdf-fill-sidebar { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1rem; }

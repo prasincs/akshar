@@ -18,6 +18,7 @@ pub mod issue_report;
 #[cfg(feature = "static-wasm")]
 pub mod local_backend;
 pub mod pages;
+pub mod saved_forms;
 pub mod share_state;
 pub mod vim;
 pub mod webmcp;
