@@ -90,28 +90,31 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Reuse static Wasm bundle from WCAG audit if available for this SHA
+      - name: Reuse static Wasm bundle from WCAG audit if available for this exact checkout SHA
         id: reuse_wasm
         if: steps.check_creds.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          ARTIFACT_NAME: static-wasm-root-${{ github.event.pull_request.head.sha || github.sha }}
+          TARGET_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EXPECTED_CHECKOUT_SHA: ${{ github.sha }}
+          ARTIFACT_NAME: static-wasm-root-${{ github.sha }}
         run: |
           set +e
-          RUN_ID="$(gh run list --workflow=a11y-audit.yml --commit "$TARGET_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          RUN_ID="$(gh run list --workflow=a11y-audit.yml --commit "$TARGET_HEAD_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
           if [ -n "$RUN_ID" ]; then
             mkdir -p target/static-dist
             if gh run download "$RUN_ID" --name "$ARTIFACT_NAME" --dir target/static-dist 2>/dev/null \
-              && [ -f target/static-dist/index.html ]; then
+              && [ -f target/static-dist/index.html ] \
+              && [ -f target/static-dist/.build-sha ] \
+              && [ "$(cat target/static-dist/.build-sha)" = "$EXPECTED_CHECKOUT_SHA" ]; then
               echo "reused=true" >> "$GITHUB_OUTPUT"
-              echo "Reused Wasm artifact $ARTIFACT_NAME from run $RUN_ID"
+              echo "Reused verified Wasm artifact $ARTIFACT_NAME (checkout=$EXPECTED_CHECKOUT_SHA) from run $RUN_ID"
               exit 0
             fi
             rm -rf target/static-dist
           fi
           echo "reused=false" >> "$GITHUB_OUTPUT"
-          echo "No cached Wasm artifact found for $TARGET_SHA; will build fresh."
+          echo "No cached Wasm artifact matching checkout SHA $EXPECTED_CHECKOUT_SHA; will build fresh."
 
       - name: Install Rust toolchain (stable + wasm32)
         if: steps.check_creds.outputs.enabled == 'true' && steps.reuse_wasm.outputs.reused != 'true'

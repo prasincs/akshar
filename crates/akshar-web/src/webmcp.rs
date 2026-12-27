@@ -16,6 +16,7 @@ type ToolHandler = Rc<dyn Fn(Value) -> Promise>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NativeRegistrationState {
     Unsupported,
+    Pending,
     Registered,
     Failed(String),
 }
@@ -24,6 +25,7 @@ impl NativeRegistrationState {
     fn as_str(&self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported",
+            Self::Pending => "pending",
             Self::Registered => "registered",
             Self::Failed(_) => "failed",
         }
@@ -209,6 +211,7 @@ where
     // Also register with native WebMCP `navigator.modelContext` if available in the browser
     let mut mc_exec = None;
     let mut native_state = NativeRegistrationState::Unsupported;
+    let mut pending_promise: Option<Promise> = None;
     if let Some(win) = web_sys::window()
         && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
         && !mc.is_undefined()
@@ -244,9 +247,18 @@ where
                 });
                 let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
                 match func.call1(&mc, &tool_obj) {
-                    Ok(_) => {
-                        native_state = NativeRegistrationState::Registered;
+                    Ok(ret) => {
                         mc_exec = Some(exec);
+                        if ret.is_instance_of::<Promise>()
+                            && let Ok(promise) = ret.dyn_into::<Promise>()
+                        {
+                            // In Chromium 151+, registerTool returns a Promise; settle asynchronously
+                            // before reporting Registered vs Failed.
+                            native_state = NativeRegistrationState::Pending;
+                            pending_promise = Some(promise);
+                        } else {
+                            native_state = NativeRegistrationState::Registered;
+                        }
                     }
                     Err(err) => {
                         let msg = err.as_string().unwrap_or_else(|| format!("{err:?}"));
@@ -276,6 +288,32 @@ where
             },
         );
     });
+
+    if let Some(promise) = pending_promise {
+        let name_owned = name.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = wasm_bindgen_futures::JsFuture::from(promise).await;
+            REGISTRY.with(|reg| {
+                let mut map = reg.borrow_mut();
+                if let Some(tool) = map.get_mut(&name_owned)
+                    && tool.owner == owner
+                {
+                    tool.native_state = match outcome {
+                        Ok(_) => NativeRegistrationState::Registered,
+                        Err(err) => {
+                            let msg = err.as_string().unwrap_or_else(|| {
+                                Reflect::get(&err, &"message".into())
+                                    .ok()
+                                    .and_then(|v| v.as_string())
+                                    .unwrap_or_else(|| format!("{err:?}"))
+                            });
+                            NativeRegistrationState::Failed(msg)
+                        }
+                    };
+                }
+            });
+        });
+    }
     owner
 }
 

@@ -60,11 +60,12 @@ jobs:
       - name: Build static Wasm bundle
         run: |
           cargo xtask build-static --public-url "/"
+          git rev-parse HEAD > target/static-dist/.build-sha
 
       - name: Upload static Wasm bundle for reuse by preview deploys
         uses: actions/upload-artifact@v4
         with:
-          name: static-wasm-root-${{ github.event.pull_request.head.sha || github.sha }}
+          name: static-wasm-root-${{ github.sha }}
           path: target/static-dist
           retention-days: 1
           if-no-files-found: error
