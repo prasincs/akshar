@@ -4,7 +4,7 @@
 //! never user-entered answers — so they are safe to share via URL hash fragments
 //! (`#schema=...`), `form-map.json` files, or a server-side registry.
 
-use crate::fill::FillRect;
+use crate::fill::{FillRect, FillTextAlign};
 use serde::{Deserialize, Serialize};
 
 pub const FORM_SCHEMA_VERSION: u32 = 1;
@@ -17,6 +17,7 @@ pub enum FormFieldType {
     Multiline,
     Date,
     Number,
+    Checkbox,
     Signature,
     Thumbprint,
     Photo,
@@ -28,6 +29,7 @@ impl FormFieldType {
         Self::Multiline,
         Self::Date,
         Self::Number,
+        Self::Checkbox,
         Self::Signature,
         Self::Thumbprint,
         Self::Photo,
@@ -39,6 +41,7 @@ impl FormFieldType {
             Self::Multiline => "multiline",
             Self::Date => "date",
             Self::Number => "number",
+            Self::Checkbox => "checkbox",
             Self::Signature => "signature",
             Self::Thumbprint => "thumbprint",
             Self::Photo => "photo",
@@ -51,6 +54,7 @@ impl FormFieldType {
             Self::Multiline => "Multiline",
             Self::Date => "Date",
             Self::Number => "Number",
+            Self::Checkbox => "Checkbox",
             Self::Signature => "Signature (manual)",
             Self::Thumbprint => "Thumbprint (manual)",
             Self::Photo => "Photo (manual)",
@@ -63,6 +67,7 @@ impl FormFieldType {
             "multiline" => Some(Self::Multiline),
             "date" => Some(Self::Date),
             "number" => Some(Self::Number),
+            "checkbox" => Some(Self::Checkbox),
             "signature" => Some(Self::Signature),
             "thumbprint" => Some(Self::Thumbprint),
             "photo" => Some(Self::Photo),
@@ -95,6 +100,8 @@ pub struct FormSchemaField {
     pub font_size_pt: f32,
     #[serde(default = "default_color")]
     pub color: String,
+    #[serde(default)]
+    pub align: FillTextAlign,
 }
 
 fn default_font_size() -> f32 {

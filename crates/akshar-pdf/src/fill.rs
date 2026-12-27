@@ -6,9 +6,129 @@
 
 use crate::export::{EmbeddedFontBytes, fill_render::render_fill_overlay};
 use crate::form_fields::PdfFormPage;
+use image::{ImageFormat, ImageReader};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Cursor;
+
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+
+/// Horizontal text (and vector mark) alignment inside a [`FillRect`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillTextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl FillTextAlign {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "center" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Image scaling strategy inside a [`FillRect`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillImageFit {
+    /// Preserve aspect ratio and center within the rectangle (default).
+    #[default]
+    Contain,
+    /// Stretch non-uniformly to fill the entire rectangle.
+    Stretch,
+}
+
+mod serde_base64_image {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        let payload = if trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            const PREFIXES: &[&str] = &[
+                "data:image/png;base64,",
+                "data:image/jpeg;base64,",
+                "data:image/jpg;base64,",
+            ];
+            let mut matched = None;
+            for prefix in PREFIXES {
+                if let Some(rest) = trimmed.get(prefix.len()..)
+                    && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+                {
+                    matched = Some(rest);
+                    break;
+                }
+            }
+            matched.ok_or_else(|| {
+                serde::de::Error::custom(
+                    "data URI must be data:image/png;base64,... or data:image/jpeg;base64,...",
+                )
+            })?
+        } else {
+            trimmed
+        };
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|e| serde::de::Error::custom(format!("invalid base64 image data: {e}")))
+    }
+}
+
+/// One raster image placement (PNG or JPEG, e.g. transparent signature or passport photo).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillImage {
+    pub id: String,
+    /// One-based page number.
+    pub page_number: usize,
+    pub rect: FillRect,
+    /// Raw PNG or JPEG bytes (serialized as base64; deserializes raw base64 or
+    /// `data:image/{png,jpeg};base64,...`).
+    #[serde(with = "serde_base64_image")]
+    pub data: Vec<u8>,
+    #[serde(default)]
+    pub fit: FillImageFit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilledImageReport {
+    pub id: String,
+    pub page_number: usize,
+    pub rect: FillRect,
+    pub placed_rect: FillRect,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+}
 
 /// A rectangle in displayed page coordinates, in PDF points.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -34,6 +154,8 @@ pub struct FillField {
     /// An sRGB color written as `#RRGGBB`.
     #[serde(default = "default_color")]
     pub color: String,
+    #[serde(default)]
+    pub align: FillTextAlign,
 }
 
 fn default_font_size() -> f32 {
@@ -60,6 +182,8 @@ pub enum FillExportEncoding {
 #[serde(deny_unknown_fields)]
 pub struct FillRequest {
     pub fields: Vec<FillField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FillImage>,
     #[serde(default)]
     pub encoding: FillExportEncoding,
 }
@@ -71,6 +195,8 @@ pub struct FilledFieldReport {
     pub rect: FillRect,
     pub font_size_pt: f32,
     pub color: String,
+    #[serde(default)]
+    pub align: FillTextAlign,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +205,8 @@ pub struct FillReport {
     #[serde(default)]
     pub encoding: FillExportEncoding,
     pub filled_fields: Vec<FilledFieldReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filled_images: Vec<FilledImageReport>,
     pub skipped_field_ids: Vec<String>,
 }
 
@@ -118,6 +246,18 @@ impl FillError {
     pub(crate) fn field(field: &FillField, code: &'static str, message: impl Into<String>) -> Self {
         Self::Field {
             field_id: field.id.clone(),
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn field_id(
+        field_id: &str,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Field {
+            field_id: field_id.to_owned(),
             code,
             message: message.into(),
         }
@@ -332,7 +472,8 @@ pub fn inspect_form_pages(source: &[u8]) -> Result<Vec<PdfFormPage>, FillError> 
 fn check_widget_overlap(
     doc: &Document,
     page: &PageGeometry,
-    field: &FillField,
+    field_id: &str,
+    r: FillRect,
 ) -> Result<(), FillError> {
     let dict = doc.get_dictionary(page.page_id).map_err(pdf_error)?;
     let Ok(annotations) = dict.get(b"Annots") else {
@@ -364,14 +505,13 @@ fn check_widget_overlap(
         }
         let (ax, ay) = page.user_to_visual(x0, y0);
         let (bx, by) = page.user_to_visual(x1, y1);
-        let r = field.rect;
         if r.x < ax.max(bx)
             && r.x + r.width > ax.min(bx)
             && r.y < ay.max(by)
             && r.y + r.height > ay.min(by)
         {
-            return Err(FillError::field(
-                field,
+            return Err(FillError::field_id(
+                field_id,
                 "INTERACTIVE_FIELD_OVERLAP",
                 "this region contains an interactive PDF widget; use a flattened copy before adding an overlay here",
             ));
@@ -380,7 +520,200 @@ fn check_widget_overlap(
     Ok(())
 }
 
-/// Fill an existing PDF using Unicode text, preserving all original page content.
+struct PreparedImage {
+    report: FilledImageReport,
+    rgb_bytes: Vec<u8>,
+    alpha_bytes: Option<Vec<u8>>,
+}
+
+fn validate_page_and_rect<'a>(
+    pages: &'a [PageGeometry],
+    field_id: &str,
+    page_number: usize,
+    r: FillRect,
+) -> Result<&'a PageGeometry, FillError> {
+    let page = page_number
+        .checked_sub(1)
+        .and_then(|index| pages.get(index))
+        .ok_or_else(|| {
+            FillError::field_id(field_id, "INVALID_PAGE", "page number is outside the document")
+        })?;
+    if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
+        || r.x < 0.
+        || r.y < 0.
+        || r.width <= 0.
+        || r.height <= 0.
+        || r.x + r.width > page.width + 0.01
+        || r.y + r.height > page.height + 0.01
+    {
+        return Err(FillError::field_id(
+            field_id,
+            "INVALID_RECT",
+            "rectangle must lie entirely within the visible page",
+        ));
+    }
+    Ok(page)
+}
+
+fn prepare_image(img: &FillImage) -> Result<PreparedImage, FillError> {
+    if img.data.len() > MAX_IMAGE_BYTES {
+        return Err(FillError::field_id(
+            &img.id,
+            "IMAGE_TOO_LARGE",
+            "image payload exceeds the 10 MB limit",
+        ));
+    }
+    let reader = ImageReader::new(Cursor::new(&img.data))
+        .with_guessed_format()
+        .map_err(|e| {
+            FillError::field_id(&img.id, "INVALID_IMAGE", format!("could not read image: {e}"))
+        })?;
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg) => {}
+        _ => {
+            return Err(FillError::field_id(
+                &img.id,
+                "INVALID_IMAGE",
+                "only PNG and JPEG images are supported",
+            ));
+        }
+    }
+    // Check image dimensions before decoding to guard against decompression bombs.
+    let (pixel_width, pixel_height) = reader.into_dimensions().map_err(|e| {
+        FillError::field_id(
+            &img.id,
+            "INVALID_IMAGE",
+            format!("invalid image header: {e}"),
+        )
+    })?;
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err(FillError::field_id(
+            &img.id,
+            "INVALID_IMAGE",
+            "image dimensions must be positive",
+        ));
+    }
+    if (pixel_width as u64).saturating_mul(pixel_height as u64) > MAX_IMAGE_PIXELS {
+        return Err(FillError::field_id(
+            &img.id,
+            "IMAGE_TOO_LARGE",
+            "image dimensions exceed the 16 megapixel limit",
+        ));
+    }
+    let decoded = ImageReader::new(Cursor::new(&img.data))
+        .with_guessed_format()
+        .map_err(|e| {
+            FillError::field_id(&img.id, "INVALID_IMAGE", format!("could not read image: {e}"))
+        })?
+        .decode()
+        .map_err(|e| {
+            FillError::field_id(
+                &img.id,
+                "INVALID_IMAGE",
+                format!("could not decode image: {e}"),
+            )
+        })?;
+    let rgba = decoded.to_rgba8();
+    let mut rgb_bytes = Vec::with_capacity((pixel_width as usize) * (pixel_height as usize) * 3);
+    let mut has_alpha = false;
+    for px in rgba.pixels() {
+        rgb_bytes.extend_from_slice(&[px[0], px[1], px[2]]);
+        if px[3] < 255 {
+            has_alpha = true;
+        }
+    }
+    let alpha_bytes = has_alpha.then(|| rgba.pixels().map(|px| px[3]).collect());
+    let placed_rect = match img.fit {
+        FillImageFit::Stretch => img.rect,
+        FillImageFit::Contain => {
+            let scale = (img.rect.width / pixel_width as f32)
+                .min(img.rect.height / pixel_height as f32);
+            let width = pixel_width as f32 * scale;
+            let height = pixel_height as f32 * scale;
+            FillRect {
+                x: img.rect.x + (img.rect.width - width) * 0.5,
+                y: img.rect.y + (img.rect.height - height) * 0.5,
+                width,
+                height,
+            }
+        }
+    };
+    Ok(PreparedImage {
+        report: FilledImageReport {
+            id: img.id.clone(),
+            page_number: img.page_number,
+            rect: img.rect,
+            placed_rect,
+            pixel_width,
+            pixel_height,
+        },
+        rgb_bytes,
+        alpha_bytes,
+    })
+}
+
+fn embed_prepared_image(
+    doc: &mut Document,
+    resources: &mut Dictionary,
+    content: &mut Vec<u8>,
+    page_height: f32,
+    img: &PreparedImage,
+    index: usize,
+) -> Result<(), FillError> {
+    let mut image_dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => img.report.pixel_width as i64,
+        "Height" => img.report.pixel_height as i64,
+        "ColorSpace" => "DeviceRGB",
+        "BitsPerComponent" => 8,
+    };
+    if let Some(alpha) = &img.alpha_bytes {
+        let mut smask_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => img.report.pixel_width as i64,
+                "Height" => img.report.pixel_height as i64,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            alpha.clone(),
+        );
+        let _ = smask_stream.compress();
+        let smask_id = doc.add_object(smask_stream);
+        image_dict.set("SMask", smask_id);
+    }
+    let mut image_stream = Stream::new(image_dict, img.rgb_bytes.clone());
+    let _ = image_stream.compress();
+    let image_id = doc.add_object(image_stream);
+
+    let mut xobjects = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| resolve(doc, o).ok())
+        .and_then(|o| o.as_dict().ok().cloned())
+        .unwrap_or_default();
+    let mut name = format!("AksharImg{index}");
+    let mut suffix = 0usize;
+    while xobjects.has(name.as_bytes()) {
+        suffix += 1;
+        name = format!("AksharImg{index}_{suffix}");
+    }
+    xobjects.set(name.as_bytes(), image_id);
+    resources.set("XObject", xobjects);
+
+    let placed = img.report.placed_rect;
+    let pdf_y = page_height - (placed.y + placed.height);
+    let op = format!(
+        "\nq\n{} 0 0 {} {} {} cm\n/{} Do\nQ\n",
+        placed.width, placed.height, placed.x, pdf_y, name
+    );
+    content.extend_from_slice(op.as_bytes());
+    Ok(())
+}
+
+/// Fill an existing PDF using Unicode text and optional raster images, preserving all original page content.
 ///
 /// Uses bundled Unicode fonts for new answers, independently of legacy subset
 /// fonts on the original page. Lines must fit their rectangles; this operation
@@ -394,6 +727,7 @@ pub fn fill_pdf(
     let pages = page_geometries(&doc)?;
     let mut ids = HashSet::new();
     let mut skipped = Vec::new();
+    let mut has_fields = false;
     for field in &request.fields {
         if field.id.trim().is_empty() || !ids.insert(field.id.as_str()) {
             return Err(FillError::InvalidRequest(
@@ -404,28 +738,8 @@ pub fn fill_pdf(
             skipped.push(field.id.clone());
             continue;
         }
-        let page = field
-            .page_number
-            .checked_sub(1)
-            .and_then(|index| pages.get(index))
-            .ok_or_else(|| {
-                FillError::field(field, "INVALID_PAGE", "page number is outside the document")
-            })?;
-        let r = field.rect;
-        if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
-            || r.x < 0.
-            || r.y < 0.
-            || r.width <= 0.
-            || r.height <= 0.
-            || r.x + r.width > page.width + 0.01
-            || r.y + r.height > page.height + 0.01
-        {
-            return Err(FillError::field(
-                field,
-                "INVALID_RECT",
-                "rectangle must lie entirely within the visible page",
-            ));
-        }
+        has_fields = true;
+        let page = validate_page_and_rect(&pages, &field.id, field.page_number, field.rect)?;
         if !field.font_size_pt.is_finite() || !(4.0..=144.0).contains(&field.font_size_pt) {
             return Err(FillError::field(
                 field,
@@ -434,63 +748,109 @@ pub fn fill_pdf(
             ));
         }
         parse_color(field)?;
-        check_widget_overlap(&doc, page, field)?;
+        check_widget_overlap(&doc, page, &field.id, field.rect)?;
     }
-    if skipped.len() == request.fields.len() {
+    let mut prepared_images = Vec::new();
+    for img in &request.images {
+        if img.id.trim().is_empty() || !ids.insert(img.id.as_str()) {
+            return Err(FillError::InvalidRequest(
+                "field and image IDs must be nonempty and unique".to_owned(),
+            ));
+        }
+        if img.data.is_empty() {
+            skipped.push(img.id.clone());
+            continue;
+        }
+        let page = validate_page_and_rect(&pages, &img.id, img.page_number, img.rect)?;
+        check_widget_overlap(&doc, page, &img.id, img.rect)?;
+        prepared_images.push(prepare_image(img)?);
+    }
+    if !has_fields && prepared_images.is_empty() {
         return Ok(FilledPdf {
             pdf_bytes: source.to_vec(),
             report: FillReport {
                 page_count: pages.len(),
                 encoding: request.encoding,
                 filled_fields: Vec::new(),
+                filled_images: Vec::new(),
                 skipped_field_ids: skipped,
             },
         });
     }
-    let dimensions: Vec<_> = pages.iter().map(|p| (p.width, p.height)).collect();
-    let encoded_fields: std::borrow::Cow<'_, [FillField]> = match request.encoding {
-        FillExportEncoding::Unicode => std::borrow::Cow::Borrowed(&request.fields),
-        FillExportEncoding::PreetiLegacy => std::borrow::Cow::Owned(
-            request
-                .fields
-                .iter()
-                .map(|f| {
-                    let mut cloned = f.clone();
-                    if !cloned.text.is_empty() && akshar_transcode::contains_devanagari(&cloned.text)
-                    {
-                        cloned.text = akshar_transcode::unicode_to_preeti(&cloned.text);
-                    }
-                    cloned
-                })
-                .collect(),
-        ),
+    let (overlay_doc, overlay_pages, filled_fields) = if has_fields {
+        let dimensions: Vec<_> = pages.iter().map(|p| (p.width, p.height)).collect();
+        let encoded_fields: std::borrow::Cow<'_, [FillField]> = match request.encoding {
+            FillExportEncoding::Unicode => std::borrow::Cow::Borrowed(&request.fields),
+            FillExportEncoding::PreetiLegacy => std::borrow::Cow::Owned(
+                request
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let mut cloned = f.clone();
+                        if !cloned.text.is_empty()
+                            && akshar_transcode::contains_devanagari(&cloned.text)
+                        {
+                            cloned.text = akshar_transcode::unicode_to_preeti(&cloned.text);
+                        }
+                        cloned
+                    })
+                    .collect(),
+            ),
+        };
+        let (overlay_bytes, filled_fields) =
+            render_fill_overlay(&dimensions, &encoded_fields, fonts)?;
+        let mut overlay = Document::load_mem(&overlay_bytes).map_err(pdf_error)?;
+        overlay.renumber_objects_with(doc.max_id + 1);
+        let overlay_pages: Vec<_> = overlay.get_pages().values().copied().collect();
+        if overlay_pages.len() != pages.len() {
+            return Err(FillError::Render(
+                "overlay page count changed unexpectedly".to_owned(),
+            ));
+        }
+        doc.max_id = doc.max_id.max(overlay.max_id);
+        doc.objects.extend(overlay.objects.clone());
+        (Some(overlay), overlay_pages, filled_fields)
+    } else {
+        (None, Vec::new(), Vec::new())
     };
-    let (overlay_bytes, filled_fields) =
-        render_fill_overlay(&dimensions, &encoded_fields, fonts)?;
-    let mut overlay = Document::load_mem(&overlay_bytes).map_err(pdf_error)?;
-    overlay.renumber_objects_with(doc.max_id + 1);
-    let overlay_pages: Vec<_> = overlay.get_pages().values().copied().collect();
-    if overlay_pages.len() != pages.len() {
-        return Err(FillError::Render(
-            "overlay page count changed unexpectedly".to_owned(),
-        ));
-    }
-    doc.max_id = doc.max_id.max(overlay.max_id);
-    doc.objects.extend(overlay.objects.clone());
     for (index, page) in pages.iter().enumerate() {
-        if !filled_fields.iter().any(|f| f.page_number == index + 1) {
+        let page_num = index + 1;
+        let page_has_fields = filled_fields.iter().any(|f| f.page_number == page_num);
+        let page_images: Vec<(usize, &PreparedImage)> = prepared_images
+            .iter()
+            .enumerate()
+            .filter(|(_, img)| img.report.page_number == page_num)
+            .collect();
+        if !page_has_fields && page_images.is_empty() {
             continue;
         }
-        let overlay_id = overlay_pages[index];
-        let resources = inherited(&overlay, overlay_id, b"Resources")?
-            .cloned()
-            .unwrap_or_else(|| Object::Dictionary(Dictionary::new()));
-        let content = overlay.get_page_content(overlay_id).map_err(pdf_error)?;
+        let (mut form_resources, mut content) = if page_has_fields
+            && let Some(overlay) = overlay_doc.as_ref()
+        {
+            let overlay_id = overlay_pages[index];
+            let res = inherited(overlay, overlay_id, b"Resources")?
+                .and_then(|o| o.as_dict().ok().cloned())
+                .unwrap_or_default();
+            let bytes = overlay.get_page_content(overlay_id).map_err(pdf_error)?;
+            (res, bytes)
+        } else {
+            (Dictionary::new(), Vec::new())
+        };
+        for (img_idx, img) in page_images {
+            embed_prepared_image(
+                &mut doc,
+                &mut form_resources,
+                &mut content,
+                page.height,
+                img,
+                img_idx,
+            )?;
+        }
         let form_id = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
                 "BBox" => vec![0.into(), 0.into(), page.width.into(), page.height.into()],
-                "Resources" => resources,
+                "Resources" => Object::Dictionary(form_resources),
             },
             content,
         ));
@@ -560,6 +920,7 @@ pub fn fill_pdf(
         target.set("Resources", resources);
         target.set("Contents", contents);
     }
+    let filled_images = prepared_images.into_iter().map(|i| i.report).collect();
     let mut pdf_bytes = Vec::new();
     doc.save_to(&mut pdf_bytes).map_err(pdf_error)?;
     Ok(FilledPdf {
@@ -568,6 +929,7 @@ pub fn fill_pdf(
             page_count: pages.len(),
             encoding: request.encoding,
             filled_fields,
+            filled_images,
             skipped_field_ids: skipped,
         },
     })

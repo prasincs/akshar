@@ -11,8 +11,8 @@ use crate::issue_report::{
 use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
-    EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, PdfFormPage, fill_pdf,
-    inspect_form_fields, render_page_png,
+    EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, FillTextAlign, PdfFormPage,
+    fill_pdf, inspect_form_fields, render_page_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -106,6 +106,7 @@ fn editor_fields_to_schema(
                 required: f.required,
                 font_size_pt: f.answer.font_size_pt,
                 color: f.answer.color.clone(),
+                align: f.answer.align,
             })
             .collect(),
     }
@@ -146,6 +147,7 @@ fn schema_to_editor_fields(schema: FormSchema, pages: &[PdfFormPage]) -> Vec<Edi
                     text: String::new(),
                     font_size_pt: sf.font_size_pt.clamp(4.0, 144.0),
                     color: sanitize_hex_color(&sf.color),
+                    align: sf.align,
                 },
                 label: sf.label,
                 suggested: false,
@@ -452,6 +454,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                         text: String::new(),
                                         font_size_pt: suggested_font_size(&field.rect),
                                         color: "#0033CC".into(),
+                                        align: Default::default(),
                                     },
                                     label: field.label,
                                     suggested: true,
@@ -499,6 +502,7 @@ pub fn PdfFillPage() -> impl IntoView {
                         text: String::new(),
                         font_size_pt: configured,
                         color: "#0033CC".into(),
+                        align: Default::default(),
                     },
                     label: format!("Text {number}"),
                     suggested: false,
@@ -843,6 +847,7 @@ pub fn PdfFillPage() -> impl IntoView {
                 text: f.answer.text,
                 font_size_pt: f.answer.font_size_pt,
                 color: f.answer.color,
+                align: f.answer.align,
                 label: f.label,
                 suggested: f.suggested,
                 field_type: f.field_type,
@@ -1037,6 +1042,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                     text: f.text,
                                     font_size_pt: f.font_size_pt,
                                     color: sanitize_hex_color(&f.color),
+                                    align: f.align,
                                 },
                                 label: f.label,
                                 suggested: f.suggested,
@@ -1116,6 +1122,7 @@ pub fn PdfFillPage() -> impl IntoView {
                             "text": f.answer.text,
                             "font_size_pt": f.answer.font_size_pt,
                             "color": f.answer.color,
+                            "align": f.answer.align.as_str(),
                             "rect": {
                                 "x": f.answer.rect.x,
                                 "y": f.answer.rect.y,
@@ -1231,6 +1238,11 @@ pub fn PdfFillPage() -> impl IntoView {
                         {
                             field.answer.color = c.to_ascii_uppercase();
                         }
+                    }
+                    if let Some(align_str) = item.get("align").and_then(|v| v.as_str())
+                        && let Some(align) = FillTextAlign::from_label(align_str)
+                    {
+                        field.answer.align = align;
                     }
                     if let Some(rect_obj) = item.get("rect").and_then(|v| v.as_object()) {
                         let mut r = field.answer.rect;
@@ -1372,6 +1384,7 @@ pub fn PdfFillPage() -> impl IntoView {
                         text: text.clone(),
                         font_size_pt,
                         color: color.clone(),
+                        align: Default::default(),
                     },
                     label: label.clone(),
                     suggested: false,
@@ -1612,13 +1625,55 @@ pub fn PdfFillPage() -> impl IntoView {
             <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
             <Show when=move || !pages.get().is_empty()>
                 <div class="pdf-fill-toolbar">
-                    <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                        placement.set(SelectionDrag::Idle);
-                        adding.set(!adding.get_untracked());
-                        if adding.get_untracked() && let Some(page)=page_ref.get() { let _=page.focus(); }
-                    } data-testid="pdf-fill-add">
-                        {move || if adding.get() { "Cancel placement" } else { "Add text" }}
-                    </button>
+                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
+                    placement.set(SelectionDrag::Idle);
+                    adding.set(!adding.get_untracked());
+                    if adding.get_untracked() && let Some(page)=page_ref.get() { let _=page.focus(); }
+                } data-testid="pdf-fill-add">
+                    {move || if adding.get() { "Cancel placement" } else { "Add text" }}
+                </button>
+                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
+                    let page = pages.with_untracked(|all| {
+                        all.iter()
+                            .find(|p| p.page_number == current_page.get_untracked())
+                            .cloned()
+                    });
+                    if let Some(page) = page {
+                        let number = next_id.get_value();
+                        next_id.set_value(number + 1);
+                        let id = format!("manual-{number}");
+                        let rect = clamp_rect(
+                            FillRect {
+                                x: (page.width_pt * 0.5 - 7.0).max(0.0),
+                                y: (page.height_pt * 0.5 - 7.0).max(0.0),
+                                width: 14.0,
+                                height: 14.0,
+                            },
+                            &page,
+                        );
+                        fields.update(|all| {
+                            all.push(EditorField {
+                                answer: FillField {
+                                    id: id.clone(),
+                                    page_number: page.page_number,
+                                    rect,
+                                    text: "✓".into(),
+                                    font_size_pt: 12.0,
+                                    color: "#0033CC".into(),
+                                    align: FillTextAlign::Center,
+                                },
+                                label: format!("Checkbox {number}"),
+                                suggested: false,
+                                field_type: FormFieldType::Checkbox,
+                                max_length: None,
+                                required: false,
+                            });
+                        });
+                        selected.set(Some(id));
+                    }
+                } data-testid="pdf-fill-add-checkbox">
+                    "Add checkbox"
+                </button>
                     <button class="btn" disabled=move || busy.get() on:click=move |_| {
                         if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
                     } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
@@ -1906,8 +1961,8 @@ fn FieldOverlay(
         <div class="pdf-fill-field" class:selected=move || selected.get() == Some(id.get_value())
             style=move || field().and_then(|f| pages.with(|p| p.iter().find(|p| p.page_number == f.answer.page_number).cloned()).map(|p| {
                 let r=f.answer.rect;
-                format!("left:{}%;top:{}%;width:{}%;height:{}%;--answer-color:{};--answer-size:{}cqw;pointer-events:{};",
-                    r.x/p.width_pt*100.0,r.y/p.height_pt*100.0,r.width/p.width_pt*100.0,r.height/p.height_pt*100.0,f.answer.color,f.answer.font_size_pt/p.width_pt*100.0,if placing.get() { "none" } else { "auto" })
+                format!("left:{}%;top:{}%;width:{}%;height:{}%;--answer-color:{};--answer-align:{};--answer-size:{}cqw;pointer-events:{};",
+                    r.x/p.width_pt*100.0,r.y/p.height_pt*100.0,r.width/p.width_pt*100.0,r.height/p.height_pt*100.0,f.answer.color,f.answer.align.as_str(),f.answer.font_size_pt/p.width_pt*100.0,if placing.get() { "none" } else { "auto" })
             })).unwrap_or_default()>
             <textarea data-testid="pdf-fill-answer" node_ref=input_ref spellcheck="false" wrap="off"
                 aria-label=move || field().map(|f| f.label).unwrap_or_else(|| "Answer".into())
@@ -1954,6 +2009,12 @@ fn FieldInspector(
             };
             if property == "color" {
                 field.answer.color = value;
+                return;
+            }
+            if property == "align" {
+                if let Some(a) = FillTextAlign::from_label(&value) {
+                    field.answer.align = a;
+                }
                 return;
             }
             if property == "text" {
@@ -2039,7 +2100,21 @@ fn FieldInspector(
                         on:change=move |ev| edit.run(("color",api::event_target_value(&ev)))>
                         <option value="#0033CC">"Blue"</option><option value="#000000">"Black"</option>
                     </select></label>
+                    <label>"Align"<select class="select" data-testid="pdf-fill-align"
+                        prop:value=move || field().map(|f| f.answer.align.as_str()).unwrap_or("left")
+                        on:change=move |ev| edit.run(("align", api::event_target_value(&ev)))>
+                        <option value="left">"Left"</option>
+                        <option value="center">"Center"</option>
+                        <option value="right">"Right"</option>
+                    </select></label>
                 </div>
+                <Show when=move || field().is_some_and(|f| f.field_type == FormFieldType::Checkbox)>
+                    <div class="pdf-fill-check-row" role="group" aria-label="Checkbox mark">
+                        <button type="button" class="btn btn-sm" data-testid="pdf-fill-mark-check" on:click=move |_| edit.run(("text", "✓".into()))>"✓"</button>
+                        <button type="button" class="btn btn-sm" data-testid="pdf-fill-mark-cross" on:click=move |_| edit.run(("text", "×".into()))>"×"</button>
+                        <button type="button" class="btn btn-sm" data-testid="pdf-fill-mark-clear" on:click=move |_| edit.run(("text", "".into()))>"Blank"</button>
+                    </div>
+                </Show>
                 <details><summary>"Position and size"</summary><p>"Measured in points from the top-left of the page."</p>
                     <div class="pdf-fill-size-controls">
                         <For each=|| [("x","Left"),("y","Top"),("width","Width"),("height","Height")]

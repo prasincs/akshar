@@ -150,6 +150,7 @@ dependencies = [
  "akshar-transcode",
  "akshar-types",
  "anyhow",
+ "base64 0.22.1",
  "hayro",
  "hex",
  "image",

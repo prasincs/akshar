@@ -95,6 +95,7 @@ fn main() -> Result<()> {
             text: text.into(),
             font_size_pt,
             color: "#0033CC".into(),
+            align: Default::default(),
         });
     }
     let request = FillRequest {

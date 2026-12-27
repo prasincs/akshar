@@ -33,7 +33,10 @@
 .pdf-fill-page > img { width: 100%; height: 100%; display: block; pointer-events: none; user-select: none; }
 .pdf-fill-field { position: absolute; z-index: 1; }
 .pdf-fill-field.selected { z-index: 2; }
-.pdf-fill-field textarea { box-sizing: border-box; display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 1px dashed #7b99cf; border-radius: 1px; outline: none; background: #edf4ff66; resize: none; overflow: hidden; white-space: pre; color: var(--answer-color); font: var(--answer-size)/1.5 var(--font-dev); }
+.pdf-fill-field textarea { box-sizing: border-box; display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 1px dashed #7b99cf; border-radius: 1px; outline: none; background: #edf4ff66; resize: none; overflow: hidden; white-space: pre; color: var(--answer-color); text-align: var(--answer-align, left); font: var(--answer-size)/1.5 var(--font-dev); }
+.pdf-fill-field-img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; border: 1px dashed #7b99cf; background: #edf4ff33; }
+.pdf-fill-field-placeholder { display: grid; place-items: center; width: 100%; height: 100%; font-size: .7rem; color: #5f6f8d; border: 1px dashed #7b99cf; background: #edf4ff55; box-sizing: border-box; text-align: center; }
+.pdf-fill-check-row { display: flex; gap: .35rem; margin-bottom: .5rem; }
 .pdf-fill-field textarea::placeholder { color: #5f6f8d; opacity: .8; }
 .pdf-fill-field.selected textarea, .pdf-fill-field textarea:focus { border: 1px solid #2457bf; outline: 2px solid #2457bf44; background: #f8fbff80; }
 .pdf-fill-move, .pdf-fill-resize { position: absolute; display: grid; place-items: center; width: 23px; height: 23px; padding: 0; border: 1px solid white; border-radius: 4px; background: #2457bf; color: white; line-height: 1; font-size: 16px; touch-action: none; user-select: none; }

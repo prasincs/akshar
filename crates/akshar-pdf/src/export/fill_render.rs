@@ -1,7 +1,86 @@
 //! Exact-position Unicode answer rendering for the source-preserving fill API.
 
 use super::*;
-use crate::fill::{FillError, FillField, FilledFieldReport, parse_color};
+use crate::fill::{FillError, FillField, FillTextAlign, FilledFieldReport, parse_color};
+
+#[derive(Clone, Copy)]
+enum VectorMark {
+    Check,
+    Cross,
+}
+
+fn classify_vector_mark(text: &str) -> Option<VectorMark> {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match ch {
+        '\u{2713}' | '\u{2714}' | '\u{2611}' => Some(VectorMark::Check),
+        '\u{00D7}' | '\u{2715}' | '\u{2716}' | '\u{2717}' | '\u{2718}' | '\u{2612}' => {
+            Some(VectorMark::Cross)
+        }
+        _ => None,
+    }
+}
+
+fn draw_vector_mark(
+    surface: &mut krilla::surface::Surface<'_>,
+    field: &FillField,
+    mark: VectorMark,
+) -> std::result::Result<(), FillError> {
+    let box_side = field
+        .font_size_pt
+        .min(field.rect.width)
+        .min(field.rect.height)
+        * 0.76;
+    if box_side <= 0.0 {
+        return Err(FillError::field(
+            field,
+            "FIELD_OVERFLOW",
+            "field rectangle is too small to draw a mark",
+        ));
+    }
+    let extra_x = (field.rect.width - box_side).max(0.0);
+    let origin_x = field.rect.x
+        + match field.align {
+            FillTextAlign::Left => 0.0,
+            FillTextAlign::Center => extra_x * 0.5,
+            FillTextAlign::Right => extra_x,
+        };
+    let origin_y = field.rect.y + (field.rect.height - box_side).max(0.0) * 0.5;
+    let mut pb = PathBuilder::new();
+    match mark {
+        VectorMark::Check => {
+            pb.move_to(origin_x + box_side * 0.12, origin_y + box_side * 0.54);
+            pb.line_to(origin_x + box_side * 0.40, origin_y + box_side * 0.82);
+            pb.line_to(origin_x + box_side * 0.88, origin_y + box_side * 0.20);
+        }
+        VectorMark::Cross => {
+            pb.move_to(origin_x + box_side * 0.18, origin_y + box_side * 0.18);
+            pb.line_to(origin_x + box_side * 0.82, origin_y + box_side * 0.82);
+            pb.move_to(origin_x + box_side * 0.82, origin_y + box_side * 0.18);
+            pb.line_to(origin_x + box_side * 0.18, origin_y + box_side * 0.82);
+        }
+    }
+    let path = pb
+        .finish()
+        .ok_or_else(|| FillError::Render("failed to construct vector mark path".to_owned()))?;
+    let [r, g, b] = parse_color(field)?;
+    surface.set_fill(None);
+    surface.set_stroke(Some(Stroke {
+        paint: rgb::Color::new(r, g, b).into(),
+        width: (box_side * 0.16).clamp(0.85, 3.0),
+        line_cap: krilla::paint::LineCap::Round,
+        line_join: krilla::paint::LineJoin::Round,
+        ..Default::default()
+    }));
+    surface.draw_path(&path);
+    // Reset stroke immediately so subsequent text never inherits stroke state.
+    surface.set_stroke(None);
+    Ok(())
+}
 
 struct PreparedLine {
     measured: MeasuredLine,
@@ -93,6 +172,18 @@ pub(crate) fn render_fill_overlay(
             .filter(|f| f.page_number == index + 1 && !f.text.is_empty())
         {
             let size = field.font_size_pt;
+            if let Some(mark) = classify_vector_mark(&field.text) {
+                draw_vector_mark(&mut surface, field, mark)?;
+                reports.push(FilledFieldReport {
+                    id: field.id.clone(),
+                    page_number: field.page_number,
+                    rect: field.rect,
+                    font_size_pt: size,
+                    color: field.color.to_ascii_uppercase(),
+                    align: field.align,
+                });
+                continue;
+            }
             let normalized = field.text.replace("\r\n", "\n").replace('\r', "\n");
             let lines = normalized
                 .split('\n')
@@ -193,8 +284,14 @@ pub(crate) fn render_fill_overlay(
                         ),
                     ));
                 }
+                let extra_x = (field.rect.width - line.width).max(0.0);
+                let align_offset = match field.align {
+                    FillTextAlign::Left => 0.0,
+                    FillTextAlign::Center => extra_x * 0.5,
+                    FillTextAlign::Right => extra_x,
+                };
                 let command = DrawCommand {
-                    x: field.rect.x + line.left_inset,
+                    x: field.rect.x + line.left_inset + align_offset,
                     y: field.rect.y + baseline_ascent + line_index as f32 * line_height,
                     size,
                     italic: false,
@@ -210,6 +307,7 @@ pub(crate) fn render_fill_overlay(
                 rect: field.rect,
                 font_size_pt: size,
                 color: field.color.to_ascii_uppercase(),
+                align: field.align,
             });
         }
         surface.finish();
