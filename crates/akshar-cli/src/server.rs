@@ -1631,32 +1631,8 @@ async fn serve_spa_asset(uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if !path.is_empty()
-        && let Some(asset) = WebAssets::get(path)
-    {
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let cache = if path == "index.html" {
-            "no-store, no-cache, must-revalidate"
-        } else {
-            "public, max-age=31536000, immutable"
-        };
-        return (
-            [
-                (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                (header::CACHE_CONTROL, cache.to_string()),
-            ],
-            asset.data.into_owned(),
-        )
-            .into_response();
-    }
-
-    // Never serve index.html for missing static assets (.js/.wasm/.css) from a stale tab
-    if path.ends_with(".js") || path.ends_with(".wasm") || path.ends_with(".css") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    match WebAssets::get("index.html") {
-        Some(index) => (
+    let html_response = |data: Vec<u8>| {
+        let mut resp = (
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
                 (
@@ -1664,9 +1640,57 @@ async fn serve_spa_asset(uri: Uri) -> Response {
                     "no-store, no-cache, must-revalidate".to_string(),
                 ),
             ],
-            index.data.into_owned(),
+            data,
         )
-            .into_response(),
+            .into_response();
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("SAMEORIGIN"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            header::HeaderValue::from_static("no-referrer"),
+        );
+        resp
+    };
+
+    let lower_path = path.to_ascii_lowercase();
+    if !path.is_empty()
+        && let Some(asset) = WebAssets::get(path)
+    {
+        if lower_path.ends_with(".html") {
+            return html_response(asset.data.into_owned());
+        }
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        return (
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (
+                    header::CACHE_CONTROL,
+                    "public, max-age=31536000, immutable".to_string(),
+                ),
+            ],
+            asset.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    // Never serve index.html for missing static assets (.js/.wasm/.css/.html)
+    if lower_path.ends_with(".js")
+        || lower_path.ends_with(".wasm")
+        || lower_path.ends_with(".css")
+        || lower_path.ends_with(".html")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    match WebAssets::get("index.html") {
+        Some(index) => html_response(index.data.into_owned()),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Frontend Wasm bundle not built yet. Run `cargo xtask build-release`.",

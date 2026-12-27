@@ -105,6 +105,7 @@ jobs:
             mkdir -p target/static-dist
             if gh run download "$RUN_ID" --name "$ARTIFACT_NAME" --dir target/static-dist 2>/dev/null \
               && [ -f target/static-dist/index.html ] \
+              && [ -f target/static-dist/verify.html ] \
               && [ -f target/static-dist/build-sha.txt ] \
               && [ "$(cat target/static-dist/build-sha.txt)" = "$EXPECTED_CHECKOUT_SHA" ]; then
               echo "reused=true" >> "$GITHUB_OUTPUT"

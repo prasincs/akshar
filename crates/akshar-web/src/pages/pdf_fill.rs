@@ -2,8 +2,8 @@
 
 use crate::api;
 use crate::form_schema::{
-    FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField, decode_schema_hash_fragment,
-    encode_schema_hash_fragment,
+    self, FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField,
+    decode_schema_hash_fragment, encode_schema_hash_fragment,
 };
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
@@ -12,8 +12,9 @@ use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
-    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink, build_zkp_verification_url,
-    fill_pdf, inspect_form_fields, parse_zkp_verification_hash, render_page_png,
+    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink,
+    build_zkp_verification_url_with_schema, fill_pdf, inspect_form_fields,
+    parse_zkp_verification_hash, render_page_png,
     render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
@@ -1077,6 +1078,15 @@ pub fn PdfFillPage() -> impl IntoView {
         }
     });
 
+    // Keep scanned QR banner in sync across live #hash edits/navigation.
+    let hashchange_listener = window_event_listener(leptos::ev::hashchange, move |_| {
+        let hash = web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .unwrap_or_default();
+        scanned_zkp.set(parse_zkp_verification_hash(&hash));
+    });
+    on_cleanup(move || hashchange_listener.remove());
+
     // Reactively resume a saved draft whenever router query `?saved=<id>` changes.
     // Clears previous unsaved editor state BEFORE enabling save so private unsaved
     // PDFs can never be persisted during navigation.
@@ -1137,10 +1147,16 @@ pub fn PdfFillPage() -> impl IntoView {
                     if let Ok(url) = blob_url(&png, "image/png") {
                         replace_preview_url(preview_url, url);
                     }
-                    let pdf_sha = if record.meta.pdf_sha256.is_empty() {
-                        saved_forms::form_id_from_bytes(&bytes)
+                    let pdf_sha = if record.meta.pdf_sha256.len() == 64
+                        && record
+                            .meta
+                            .pdf_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit())
+                    {
+                        record.meta.pdf_sha256.to_ascii_lowercase()
                     } else {
-                        record.meta.pdf_sha256.clone()
+                        saved_forms::form_id_from_bytes(&bytes)
                     };
                     pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
                     source.set_value(Some(Arc::new(bytes)));
@@ -1770,13 +1786,27 @@ pub fn PdfFillPage() -> impl IntoView {
             <Show when=move || scanned_zkp.get().is_some()>
                 {move || scanned_zkp.get().map(|zkp| {
                     let is_in_lieu = zkp.mode == QrStampMode::InLieuOfFingerprint;
+                    let is_schema = zkp.mode == QrStampMode::SchemaAttestation;
                     let prefix = zkp.doc_sha_prefix.clone();
+                    let schema_part = zkp
+                        .schema_sha_prefix
+                        .as_deref()
+                        .map(|s| format!("&s={s}"))
+                        .unwrap_or_default();
+                    let verifier_href = format!(
+                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}",
+                        api::app_base_path(),
+                        zkp.mode.as_str(),
+                        zkp.issuer,
+                        zkp.doc_sha_prefix,
+                        zkp.short_nullifier
+                    );
                     let match_text = move || {
-                        if prefix.is_empty() {
-                            "No PDF hash attached (demo stamp). Open a PDF to bind one.".to_string()
+                        if prefix.len() < 16 {
+                            "Invalid or missing PDF hash prefix (minimum 16 hex chars required).".to_string()
                         } else if let Some(loaded) = form_id.get() {
                             if loaded.to_ascii_lowercase().starts_with(&prefix) {
-                                format!("✓ Loaded PDF matches stamp hash ({prefix}…)")
+                                format!("✓ File SHA-256 prefix matches ({prefix}… · file match only — issuer NOT verified)")
                             } else {
                                 format!("⚠ Loaded PDF does NOT match stamp hash ({prefix}…)")
                             }
@@ -1784,6 +1814,44 @@ pub fn PdfFillPage() -> impl IntoView {
                             format!("Stamp bound to PDF SHA-256: {prefix}… — drop that PDF below to verify.")
                         }
                     };
+                    let expected_schema = zkp.schema_sha_prefix.clone();
+                    let schema_match_text = Memo::new(move |_| {
+                        let expected = expected_schema.as_deref()?;
+                        let Some(loaded_sha) = form_id.get() else {
+                            return Some(format!("Schema SHA-256: {expected}… — open the PDF to compare current fields."));
+                        };
+                        let cur_schema = form_schema::FormSchema {
+                            schema_version: form_schema::FORM_SCHEMA_VERSION,
+                            pdf_sha256: loaded_sha,
+                            title: String::new(),
+                            page_count: pages.with(|p| p.len()),
+                            fields: fields.with(|all| {
+                                all.iter()
+                                    .map(|f| form_schema::FormSchemaField {
+                                        id: f.answer.id.clone(),
+                                        page_number: f.answer.page_number,
+                                        label: f.label.clone(),
+                                        rect: f.answer.rect,
+                                        field_type: f.field_type,
+                                        max_length: f.max_length,
+                                        required: f.required,
+                                        font_size_pt: f.answer.font_size_pt,
+                                        color: f.answer.color.clone(),
+                                        align: f.answer.align,
+                                    })
+                                    .collect()
+                            }),
+                        };
+                        let actual = cur_schema.canonical_sha256_hex();
+                        if actual.starts_with(expected) {
+                            Some(format!("✓ Form schema + field items match ({expected}…)"))
+                        } else {
+                            Some(format!(
+                                "⚠ Schema mismatch: current fields hash to {}… (expected {expected}…)",
+                                &actual[..expected.len().min(actual.len())]
+                            ))
+                        }
+                    });
                     view! {
                         <div
                             class=if is_in_lieu { "pdf-fill-warning" } else { "pdf-fill-notice" }
@@ -1793,14 +1861,27 @@ pub fn PdfFillPage() -> impl IntoView {
                             <strong>
                                 {if is_in_lieu {
                                     "Scanned QR Stamp · DEMO in lieu of wet print (NOT AUDITED)"
+                                } else if is_schema {
+                                    "Scanned QR Stamp · Form schema + field items attestation"
                                 } else {
                                     "Scanned QR Stamp · 2FA secondary factor (+ wet print required)"
                                 }}
                             </strong>
                             <div>
-                                {format!("Issuer: {} · Ref: {}", zkp.issuer, zkp.short_nullifier)}
+                                {format!(
+                                    "Self-asserted label (UNVERIFIED): {} · Ref: {}",
+                                    zkp.issuer, zkp.short_nullifier
+                                )}
                             </div>
                             <div>{match_text}</div>
+                            <Show when=move || schema_match_text.get().is_some()>
+                                <div>{move || schema_match_text.get().unwrap_or_default()}</div>
+                            </Show>
+                            <div>
+                                <a rel="external" href=verifier_href>
+                                    "Open lightweight verifier →"
+                                </a>
+                            </div>
                         </div>
                     }
                 })}
@@ -2090,7 +2171,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                 } />
                         </div>
                         <Show when=move || fields.with(|f| f.is_empty())><p>"No fields found. Use Add text to place one anywhere on the page."</p></Show>
-                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing form_id=form_id />
+                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing form_id=form_id exported_urls=exported_urls />
                         <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
                     </aside>
                 </div>
@@ -2359,6 +2440,7 @@ fn FieldInspector(
     selected: RwSignal<Option<String>>,
     previewing: RwSignal<bool>,
     form_id: RwSignal<Option<String>>,
+    exported_urls: StoredValue<Vec<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2465,7 +2547,7 @@ fn FieldInspector(
                             on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
                     }
                 >
-                    <ImageFieldControls fields=fields selected=selected form_id=form_id />
+                    <ImageFieldControls fields=fields pages=pages selected=selected form_id=form_id exported_urls=exported_urls />
                 </Show>
                 <div class="pdf-fill-size-controls">
                     <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
@@ -2514,8 +2596,10 @@ fn FieldInspector(
 #[component]
 fn ImageFieldControls(
     fields: RwSignal<Vec<EditorField>>,
+    pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
     form_id: RwSignal<Option<String>>,
+    exported_urls: StoredValue<Vec<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2539,14 +2623,19 @@ fn ImageFieldControls(
             let _ = web_sys::Url::revoke_object_url(&url);
             return;
         };
+        let mut applied = false;
         fields.update(|all| {
             if let Some(f) = all.iter_mut().find(|f| f.answer.id == id) {
-                if let Some(old) = f.image_preview_url.replace(url) {
+                applied = true;
+                if let Some(old) = f.image_preview_url.replace(url.clone()) {
                     let _ = web_sys::Url::revoke_object_url(&old);
                 }
                 f.image_data = Some(Arc::new(bytes));
             }
         });
+        if !applied {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
     };
 
     let clear_image = move |_| {
@@ -2637,16 +2726,50 @@ fn ImageFieldControls(
         }
     };
 
-    let generate_qr = move |_| {
+    let render_current_qr_bytes = move || -> Result<Vec<u8>, String> {
         let mode = qr_mode.get_untracked();
         let issuer = qr_issuer.get_untracked();
         let doc_sha = form_id.get_untracked().unwrap_or_default();
-        let base_url = web_sys::window()
-            .and_then(|w| w.location().href().ok())
-            .unwrap_or_else(|| "https://nextdoorhacker.com/akshar/fill".to_string());
-        let payload_url =
-            build_zkp_verification_url(&base_url, mode, &issuer, &doc_sha, None);
-        match render_zkp_qr_stamp_png(&QrStampSpec {
+        if doc_sha.bytes().filter(|b| b.is_ascii_hexdigit()).count() < 16 {
+            return Err("Open a PDF before generating a QR stamp.".to_owned());
+        }
+        let schema_sha = if mode == QrStampMode::SchemaAttestation {
+            let schema = form_schema::FormSchema {
+                schema_version: form_schema::FORM_SCHEMA_VERSION,
+                pdf_sha256: doc_sha.clone(),
+                title: String::new(),
+                page_count: pages.with_untracked(|p| p.len()),
+                fields: fields.with_untracked(|all| {
+                    all.iter()
+                        .map(|f| form_schema::FormSchemaField {
+                            id: f.answer.id.clone(),
+                            page_number: f.answer.page_number,
+                            label: f.label.clone(),
+                            rect: f.answer.rect,
+                            field_type: f.field_type,
+                            max_length: f.max_length,
+                            required: f.required,
+                            font_size_pt: f.answer.font_size_pt,
+                            color: f.answer.color.clone(),
+                            align: f.answer.align,
+                        })
+                        .collect()
+                }),
+            };
+            Some(schema.canonical_sha256_hex())
+        } else {
+            None
+        };
+        let base_url = api::current_app_base_url();
+        let payload_url = build_zkp_verification_url_with_schema(
+            &base_url,
+            mode,
+            &issuer,
+            &doc_sha,
+            None,
+            schema_sha.as_deref(),
+        );
+        render_zkp_qr_stamp_png(&QrStampSpec {
             mode,
             issuer,
             doc_sha256: doc_sha,
@@ -2654,16 +2777,26 @@ fn ImageFieldControls(
             payload_url,
             center_logo: qr_logo.get_value(),
         })
-        .and_then(|bytes| {
-            let url = blob_url(&bytes, "image/png")?;
-            Ok((bytes, url))
-        }) {
-            Ok((bytes, url)) => {
-                img_error.set(None);
-                set_image(bytes, url);
-            }
-            Err(msg) => img_error.set(Some(msg)),
+    };
+
+    let generate_qr = move |_| match render_current_qr_bytes().and_then(|bytes| {
+        let url = blob_url(&bytes, "image/png")?;
+        Ok((bytes, url))
+    }) {
+        Ok((bytes, url)) => {
+            img_error.set(None);
+            set_image(bytes, url);
         }
+        Err(msg) => img_error.set(Some(msg)),
+    };
+
+    let download_qr = move |_| match render_current_qr_bytes().and_then(|bytes| {
+        let dl_url = blob_url(&bytes, "image/png")?;
+        exported_urls.update_value(|urls| urls.push(dl_url.clone()));
+        download_pdf(&dl_url, "akshar-qr-stamp.png")
+    }) {
+        Ok(()) => img_error.set(None),
+        Err(msg) => img_error.set(Some(msg)),
     };
 
     view! {
@@ -2699,14 +2832,15 @@ fn ImageFieldControls(
                             prop:value=move || qr_mode.get().as_str()
                             on:change=move |ev| {
                                 let v = api::event_target_value(&ev);
-                                qr_mode.set(if v == "in_lieu" {
-                                    QrStampMode::InLieuOfFingerprint
-                                } else {
-                                    QrStampMode::SecondaryFactor
+                                qr_mode.set(match v.as_str() {
+                                    "in_lieu" => QrStampMode::InLieuOfFingerprint,
+                                    "schema_attest" => QrStampMode::SchemaAttestation,
+                                    _ => QrStampMode::SecondaryFactor,
                                 });
                             }
                         >
                             <option value="secondary_factor">"2FA + Wet Print (secondary factor)"</option>
+                            <option value="schema_attest">"Schema + Field Items Attestation (tamper-evident)"</option>
                             <option value="in_lieu">"Demo in lieu of wet print (not audited)"</option>
                         </select>
                     </label>
@@ -2726,6 +2860,10 @@ fn ImageFieldControls(
                                     return;
                                 };
                                 let name = file.name();
+                                if file.size() > (2 * 1024 * 1024) as f64 {
+                                    img_error.set(Some("Badge logo exceeds the 2 MB size limit.".to_owned()));
+                                    return;
+                                }
                                 spawn_local(async move {
                                     match JsFuture::from(file.array_buffer()).await {
                                         Ok(buf) => {
@@ -2749,14 +2887,24 @@ fn ImageFieldControls(
                             }>"Clear logo"</button>
                         </div>
                     </Show>
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-primary"
-                        data-testid="pdf-fill-qr-generate"
-                        on:click=generate_qr
-                    >
-                        "Generate QR stamp"
-                    </button>
+                    <div style="display:flex;flex-wrap:wrap;gap:.35rem;">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            data-testid="pdf-fill-qr-generate"
+                            on:click=generate_qr
+                        >
+                            "Generate QR stamp"
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            data-testid="pdf-fill-qr-download"
+                            on:click=download_qr
+                        >
+                            "Download QR PNG"
+                        </button>
+                    </div>
                 </div>
             </Show>
             <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>

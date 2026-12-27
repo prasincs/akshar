@@ -7,7 +7,7 @@
 //! **DEMO / POC — NOT AUDITED.** For Nepali government submissions requiring physical
 //! wet ink (**औंठाको छाप**), use [`QrStampMode::SecondaryFactor`] alongside a real print.
 
-use image::{ImageFormat, Rgba, RgbaImage, imageops};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage, imageops};
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -20,6 +20,8 @@ pub enum QrStampMode {
     SecondaryFactor,
     /// Used *in lieu of* a wet-ink fingerprint (demo only, `#B45309` amber frame).
     InLieuOfFingerprint,
+    /// Attests to both the PDF SHA-256 and the canonical [`crate::FormSchema`] + items SHA-256 (`#0F766E` teal frame).
+    SchemaAttestation,
 }
 
 impl QrStampMode {
@@ -27,6 +29,7 @@ impl QrStampMode {
         match self {
             Self::SecondaryFactor => "secondary_factor",
             Self::InLieuOfFingerprint => "in_lieu",
+            Self::SchemaAttestation => "schema_attest",
         }
     }
 
@@ -34,6 +37,7 @@ impl QrStampMode {
         match self {
             Self::SecondaryFactor => "2FA + WET PRINT",
             Self::InLieuOfFingerprint => "DEMO IN LIEU",
+            Self::SchemaAttestation => "SCHEMA ATTEST",
         }
     }
 
@@ -43,6 +47,8 @@ impl QrStampMode {
             Self::SecondaryFactor => Rgba([0x00, 0x33, 0xCC, 0xFF]),
             // Amber warning (#B45309)
             Self::InLieuOfFingerprint => Rgba([0xB4, 0x53, 0x09, 0xFF]),
+            // Teal (#0F766E)
+            Self::SchemaAttestation => Rgba([0x0F, 0x76, 0x6E, 0xFF]),
         }
     }
 }
@@ -77,59 +83,145 @@ pub struct ZkpQrLink {
     pub mode: QrStampMode,
     pub issuer: String,
     pub doc_sha_prefix: String,
+    pub schema_sha_prefix: Option<String>,
     pub short_nullifier: String,
 }
 
-/// Parse a `#zkp=v1&m=...&i=...&d=...&n=...` URL hash fragment scanned from a QR stamp.
+/// Parse a `#zkp=v1&m=...&i=...&d=...&n=...(&s=...)` URL hash fragment scanned from a QR stamp.
+///
+/// Validation is intentionally strict (no silent stripping, no percent-decoding, no duplicate keys):
+/// - Raw fragment length must be `<= 512` bytes.
+/// - First `&`-delimited token must be exact `"zkp=v1"`.
+/// - Every subsequent token must be `key=value` with non-empty `key`.
+/// - `m` must be strictly `"secondary_factor"`, `"in_lieu"`, or `"schema_attest"`.
+/// - `i` must be `1..=24` ASCII chars in `[A-Za-z0-9._-]`.
+/// - `d` must be `16..=64` ASCII hex chars (lowercase normalized).
+/// - `s` (required when `m=schema_attest`) must be `16..=64` ASCII hex chars.
+/// - `n` (optional, defaults to `"demo"` when omitted) must be `1..=16` ASCII alphanumeric chars.
 pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let trimmed = hash.strip_prefix('#').unwrap_or(hash);
-    if !trimmed.starts_with("zkp=v1") {
+    if trimmed.is_empty() || trimmed.len() > 512 {
         return None;
     }
-    let mut mode = QrStampMode::SecondaryFactor;
-    let mut issuer = "AKSHAR".to_owned();
-    let mut doc_sha_prefix = String::new();
-    let mut short_nullifier = String::new();
-    for pair in trimmed.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "m" => {
-                    mode = if v == "in_lieu" {
-                        QrStampMode::InLieuOfFingerprint
-                    } else {
-                        QrStampMode::SecondaryFactor
-                    };
+    let mut parts = trimmed.split('&');
+    if parts.next() != Some("zkp=v1") {
+        return None;
+    }
+    let mut mode = None;
+    let mut issuer = None;
+    let mut doc_sha_prefix = None;
+    let mut schema_sha_prefix = None;
+    let mut short_nullifier = None;
+    for pair in parts {
+        let (k, v) = pair.split_once('=')?;
+        if k.is_empty() {
+            return None;
+        }
+        match k {
+            "m" => {
+                if mode.is_some() {
+                    return None;
                 }
-                "i" => issuer = sanitize_issuer_label(v),
-                "d" => {
-                    doc_sha_prefix = v
-                        .chars()
-                        .filter(|c| c.is_ascii_hexdigit())
-                        .take(64)
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                }
-                "n" => {
-                    short_nullifier = v
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .take(16)
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                }
-                _ => {}
+                mode = match v {
+                    "secondary_factor" => Some(QrStampMode::SecondaryFactor),
+                    "in_lieu" => Some(QrStampMode::InLieuOfFingerprint),
+                    "schema_attest" => Some(QrStampMode::SchemaAttestation),
+                    _ => return None,
+                };
             }
+            "i" => {
+                if issuer.is_some()
+                    || v.is_empty()
+                    || v.len() > 24
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return None;
+                }
+                issuer = Some(v.to_owned());
+            }
+            "d" => {
+                if doc_sha_prefix.is_some()
+                    || !(16..=64).contains(&v.len())
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                doc_sha_prefix = Some(v.to_ascii_lowercase());
+            }
+            "s" => {
+                if schema_sha_prefix.is_some()
+                    || !(16..=64).contains(&v.len())
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                schema_sha_prefix = Some(v.to_ascii_lowercase());
+            }
+            "n" => {
+                if short_nullifier.is_some()
+                    || v.is_empty()
+                    || v.len() > 16
+                    || !v.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+                short_nullifier = Some(v.to_ascii_lowercase());
+            }
+            _ => {}
         }
     }
+    let resolved_mode = mode?;
+    if resolved_mode == QrStampMode::SchemaAttestation && schema_sha_prefix.is_none() {
+        return None;
+    }
     Some(ZkpQrLink {
-        mode,
-        issuer,
-        doc_sha_prefix,
-        short_nullifier,
+        mode: resolved_mode,
+        issuer: issuer?,
+        doc_sha_prefix: doc_sha_prefix?,
+        schema_sha_prefix,
+        short_nullifier: short_nullifier.unwrap_or_else(|| "demo".to_owned()),
     })
 }
 
+/// Normalize an app URL so the QR stamp always targets `/verify.html` (preserving subpaths
+/// like `/akshar/verify.html` on GitHub Pages and handling bare origins or trailing slashes).
+fn normalize_verifier_base_url(base_url: &str) -> String {
+    let base = base_url
+        .split('#')
+        .next()
+        .unwrap_or(base_url)
+        .split('?')
+        .next()
+        .unwrap_or(base_url)
+        .trim();
+    if base.is_empty() || base == "verify.html" || base == "/verify.html" {
+        return "/verify.html".to_owned();
+    }
+    let (authority, path) = if let Some(scheme_pos) = base.find("://") {
+        let after_scheme = scheme_pos + 3;
+        if let Some(rel_slash) = base[after_scheme..].find('/') {
+            let split = after_scheme + rel_slash;
+            (&base[..split], &base[split..])
+        } else {
+            (base, "/")
+        }
+    } else if base.starts_with('/') {
+        ("", base)
+    } else {
+        (base, "/")
+    };
+    let mut prefix = path.trim_end_matches('/');
+    prefix = prefix.strip_suffix("/verify.html").unwrap_or(prefix);
+    prefix = prefix.strip_suffix("/index.html").unwrap_or(prefix);
+    prefix = prefix.strip_suffix("/fill").unwrap_or(prefix);
+    format!("{authority}{prefix}/verify.html")
+}
+
 /// Build a zero-PII verification URL fragment suitable for encoding in a printed QR stamp.
+///
+/// Emits a 32-hex-char (128-bit) SHA-256 prefix for `d=` (and optional `s=` schema hash).
 pub fn build_zkp_verification_url(
     base_url: &str,
     mode: QrStampMode,
@@ -137,38 +229,66 @@ pub fn build_zkp_verification_url(
     doc_sha256: &str,
     short_nullifier: Option<&str>,
 ) -> String {
-    let base = base_url
-        .split('#')
-        .next()
-        .unwrap_or(base_url)
-        .split('?')
-        .next()
-        .unwrap_or(base_url);
+    build_zkp_verification_url_with_schema(base_url, mode, issuer, doc_sha256, short_nullifier, None)
+}
+
+/// Build a verification URL optionally binding a canonical [`crate::FormSchema`] SHA-256 (`s=`).
+pub fn build_zkp_verification_url_with_schema(
+    base_url: &str,
+    mode: QrStampMode,
+    issuer: &str,
+    doc_sha256: &str,
+    short_nullifier: Option<&str>,
+    schema_sha256: Option<&str>,
+) -> String {
+    let target_base = normalize_verifier_base_url(base_url);
     let safe_issuer = sanitize_issuer_label(issuer);
     let sha_short: String = doc_sha256
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
-        .take(16)
+        .take(32)
         .collect::<String>()
         .to_ascii_lowercase();
     let nul_part = short_nullifier
         .map(|n| {
             n.chars()
-                .filter(|c| c.is_ascii_hexdigit())
-                .take(10)
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
                 .collect::<String>()
                 .to_ascii_lowercase()
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "demo".to_owned());
+    let schema_part = schema_sha256
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .take(32)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| s.len() >= 16)
+        .map(|s| format!("&s={s}"))
+        .unwrap_or_default();
     format!(
-        "{base}#zkp=v1&m={}&i={safe_issuer}&d={sha_short}&n={nul_part}",
+        "{target_base}#zkp=v1&m={}&i={safe_issuer}&d={sha_short}&n={nul_part}{schema_part}",
         mode.as_str()
     )
 }
 
 /// Render a framed, high-ECC (`EcLevel::H`) branded QR stamp as PNG bytes.
 pub fn render_zkp_qr_stamp_png(spec: &QrStampSpec) -> Result<Vec<u8>, String> {
+    let doc_hex_len = spec
+        .doc_sha256
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .count();
+    if doc_hex_len < 16 {
+        return Err(
+            "Open a PDF before generating a QR stamp (document SHA-256 requires at least 16 hex characters)."
+                .to_owned(),
+        );
+    }
     let qr = QrCode::with_error_correction_level(spec.payload_url.as_bytes(), EcLevel::H)
         .map_err(|e| format!("Could not encode QR code: {e}"))?;
     let modules = qr.width() as u32;
@@ -223,18 +343,28 @@ pub fn render_zkp_qr_stamp_png(spec: &QrStampSpec) -> Result<Vec<u8>, String> {
         }
     }
 
-    // Subtle center badge (safe under EcLevel::H ~30% error correction; covers < 10% area).
-    let badge_w = (qr_inner_px / 7).max(44);
+    // Subtle center badge sized from the QR matrix itself (safe under EcLevel::H).
+    let qr_matrix_px = modules * module_px;
+    let badge_w = (qr_matrix_px / 8).max(34);
     let badge_h = if spec.center_logo.is_some() {
         badge_w
     } else {
-        (qr_inner_px / 10).max(28)
+        (qr_matrix_px / 10).max(26)
     };
     let badge_x = border + (qr_inner_px - badge_w) / 2;
     let badge_y = border + header_h + (qr_inner_px - badge_h) / 2;
     fill_rect(&mut img, badge_x - 4, badge_y - 4, badge_w + 8, badge_h + 8, white);
     if let Some(logo_bytes) = spec.center_logo.as_deref() {
-        let decoded = image::load_from_memory(logo_bytes)
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        let mut reader = ImageReader::new(Cursor::new(logo_bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Could not read badge logo format: {e}"))?;
+        reader.limits(limits);
+        let decoded = reader
+            .decode()
             .map_err(|e| format!("Could not decode badge logo image: {e}"))?
             .to_rgba8();
         let (lw, lh) = decoded.dimensions();
@@ -466,15 +596,142 @@ mod tests {
             "https://nextdoorhacker.com/akshar/fill",
             QrStampMode::InLieuOfFingerprint,
             "secondfactor.ai",
-            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef00112233",
             Some("abcdef1234"),
         );
+        assert!(url.starts_with("https://nextdoorhacker.com/akshar/verify.html#zkp=v1&"));
         let hash = url.split_once('#').unwrap().1;
         let parsed = parse_zkp_verification_hash(hash).unwrap();
         assert_eq!(parsed.mode, QrStampMode::InLieuOfFingerprint);
         assert_eq!(parsed.issuer, "secondfactor.ai");
-        assert_eq!(parsed.doc_sha_prefix, "0123456789abcdef");
+        assert_eq!(parsed.doc_sha_prefix, "0123456789abcdef0123456789abcdef");
         assert_eq!(parsed.short_nullifier, "abcdef1234");
         assert!(parse_zkp_verification_hash("#schema=abc").is_none());
+    }
+
+    #[test]
+    fn normalizes_verifier_url_across_deployments() {
+        let sha = "0123456789abcdef0123456789abcdef";
+        for (input, expected_base) in [
+            ("https://example.com", "https://example.com/verify.html"),
+            ("https://example.com/", "https://example.com/verify.html"),
+            ("https://example.com/fill", "https://example.com/verify.html"),
+            ("https://example.com/fill/", "https://example.com/verify.html"),
+            (
+                "https://example.com/verify.html#old",
+                "https://example.com/verify.html",
+            ),
+            (
+                "https://nextdoorhacker.com/akshar/",
+                "https://nextdoorhacker.com/akshar/verify.html",
+            ),
+            (
+                "https://nextdoorhacker.com/akshar/fill/",
+                "https://nextdoorhacker.com/akshar/verify.html",
+            ),
+            (
+                "https://nextdoorhacker.com/akshar/fill/index.html",
+                "https://nextdoorhacker.com/akshar/verify.html",
+            ),
+            ("verify.html", "/verify.html"),
+            (
+                "http://127.0.0.1:8794/fill?foo=bar",
+                "http://127.0.0.1:8794/verify.html",
+            ),
+        ] {
+            let got = build_zkp_verification_url(
+                input,
+                QrStampMode::SecondaryFactor,
+                "secondfactor.ai",
+                sha,
+                None,
+            );
+            assert!(
+                got.starts_with(&format!("{expected_base}#zkp=v1&")),
+                "input={input} got={got} expected_base={expected_base}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_short_zkp_hash_fragments() {
+        assert!(parse_zkp_verification_hash("#zkp=v1999&m=in_lieu&i=a&d=0123456789abcdef").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=official_verified&i=a&d=0123456789abcdef").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=abc").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdeg").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=bad!label&d=0123456789abcdef").is_none());
+        // Parser differential hardening: duplicate keys, empty n=, trailing &, empty key, schema_attest without s=
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&d=fedcba9876543210").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&n=").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&=x").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=schema_attest&i=a&d=0123456789abcdef").is_none());
+        // Valid schema_attest URL with s=
+        let attest = build_zkp_verification_url_with_schema(
+            "https://nextdoorhacker.com/akshar/fill",
+            QrStampMode::SchemaAttestation,
+            "akshar",
+            "0123456789abcdef0123456789abcdef",
+            Some("demo"),
+            Some("fedcba9876543210fedcba9876543210"),
+        );
+        let parsed = parse_zkp_verification_hash(attest.split_once('#').unwrap().1).unwrap();
+        assert_eq!(parsed.mode, QrStampMode::SchemaAttestation);
+        assert_eq!(parsed.short_nullifier, "demo");
+        assert_eq!(
+            parsed.schema_sha_prefix.as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+        let oversized = format!("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&x={}", "a".repeat(600));
+        assert!(parse_zkp_verification_hash(&oversized).is_none());
+    }
+
+    #[test]
+    fn rejects_empty_doc_sha_in_qr_renderer() {
+        let err = render_zkp_qr_stamp_png(&QrStampSpec {
+            mode: QrStampMode::SecondaryFactor,
+            issuer: "akshar".into(),
+            doc_sha256: String::new(),
+            short_nullifier: None,
+            payload_url: "https://example.com/verify.html#zkp=v1".into(),
+            center_logo: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("16 hex"));
+    }
+
+    #[test]
+    fn verify_html_respects_policy_guardrails() {
+        let html = include_str!("../../akshar-web/verify.html");
+        assert!(
+            html.lines().count() <= 320,
+            "verify.html exceeded 320 lines ({})",
+            html.lines().count()
+        );
+        let lower = html.to_ascii_lowercase();
+        for forbidden in [
+            "innerhtml",
+            "outerhtml",
+            "insertadjacenthtml",
+            "document.write",
+            "eval(",
+            "function(",
+            "fetch(",
+            "xmlhttprequest",
+            "websocket",
+            "sendbeacon",
+            "eventsource",
+            "worker(",
+            "import(",
+            "@font-face",
+            ".wasm",
+            "http://",
+            "https://",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "verify.html contains forbidden token: {forbidden}"
+            );
+        }
     }
 }

@@ -127,6 +127,86 @@ impl FormSchema {
     pub fn matches_pdf_sha256(&self, sha256_hex: &str) -> bool {
         !self.pdf_sha256.is_empty() && self.pdf_sha256.eq_ignore_ascii_case(sha256_hex.trim())
     }
+
+    /// Deterministic JSON representation of this schema and every field item inside it
+    /// (fields sorted by `(page_number, id)`, normalized lowercase hex/color, fixed key order).
+    ///
+    /// Designed so both Rust and zero-Wasm `verify.html` produce byte-for-byte identical
+    /// input to SHA-256 when verifying a schema attestation QR stamp.
+    pub fn canonical_json(&self) -> String {
+        #[derive(Serialize)]
+        struct CanonRect {
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        }
+        #[derive(Serialize)]
+        struct CanonField<'a> {
+            id: &'a str,
+            page_number: usize,
+            label: &'a str,
+            rect: CanonRect,
+            field_type: &'static str,
+            max_length: Option<usize>,
+            required: bool,
+            font_size_pt: f32,
+            color: String,
+            align: &'static str,
+        }
+        #[derive(Serialize)]
+        struct CanonSchema<'a> {
+            schema_version: u32,
+            pdf_sha256: String,
+            title: &'a str,
+            page_count: usize,
+            fields: Vec<CanonField<'a>>,
+        }
+
+        fn norm_f32(v: f32) -> f32 {
+            let r = (v * 100.0).round() / 100.0;
+            if r == 0.0 { 0.0 } else { r }
+        }
+
+        let mut sorted: Vec<&FormSchemaField> = self.fields.iter().collect();
+        sorted.sort_by(|a, b| a.page_number.cmp(&b.page_number).then_with(|| a.id.cmp(&b.id)));
+        let canon = CanonSchema {
+            schema_version: self.schema_version,
+            pdf_sha256: self.pdf_sha256.trim().to_ascii_lowercase(),
+            title: &self.title,
+            page_count: self.page_count,
+            fields: sorted
+                .into_iter()
+                .map(|f| CanonField {
+                    id: &f.id,
+                    page_number: f.page_number,
+                    label: &f.label,
+                    rect: CanonRect {
+                        x: norm_f32(f.rect.x),
+                        y: norm_f32(f.rect.y),
+                        width: norm_f32(f.rect.width),
+                        height: norm_f32(f.rect.height),
+                    },
+                    field_type: f.field_type.as_str(),
+                    max_length: f.max_length,
+                    required: f.required,
+                    font_size_pt: norm_f32(f.font_size_pt),
+                    color: f.color.trim().to_ascii_lowercase(),
+                    align: f.align.as_str(),
+                })
+                .collect(),
+        };
+        serde_json::to_string(&canon).unwrap_or_default()
+    }
+
+    /// Lowercase hex SHA-256 digest of [`Self::canonical_json`].
+    /// Any change to schema metadata or any field item changes this digest.
+    pub fn canonical_sha256_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.canonical_json().as_bytes());
+        hex::encode(hasher.finalize())
+    }
 }
 
 /// Lightweight metadata entry returned by form schema registry list endpoints.
