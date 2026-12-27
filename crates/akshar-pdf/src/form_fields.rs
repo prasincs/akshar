@@ -88,6 +88,24 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
             .unwrap_or_default();
         // Keep each PDF text span's geometry for blank runs. Grouped lines can contain
         // a wide positioning gap between the label and dots, which is not a glyph advance.
+        let raw_spans: Vec<Label> = extracted_page
+            .map(|p| {
+                p.raw_spans
+                    .iter()
+                    .map(|span| Label {
+                        rect: page_rect(span.bbox, page),
+                        text: transcode_span_no_lint(
+                            &span.raw_text,
+                            &span.raw_font_name,
+                            (!span.font_fingerprint.is_empty())
+                                .then_some(span.font_fingerprint.as_str()),
+                            None,
+                        )
+                        .0,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let spans: Vec<Label> = extracted_page
             .map(|p| {
                 p.raw_spans
@@ -110,7 +128,9 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
             })
             .unwrap_or_default();
         labels.extend(spans.iter().cloned());
-        let mut candidates = printed_blanks(&spans, &labels, page);
+        // Use raw_spans for exact dot-offset geometry, and clean `spans` for human-readable labels.
+        let mut candidates = printed_blanks(&raw_spans, &spans, &labels, page);
+        candidates.extend(colon_trailing_blanks(&spans, &labels, page));
         candidates.extend(borderless_numbered_tables(&spans, &labels, page));
         if plain_page_geometry(&doc, page_id, page) {
             match doc.get_page_content(page_id).and_then(|bytes| Content::decode(&bytes)) {
@@ -163,9 +183,14 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
     })
 }
 
-fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<SuggestedField> {
+fn printed_blanks(
+    geom_spans: &[Label],
+    label_spans: &[Label],
+    labels: &[Label],
+    page: &PdfFormPage,
+) -> Vec<SuggestedField> {
     let mut fields = Vec::new();
-    for label in spans {
+    for (idx, label) in geom_spans.iter().enumerate() {
         let chars: Vec<char> = label.text.chars().collect();
         let mut index = 0;
         while index < chars.len() {
@@ -217,7 +242,18 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
                 height: (label.rect.height + 3.0).clamp(18.0, 32.0),
             };
             let prefix: String = chars[..start].iter().collect();
-            let name = if meaningful_label(&prefix) {
+            let clean_prefix = label_spans
+                .get(idx)
+                .map(|s| {
+                    s.text
+                        .split(['_', '.', '·', '…'])
+                        .next()
+                        .unwrap_or("")
+                })
+                .unwrap_or(&prefix);
+            let name = if meaningful_label(clean_prefix) {
+                clean_label(clean_prefix)
+            } else if meaningful_label(&prefix) {
                 clean_label(&prefix)
             } else {
                 nearby_label(rect, labels).unwrap_or_default()
@@ -235,6 +271,93 @@ fn printed_blanks(spans: &[Label], labels: &[Label], page: &PdfFormPage) -> Vec<
         }
     }
     fields
+}
+
+/// Detect form labels ending in `:`, `:-`, `:–`, or `ः` (including when the trailing
+/// `–`/`-` sits in the immediately adjacent span) that have clear empty space to the right.
+fn colon_trailing_blanks(
+    spans: &[Label],
+    all_labels: &[Label],
+    page: &PdfFormPage,
+) -> Vec<SuggestedField> {
+    let mut out = Vec::new();
+    let right_margin = (page.width_pt - 40.0).max(200.0);
+    for span in spans {
+        let text = span.text.trim();
+        let has_inline_dash = text.ends_with(":-")
+            || text.ends_with(":–")
+            || text.ends_with("ः-")
+            || text.ends_with("ः–")
+            || text.ends_with("–");
+        let mid_y = span.rect.y + span.rect.height * 0.5;
+        let has_adjacent_dash = (text.ends_with(':') || text.ends_with('ः'))
+            && spans.iter().any(|other| {
+                matches!(other.text.trim(), "–" | "-" | "—")
+                    && (other.rect.y + other.rect.height * 0.5 - mid_y).abs() <= 8.0
+                    && other.rect.x >= span.rect.x + span.rect.width - 4.0
+                    && other.rect.x <= span.rect.x + span.rect.width + 18.0
+            });
+        // Require either a colon+dash (`:-` / `:–`) or Nepali visarga `ः` so plain
+        // English `Label:` inside clipped/table cells is not falsely turned into a blank.
+        let ends_with_form_colon = has_inline_dash || has_adjacent_dash || text.ends_with('ः');
+        if !ends_with_form_colon || (text.contains('.') && text.matches('.').count() >= 4) {
+            continue;
+        }
+        // Only handle pure labels ending in colon (or colon + dash), not prose or standalone dashes.
+        if text == "–" || text == "-" || text == ":" || span.rect.height > 28.0 {
+            continue;
+        }
+        let name = clean_label(
+            text.trim_end_matches(['-', '–', '—', ':', 'ः', ' '])
+                .trim(),
+        );
+        if !meaningful_label(&name) || manual_only(&name) || name.contains(['।', '॥']) {
+            continue;
+        }
+        // Skip if this span already contains a dotted blank (handled by printed_blanks).
+        if text.contains("..") || text.contains(". .") || text.contains("__") {
+            continue;
+        }
+        let mut x = span.rect.x + span.rect.width + 4.0;
+        // Advance past a standalone `–`/`-` dash span sitting immediately after the colon.
+        for other in spans {
+            let ot = other.text.trim();
+            if matches!(ot, "–" | "-" | "—")
+                && (other.rect.y + other.rect.height * 0.5 - mid_y).abs() <= 8.0
+                && other.rect.x >= span.rect.x + span.rect.width - 4.0
+                && other.rect.x <= span.rect.x + span.rect.width + 18.0
+            {
+                x = (other.rect.x + other.rect.width + 6.0).max(x);
+            }
+        }
+        // Find the nearest non-dash span to the right on the same baseline.
+        let mut max_x = right_margin;
+        for other in all_labels {
+            let ot = other.text.trim();
+            if ot.is_empty() || matches!(ot, "–" | "-" | "—") {
+                continue;
+            }
+            let o_mid_y = other.rect.y + other.rect.height * 0.5;
+            if (o_mid_y - mid_y).abs() <= 8.0 && other.rect.x > x + 2.0 {
+                max_x = max_x.min(other.rect.x - 8.0);
+            }
+        }
+        let width = (max_x - x).min(right_margin - x);
+        if width < 60.0 {
+            continue;
+        }
+        let rect = FillRect {
+            x,
+            y: (span.rect.y - 2.0).max(0.0),
+            width,
+            height: (span.rect.height + 2.0).clamp(16.0, 22.0),
+        };
+        if label_below_blank(rect, all_labels) {
+            continue;
+        }
+        out.push(suggestion(page, rect, name, FieldSource::RuledLine, 0.66));
+    }
+    out
 }
 
 /// Collapse spurious single-glyph kerning spaces emitted by Word/pdf-extract inside
@@ -273,7 +396,17 @@ fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
             prev_was_leader = false;
         } else {
             let is_leader = tok.chars().all(|c| matches!(c, '=' | '_' | '.' | '-'));
-            if (is_leader || prev_was_leader) && !out.is_empty() && !prev_was_empty {
+            // Retain word boundary after Preeti vowel-sign/punctuation word endings
+            // (`]` = `ो`/`े`, `M` = `:`, `=` = `.`, `L` = `ी`, `df` = `मा`, `}` = `ै`).
+            let prev_ends_word = out.ends_with([']', 'M', '=', 'L', '}', ',']);
+            let starts_matra = tok
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, 'f' | ']' | '\'' | '"' | '}' | '{' | '|' | 'M' | '='));
+            if !out.is_empty()
+                && !prev_was_empty
+                && (is_leader || prev_was_leader || (prev_ends_word && !starts_matra))
+            {
                 out.push(' ');
             }
             out.push_str(tok);
@@ -1616,7 +1749,7 @@ mod tests {
                 text: "Name: ........ ........ ........ ..".to_owned(),
             },
         ];
-        let found = printed_blanks(&spans, &spans, &page);
+        let found = printed_blanks(&spans, &spans, &spans, &page);
         assert_eq!(found.len(), 2, "{found:#?}");
         assert_eq!(found[0].label, "Address");
         assert!(found[0].rect.width > 120.0, "got width {}", found[0].rect.width);
@@ -1661,6 +1794,7 @@ mod tests {
     fn collapses_preeti_kerning_spaces_and_detects_standalone_numbered_rows() {
         assert_eq!(collapse_kerning_spaces("g fd", "BCDFEE+Preeti"), "gfd");
         assert_eq!(collapse_kerning_spaces("p d ]/", "Preeti"), "pd]/");
+        assert_eq!(collapse_kerning_spaces("afa 's f ] g fd M", "Preeti"), "afa'sf] gfdM");
         assert_eq!(collapse_kerning_spaces("Hello world", "Helvetica"), "Hello world");
 
         let page = PdfFormPage {
