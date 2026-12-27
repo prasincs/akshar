@@ -123,6 +123,15 @@ fn sanitize_hex_color(raw: &str) -> String {
     }
 }
 
+fn next_manual_id_after(fields: &[EditorField]) -> usize {
+    fields
+        .iter()
+        .filter_map(|f| f.answer.id.strip_prefix("manual-")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
 fn schema_to_editor_fields(schema: FormSchema, pages: &[PdfFormPage]) -> Vec<EditorField> {
     schema
         .fields
@@ -415,16 +424,11 @@ pub fn PdfFillPage() -> impl IntoView {
                     pages.set(loaded_pages.clone());
                     let mut applied_schema = false;
                     if let Some(schema) = pending_schema.get_untracked() {
-                        pending_schema.set(None);
                         if schema.matches_pdf_sha256(&new_sha) {
                             let mapped = schema_to_editor_fields(schema, &loaded_pages);
-                            let max_manual = mapped
-                                .iter()
-                                .filter_map(|f| f.answer.id.strip_prefix("manual-")?.parse::<usize>().ok())
-                                .max()
-                                .unwrap_or(0);
-                            next_id.set_value(max_manual + 1);
+                            next_id.set_value(next_manual_id_after(&mapped));
                             fields.set(mapped);
+                            pending_schema.set(None);
                             applied_schema = true;
                         } else {
                             warnings.update(|w| {
@@ -892,9 +896,13 @@ pub fn PdfFillPage() -> impl IntoView {
                 return;
             }
             // If the page unmounted while awaiting IDB, do not touch disposed signals;
-            // persist metadata so the user's Library entry isn't lost.
+            // still persist metadata and log loudly if storage rejects it.
             let Some(live_seq) = save_sequence.try_get_value() else {
-                let _ = saved_forms::save_form_record(record);
+                if let Err(err) = saved_forms::save_form_record(record) {
+                    web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                        "Failed persisting saved form metadata after unmount: {err}"
+                    )));
+                }
                 return;
             };
             if live_seq != seq || save_enabled.try_get_untracked() != Some(true) {
@@ -1047,13 +1055,19 @@ pub fn PdfFillPage() -> impl IntoView {
                         let del_id = saved_id.clone();
                         spawn_local(async move {
                             match saved_forms::delete_pdf_bytes(&del_id).await {
-                                Ok(()) => {
-                                    let _ = saved_forms::delete_form_record(&del_id);
-                                    let _ = notice.try_set(Some(
-                                        "Resumed form with saving turned off; saved copy removed."
-                                            .into(),
-                                    ));
-                                }
+                                Ok(()) => match saved_forms::delete_form_record(&del_id) {
+                                    Ok(()) => {
+                                        let _ = notice.try_set(Some(
+                                            "Resumed form with saving turned off; saved copy removed."
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let _ = error.try_set(Some(format!(
+                                            "Could not remove saved form metadata: {err}"
+                                        )));
+                                    }
+                                },
                                 Err(err) => {
                                     let _ = error.try_set(Some(format!(
                                         "Could not remove saved PDF: {err}"
@@ -1475,6 +1489,7 @@ pub fn PdfFillPage() -> impl IntoView {
             let page_snapshot = pages.get_untracked();
             let applied = schema_to_editor_fields(schema, &page_snapshot);
             let count = applied.len();
+            next_id.set_value(next_manual_id_after(&applied));
             fields.set(applied);
             Ok(json!({ "ok": true, "applied_fields": count, "pdf_sha256": sha }))
         },
@@ -1780,12 +1795,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                         return;
                                     }
                                     let applied = schema_to_editor_fields(schema, &pages.get_untracked());
-                                    let max_manual = applied
-                                        .iter()
-                                        .filter_map(|f| f.answer.id.strip_prefix("manual-")?.parse::<usize>().ok())
-                                        .max()
-                                        .unwrap_or(0);
-                                    next_id.set_value(max_manual + 1);
+                                    next_id.set_value(next_manual_id_after(&applied));
                                     fields.set(applied);
                                     error.set(None);
                                     notice.set(Some("Imported form-map.json (SHA-256 verified).".into()));

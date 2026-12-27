@@ -60,7 +60,7 @@ jobs:
       - name: Build static Wasm bundle
         run: |
           cargo xtask build-static --public-url "/"
-          git rev-parse HEAD > target/static-dist/.build-sha
+          git rev-parse HEAD > target/static-dist/build-sha.txt
 
       - name: Upload static Wasm bundle for reuse by preview deploys
         uses: actions/upload-artifact@v4
