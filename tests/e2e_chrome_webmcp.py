@@ -677,18 +677,29 @@ def run_e2e(app_url: str, cdp_url: str | None, doc_id: str | None, screenshot_pa
         fill_tools = cdp.eval_js(
             "window.__aksharWebMcp.listTools().map(t => t.name).filter(n => n.startsWith('akshar_fill_'))"
         )
-        # Verify WebMCP diagnostics report unsupported/registered/failed explicitly
+        # Verify WebMCP diagnostics report unsupported/registered/failed explicitly.
+        # In a browser that exposes navigator.modelContext, require every /fill tool to be registered natively.
         diag = cdp.eval_js("window.__aksharWebMcp.getDiagnostics()")
         assert isinstance(diag, dict) and diag.get("totalTools", 0) >= 5, f"Unexpected WebMCP diagnostics: {diag}"
         assert diag.get("nativeFailedCount", 0) == 0, f"Native WebMCP registration errors: {diag}"
-        for expected in (
+        expected_fill_tools = (
             "akshar_fill_list_fields",
             "akshar_fill_set_fields",
             "akshar_fill_add_field",
             "akshar_fill_preview",
             "akshar_fill_download",
-        ):
+        )
+        for expected in expected_fill_tools:
             assert expected in fill_tools, f"Missing WebMCP tool {expected} (got {fill_tools})"
+        if diag.get("navigatorModelContext"):
+            assert diag.get("nativeRegisteredCount", 0) >= len(expected_fill_tools), (
+                f"Browser exposes navigator.modelContext but tools were not registered natively: {diag}"
+            )
+            by_name = {t["name"]: t for t in diag.get("tools", [])}
+            for expected in expected_fill_tools:
+                assert by_name.get(expected, {}).get("nativeState") == "registered", (
+                    f"Tool {expected} not natively registered: {by_name.get(expected)}"
+                )
 
         cdp.eval_js(
             """(() => {
