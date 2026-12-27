@@ -1,0 +1,984 @@
+//! Local, source-preserving form filling. Source bytes and answers live only in memory.
+
+use crate::api;
+use crate::issue_report::{
+    DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
+};
+use akshar_pdf::{
+    EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, PdfFormPage, fill_pdf,
+    inspect_form_fields, render_page_png,
+};
+use gloo_net::http::Request;
+use leptos::ev;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::sync::Arc;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_PREVIEW_PIXELS: f64 = 12_000_000.0;
+
+fn preview_dpi(page: &PdfFormPage) -> Result<f32, String> {
+    if !page.width_pt.is_finite()
+        || !page.height_pt.is_finite()
+        || page.width_pt <= 0.0
+        || page.height_pt <= 0.0
+    {
+        return Err("This page has invalid dimensions.".into());
+    }
+    // The renderer has a minimum scale of 0.5 (36 DPI). Account for that floor
+    // before allocating, including for unusually large but otherwise valid PDFs.
+    let dpi = (2200.0 / page.width_pt.max(page.height_pt) * 72.0).clamp(36.0, 120.0);
+    let width = (f64::from(page.width_pt) * f64::from(dpi) / 72.0).ceil();
+    let height = (f64::from(page.height_pt) * f64::from(dpi) / 72.0).ceil();
+    if width * height > MAX_PREVIEW_PIXELS {
+        return Err("This page is too large to preview in the browser. Use a PDF with smaller page dimensions.".into());
+    }
+    Ok(dpi)
+}
+
+fn render_preview(bytes: &[u8], page: &PdfFormPage) -> Result<Vec<u8>, String> {
+    let dpi = preview_dpi(page)?;
+    render_page_png(bytes, page.page_number, dpi).map_err(|e| e.to_string())
+}
+
+#[derive(Clone)]
+struct EditorField {
+    answer: FillField,
+    label: String,
+    suggested: bool,
+}
+
+#[derive(Clone)]
+struct DragState {
+    id: String,
+    pointer_id: i32,
+    start: (f32, f32),
+    original: FillRect,
+    resize: bool,
+}
+
+fn clamp_rect(mut rect: FillRect, page: &PdfFormPage) -> FillRect {
+    rect.width = rect.width.clamp(8.0_f32.min(page.width_pt), page.width_pt);
+    rect.height = rect
+        .height
+        .clamp(8.0_f32.min(page.height_pt), page.height_pt);
+    rect.x = rect.x.clamp(0.0, page.width_pt - rect.width);
+    rect.y = rect.y.clamp(0.0, page.height_pt - rect.height);
+    rect
+}
+
+fn new_field_rect(x: f32, y: f32, page: &PdfFormPage) -> FillRect {
+    clamp_rect(
+        FillRect {
+            x,
+            y,
+            width: 180.0_f32.min(page.width_pt),
+            height: 30.0,
+        },
+        page,
+    )
+}
+
+fn selected_field_rect(rect: RedactionRect, page: &PdfFormPage) -> FillRect {
+    clamp_rect(
+        FillRect {
+            x: rect.x0 * page.width_pt,
+            y: rect.y0 * page.height_pt,
+            width: rect.width() * page.width_pt,
+            height: rect.height() * page.height_pt,
+        },
+        page,
+    )
+}
+
+fn suggested_font_size(rect: &FillRect) -> f32 {
+    // Match the editor's line height and leave room for the exported font's
+    // ascenders/descenders in compact table cells.
+    (rect.height / 1.5).clamp(6.0, 12.0)
+}
+
+fn pointer_position(
+    ev: &web_sys::PointerEvent,
+    image: &web_sys::HtmlImageElement,
+) -> Option<(f32, f32)> {
+    let bounds = image.get_bounding_client_rect();
+    // Reuse the redaction canvas mapping against the actual preview image, not
+    // its padded scroll container. PDF rotation/crop is already in page space.
+    map_client_coords_to_normalized(
+        (f64::from(ev.client_x()), f64::from(ev.client_y())),
+        (bounds.left(), bounds.top()),
+        (bounds.width(), bounds.height()),
+        (image.natural_width(), image.natural_height()),
+    )
+}
+
+fn js_error(error: wasm_bindgen::JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+fn blob_url(bytes: &[u8], mime: &str) -> Result<String, String> {
+    let parts = js_sys::Array::new();
+    parts.push(&js_sys::Uint8Array::from(bytes));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type(mime);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+        .map_err(js_error)?;
+    web_sys::Url::create_object_url_with_blob(&blob).map_err(js_error)
+}
+
+fn replace_preview_url(target: RwSignal<String>, next: String) {
+    let previous = target.get_untracked();
+    target.set(next);
+    if !previous.is_empty() {
+        let _ = web_sys::Url::revoke_object_url(&previous);
+    }
+}
+
+async fn load_fonts() -> Result<EmbeddedFontBytes, String> {
+    async fn get(name: &str) -> Result<Arc<Vec<u8>>, String> {
+        let url = format!("{}/assets/fonts/{name}", api::app_base_path());
+        let response = Request::get(&url).send().await.map_err(|e| e.to_string())?;
+        if !response.ok() {
+            return Err("The text fonts could not be loaded. Please try again.".into());
+        }
+        response
+            .binary()
+            .await
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    }
+    Ok(EmbeddedFontBytes {
+        devanagari_regular: get("NotoSansDevanagari-Regular.ttf").await?,
+        devanagari_bold: get("NotoSansDevanagari-Bold.ttf").await?,
+        latin_regular: get("NotoSans-Regular.ttf").await?,
+        latin_bold: get("NotoSans-Bold.ttf").await?,
+    })
+}
+
+fn download_pdf(url: &str, filename: &str) -> Result<(), String> {
+    let document = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| "Browser document unavailable".to_string())?;
+    let anchor = document
+        .create_element("a")
+        .map_err(js_error)?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|e| js_error(e.into()))?;
+    anchor.set_href(url);
+    anchor.set_download(filename);
+    anchor.set_hidden(true);
+    let body = document
+        .body()
+        .ok_or_else(|| "Browser document unavailable".to_string())?;
+    body.append_child(&anchor).map_err(js_error)?;
+    anchor.click();
+    body.remove_child(&anchor).map_err(js_error)?;
+    Ok(())
+}
+
+#[component]
+pub fn PdfFillPage() -> impl IntoView {
+    let source = StoredValue::new(Option::<Arc<Vec<u8>>>::None);
+    let fonts = StoredValue::new(Option::<EmbeddedFontBytes>::None);
+    let fields = RwSignal::new(Vec::<EditorField>::new());
+    let pages = RwSignal::new(Vec::<PdfFormPage>::new());
+    let selected = RwSignal::new(Option::<String>::None);
+    let current_page = RwSignal::new(1usize);
+    let filename = RwSignal::new(String::new());
+    let preview_url = RwSignal::new(String::new());
+    let exported_urls = StoredValue::new(Vec::<String>::new());
+    let previewing = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let adding = RwSignal::new(false);
+    let dragging_file = RwSignal::new(false);
+    let error = RwSignal::new(Option::<String>::None);
+    let notice = RwSignal::new(Option::<String>::None);
+    let warnings = RwSignal::new(Vec::<String>::new());
+    let load_sequence = StoredValue::new(0u64);
+    // Detector IDs are local to a PDF. A successful replacement must remount
+    // keyed controls even when the next document reuses the same field IDs.
+    let document_revision = RwSignal::new(0u64);
+    let next_id = StoredValue::new(1usize);
+    let drag = RwSignal::new(Option::<DragState>::None);
+    let placement = RwSignal::new(SelectionDrag::Idle);
+    let page_ref = NodeRef::<leptos::html::Div>::new();
+    let image_ref = NodeRef::<leptos::html::Img>::new();
+
+    let render_original = Callback::new(move |page_number: usize| {
+        if let Some(bytes) = source.get_value() {
+            let Some(page) = pages
+                .with_untracked(|all| all.iter().find(|p| p.page_number == page_number).cloned())
+            else {
+                return;
+            };
+            match render_preview(&bytes, &page).and_then(|png| blob_url(&png, "image/png")) {
+                Ok(url) => {
+                    replace_preview_url(preview_url, url);
+                    current_page.set(page_number);
+                    previewing.set(false);
+                    error.set(None);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+        }
+    });
+
+    let load_file = Callback::new(move |file: web_sys::File| {
+        if file.size() as u64 > MAX_FILE_BYTES {
+            error.set(Some("Please choose a PDF smaller than 25 MB.".into()));
+            return;
+        }
+        let sequence = load_sequence.get_value() + 1;
+        load_sequence.set_value(sequence);
+        busy.set(true);
+        error.set(None);
+        notice.set(None);
+        spawn_local(async move {
+            let result = async {
+                let buffer = JsFuture::from(file.array_buffer())
+                    .await
+                    .map_err(js_error)?;
+                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if !bytes.windows(5).take(1024).any(|window| window == b"%PDF-") {
+                    return Err("This file does not appear to be a PDF.".to_string());
+                }
+                let inspection = inspect_form_fields(&bytes).map_err(|e| e.to_string())?;
+                let first_page = inspection
+                    .pages
+                    .first()
+                    .ok_or_else(|| "This PDF has no pages.".to_string())?;
+                let png = render_preview(&bytes, first_page)?;
+                let loaded_fonts = match fonts.get_value() {
+                    Some(cached) => cached,
+                    None => load_fonts().await?,
+                };
+                Ok((bytes, inspection, loaded_fonts, png))
+            }
+            .await;
+            if load_sequence.get_value() != sequence {
+                return;
+            }
+            match result {
+                Ok((bytes, inspection, loaded_fonts, png)) => {
+                    match blob_url(&png, "image/png") {
+                        Ok(url) => replace_preview_url(preview_url, url),
+                        Err(message) => {
+                            error.set(Some(message));
+                            busy.set(false);
+                            return;
+                        }
+                    }
+                    source.set_value(Some(Arc::new(bytes)));
+                    fonts.set_value(Some(loaded_fonts));
+                    filename.set(file.name());
+                    current_page.set(1);
+                    selected.set(None);
+                    previewing.set(false);
+                    adding.set(false);
+                    drag.set(None);
+                    placement.set(SelectionDrag::Idle);
+                    document_revision.set(sequence);
+                    next_id.set_value(1);
+                    warnings.set(inspection.warnings);
+                    pages.set(inspection.pages);
+                    fields.set(
+                        inspection
+                            .fields
+                            .into_iter()
+                            .map(|field| EditorField {
+                                answer: FillField {
+                                    id: field.id,
+                                    page_number: field.page_number,
+                                    rect: field.rect,
+                                    text: String::new(),
+                                    font_size_pt: suggested_font_size(&field.rect),
+                                    color: "#0033CC".into(),
+                                },
+                                label: field.label,
+                                suggested: true,
+                            })
+                            .collect(),
+                    );
+                    notice.set(Some(
+                        "Review the suggested fields, or use Add text to place your own.".into(),
+                    ));
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    });
+
+    let add_rect = Callback::new(move |rect: FillRect| {
+        let page = pages.with_untracked(|p| {
+            p.iter()
+                .find(|p| p.page_number == current_page.get_untracked())
+                .cloned()
+        });
+        if let Some(page) = page {
+            let number = next_id.get_value();
+            next_id.set_value(number + 1);
+            let id = format!("manual-{number}");
+            fields.update(|all| {
+                all.push(EditorField {
+                    answer: FillField {
+                        id: id.clone(),
+                        page_number: page.page_number,
+                        rect: clamp_rect(rect, &page),
+                        text: String::new(),
+                        font_size_pt: suggested_font_size(&rect),
+                        color: "#0033CC".into(),
+                    },
+                    label: format!("Text {number}"),
+                    suggested: false,
+                })
+            });
+            selected.set(Some(id));
+            adding.set(false);
+        }
+    });
+
+    let add_at = Callback::new(move |(x, y): (f32, f32)| {
+        if let Some(page) = pages.with_untracked(|all| {
+            all.iter()
+                .find(|p| p.page_number == current_page.get_untracked())
+                .cloned()
+        }) {
+            add_rect.run(new_field_rect(x, y, &page));
+        }
+    });
+
+    let begin_placement = move |ev: web_sys::PointerEvent| {
+        if !adding.get_untracked()
+            || busy.get_untracked()
+            || previewing.get_untracked()
+            || ev.button() != 0
+            || placement.get_untracked() != SelectionDrag::Idle
+        {
+            return;
+        }
+        let Some(position) = image_ref
+            .get()
+            .and_then(|image| pointer_position(&ev, &image))
+        else {
+            return;
+        };
+        ev.prevent_default();
+        if let Some(page) = page_ref.get() {
+            let _ = page.set_pointer_capture(ev.pointer_id());
+        }
+        placement.set(SelectionDrag::Dragging {
+            pointer_id: ev.pointer_id(),
+            start: position,
+            current: position,
+        });
+    };
+
+    let move_placement = move |ev: web_sys::PointerEvent| {
+        let SelectionDrag::Dragging {
+            pointer_id, start, ..
+        } = placement.get_untracked()
+        else {
+            return;
+        };
+        if ev.pointer_id() != pointer_id {
+            return;
+        }
+        if let Some(current) = image_ref
+            .get()
+            .and_then(|image| pointer_position(&ev, &image))
+        {
+            ev.prevent_default();
+            placement.set(SelectionDrag::Dragging {
+                pointer_id,
+                start,
+                current,
+            });
+        }
+    };
+
+    let finish_placement = move |ev: web_sys::PointerEvent| {
+        let SelectionDrag::Dragging {
+            pointer_id, start, ..
+        } = placement.get_untracked()
+        else {
+            return;
+        };
+        if ev.pointer_id() != pointer_id {
+            return;
+        }
+        let end = image_ref
+            .get()
+            .and_then(|image| pointer_position(&ev, &image));
+        let mut rect = None;
+        placement.update(|state| rect = state.commit(pointer_id, end));
+        if let Some(page) = pages.with_untracked(|all| {
+            all.iter()
+                .find(|p| p.page_number == current_page.get_untracked())
+                .cloned()
+        }) {
+            if let Some(rect) = rect {
+                add_rect.run(selected_field_rect(rect, &page));
+            } else {
+                add_at.run((start.0 * page.width_pt, start.1 * page.height_pt));
+            }
+        }
+        if let Some(page) = page_ref.get() {
+            let _ = page.release_pointer_capture(pointer_id);
+        }
+    };
+
+    let cancel_placement = move |ev: web_sys::PointerEvent| {
+        placement.update(|state| state.cancel(ev.pointer_id()));
+        if drag.with_untracked(|state| {
+            state
+                .as_ref()
+                .is_some_and(|state| state.pointer_id == ev.pointer_id())
+        }) {
+            drag.set(None);
+        }
+        if let Some(page) = page_ref.get() {
+            let _ = page.release_pointer_capture(ev.pointer_id());
+        }
+    };
+
+    let begin_drag = Callback::new(
+        move |(id, ev, resize): (String, web_sys::PointerEvent, bool)| {
+            if ev.button() != 0 || busy.get_untracked() || previewing.get_untracked() {
+                return;
+            }
+            ev.prevent_default();
+            ev.stop_propagation();
+            let Some(element) = page_ref.get() else {
+                return;
+            };
+            let Some(start) = image_ref
+                .get()
+                .and_then(|image| pointer_position(&ev, &image))
+            else {
+                return;
+            };
+            let Some(field) =
+                fields.with_untracked(|f| f.iter().find(|f| f.answer.id == id).cloned())
+            else {
+                return;
+            };
+            selected.set(Some(id.clone()));
+            let _ = element.set_pointer_capture(ev.pointer_id());
+            drag.set(Some(DragState {
+                id,
+                pointer_id: ev.pointer_id(),
+                start,
+                original: field.answer.rect,
+                resize,
+            }));
+        },
+    );
+    let drag_move = window_event_listener(ev::pointermove, move |ev| {
+        let Some(state) = drag.get_untracked() else {
+            return;
+        };
+        if ev.pointer_id() != state.pointer_id {
+            return;
+        }
+        let Some(page) = pages.with_untracked(|p| {
+            p.iter()
+                .find(|p| p.page_number == current_page.get_untracked())
+                .cloned()
+        }) else {
+            return;
+        };
+        let Some(current) = image_ref
+            .get()
+            .and_then(|image| pointer_position(&ev, &image))
+        else {
+            return;
+        };
+        let dx = (current.0 - state.start.0) * page.width_pt;
+        let dy = (current.1 - state.start.1) * page.height_pt;
+        let mut rect = state.original;
+        if state.resize {
+            rect.width += dx;
+            rect.height += dy;
+        } else {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        fields.update(|all| {
+            if let Some(field) = all.iter_mut().find(|f| f.answer.id == state.id) {
+                field.answer.rect = clamp_rect(rect, &page);
+            }
+        });
+    });
+    let drag_up = window_event_listener(ev::pointerup, cancel_placement);
+    let drag_cancel = window_event_listener(ev::pointercancel, cancel_placement);
+
+    // Generate the exact PDF used by preview, download and print. No screenshot export.
+    let export = Callback::new(move |action: &'static str| {
+        error.set(None);
+        notice.set(None);
+        let Some(bytes) = source.get_value() else {
+            return;
+        };
+        let Some(font_bundle) = fonts.get_value() else {
+            return;
+        };
+        let request = FillRequest {
+            fields: fields.with_untracked(|all| all.iter().map(|f| f.answer.clone()).collect()),
+            ..Default::default()
+        };
+        let print_window = if action == "print" {
+            match web_sys::window().and_then(|w| {
+                w.open_with_url_and_target("about:blank", "_blank")
+                    .ok()
+                    .flatten()
+            }) {
+                Some(window) => {
+                    let _ = window.set_opener(&wasm_bindgen::JsValue::NULL);
+                    Some(window)
+                }
+                None => {
+                    error.set(Some(
+                        "Allow this page to open a new tab, or download the PDF to print it."
+                            .into(),
+                    ));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let result = fill_pdf(&bytes, &request, &font_bundle);
+        match result {
+            Ok(filled) => {
+                if action == "preview" {
+                    let Some(page) = pages.with_untracked(|all| {
+                        all.iter()
+                            .find(|p| p.page_number == current_page.get_untracked())
+                            .cloned()
+                    }) else {
+                        return;
+                    };
+                    match render_preview(&filled.pdf_bytes, &page)
+                        .and_then(|png| blob_url(&png, "image/png"))
+                    {
+                        Ok(url) => {
+                            replace_preview_url(preview_url, url);
+                            previewing.set(true);
+                        }
+                        Err(message) => error.set(Some(message)),
+                    }
+                } else {
+                    match blob_url(&filled.pdf_bytes, "application/pdf") {
+                        Ok(url) => {
+                            exported_urls.update_value(|urls| urls.push(url.clone()));
+                            if let Some(window) = print_window {
+                                if let Err(err) = window.location().set_href(&url) {
+                                    let _ = window.close();
+                                    error.set(Some(js_error(err)));
+                                } else {
+                                    notice.set(Some("The filled PDF is open in a new tab. Use the PDF viewer’s Print button.".into()));
+                                }
+                            } else {
+                                let stem = filename.get_untracked();
+                                let stem = stem
+                                    .strip_suffix(".pdf")
+                                    .or_else(|| stem.strip_suffix(".PDF"))
+                                    .unwrap_or(&stem);
+                                if let Err(message) =
+                                    download_pdf(&url, &format!("{stem}-filled.pdf"))
+                                {
+                                    error.set(Some(message));
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            if let Some(window) = print_window {
+                                let _ = window.close();
+                            }
+                            error.set(Some(message));
+                        }
+                    }
+                }
+            }
+            Err(fill_error) => {
+                if let Some(window) = print_window {
+                    let _ = window.close();
+                }
+                if let FillError::Field { field_id, .. } = &fill_error
+                    && let Some(field) = fields.with_untracked(|all| {
+                        all.iter().find(|f| &f.answer.id == field_id).cloned()
+                    })
+                {
+                    render_original.run(field.answer.page_number);
+                    selected.set(Some(field_id.clone()));
+                }
+                error.set(Some(fill_error.to_string()));
+            }
+        }
+    });
+
+    let change_page = Callback::new(move |page_number: usize| {
+        placement.set(SelectionDrag::Idle);
+        drag.set(None);
+        adding.set(false);
+        if previewing.get_untracked() {
+            let previous = current_page.get_untracked();
+            current_page.set(page_number);
+            export.run("preview");
+            if error.get_untracked().is_some() {
+                current_page.set(previous);
+            }
+        } else {
+            render_original.run(page_number);
+        }
+    });
+
+    on_cleanup(move || {
+        drag_move.remove();
+        drag_up.remove();
+        drag_cancel.remove();
+        let url = preview_url.get_untracked();
+        if !url.is_empty() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+        for url in exported_urls.get_value() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    });
+
+    view! {
+        <div class="container pdf-fill" data-testid="pdf-fill-editor">
+            <header class="pdf-fill-heading">
+                <div><h1>"Fill a PDF"</h1><p>"Drop a form, add your answers, then download or print."</p></div>
+                <span class="pdf-fill-private">"Files stay in this browser tab"</span>
+            </header>
+            <section class="pdf-fill-drop" class:dragging=move || dragging_file.get()
+                on:dragover=move |ev| { ev.prevent_default(); dragging_file.set(true); }
+                on:dragleave=move |_| dragging_file.set(false)
+                on:drop=move |ev| {
+                    ev.prevent_default(); dragging_file.set(false);
+                    if let Some(file) = ev.data_transfer().and_then(|d| d.files()).and_then(|f| f.get(0)) { load_file.run(file); }
+                }>
+                <label for="pdf-fill-file">{move || if filename.get().is_empty() { "Choose or drop a PDF" } else { "Replace PDF" }}</label>
+                <input id="pdf-fill-file" data-testid="pdf-fill-file" type="file" accept="application/pdf,.pdf" disabled=move || busy.get()
+                    on:change=move |ev| {
+                        if let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                            if let Some(file) = input.files().and_then(|f| f.get(0)) { load_file.run(file); }
+                            input.set_value("");
+                        }
+                    } />
+                <span>{move || if busy.get() { "Opening PDF…".to_string() } else { filename.get() }}</span>
+            </section>
+            <Show when=move || error.get().is_some()>
+                <p class="pdf-fill-error" role="alert" data-testid="pdf-fill-error">{move || error.get().unwrap_or_default()}</p>
+            </Show>
+            <Show when=move || notice.get().is_some()><p class="pdf-fill-notice" role="status">{move || notice.get().unwrap_or_default()}</p></Show>
+            <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
+            <Show when=move || !pages.get().is_empty()>
+                <div class="pdf-fill-toolbar">
+                    <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
+                        placement.set(SelectionDrag::Idle);
+                        adding.set(!adding.get_untracked());
+                        if adding.get_untracked() && let Some(page)=page_ref.get() { let _=page.focus(); }
+                    } data-testid="pdf-fill-add">
+                        {move || if adding.get() { "Cancel placement" } else { "Add text" }}
+                    </button>
+                    <button class="btn" disabled=move || busy.get() on:click=move |_| {
+                        if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
+                    } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
+                    <div class="pdf-fill-pagination" aria-label="PDF page navigation">
+                        <button class="btn" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
+                            on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
+                        <span>{move || format!("Page {} of {}", current_page.get(), pages.with(|p| p.len()))}</span>
+                        <button class="btn" aria-label="Next page" disabled=move || { busy.get() || current_page.get() >= pages.with(|p| p.len()) }
+                            on:click=move |_| change_page.run(current_page.get_untracked() + 1)>"→"</button>
+                    </div>
+                    <button class="btn btn-primary" disabled=move || busy.get() on:click=move |_| export.run("download") data-testid="pdf-fill-download">"Download PDF"</button>
+                    <button class="btn" disabled=move || busy.get() on:click=move |_| export.run("print") data-testid="pdf-fill-print" title="Open the filled PDF in a new tab for printing">"Open for printing"</button>
+                </div>
+                <Show when=move || adding.get()><p role="status">"Drag a box on the page, click to place one, or focus the page and press Enter."</p></Show>
+                <div class="pdf-fill-layout">
+                    <div class="pdf-fill-canvas-scroll">
+                        <div class="pdf-fill-page" class:placing=move || adding.get() node_ref=page_ref tabindex="0" role="group" aria-label="PDF page. Choose Add text to place a field." data-testid="pdf-fill-page"
+                            style=move || pages.with(|all| all.iter().find(|p| p.page_number == current_page.get()).map(|p| format!("aspect-ratio:{} / {};touch-action:{};", p.width_pt,p.height_pt,if adding.get() { "none" } else { "auto" })).unwrap_or_default())
+                            on:pointerdown=begin_placement on:pointermove=move_placement on:pointerup=finish_placement
+                            on:pointercancel=cancel_placement on:lostpointercapture=cancel_placement
+                            on:keydown=move |ev| {
+                                if adding.get_untracked() && matches!(ev.key().as_str(), "Enter" | " ") { ev.prevent_default(); add_at.run((72.0,72.0)); }
+                            }>
+                            <img node_ref=image_ref src=move || preview_url.get() alt=move || format!("PDF page {}", current_page.get()) draggable="false" />
+                            <Show when=move || placement.get().active_rect().is_some()>
+                                <div aria-hidden="true" data-testid="pdf-fill-placement"
+                                    style=move || placement.get().active_rect().map(|r| format!("position:absolute;z-index:3;pointer-events:none;border:2px solid #2457bf;background:#edf4ff66;left:{}%;top:{}%;width:{}%;height:{}%;",r.x0*100.0,r.y0*100.0,r.width()*100.0,r.height()*100.0)).unwrap_or_default() />
+                            </Show>
+                            <Show when=move || !previewing.get()>
+                                <For each=move || fields.with(|all| all.iter().filter(|f| f.answer.page_number == current_page.get()).map(|f| (document_revision.get(), f.answer.id.clone())).collect::<Vec<_>>())
+                                    key=|key| key.clone() children=move |(_, id)| view! { <FieldOverlay id=id fields=fields pages=pages selected=selected placing=adding begin_drag=begin_drag /> } />
+                            </Show>
+                        </div>
+                    </div>
+                    <aside class="pdf-fill-sidebar" aria-label="Form fields">
+                        <h2>"Fields"</h2>
+                        <p>"Suggested positions are a starting point. Move or resize a box to match the form."</p>
+                        <div class="pdf-fill-field-list">
+                            <For each=move || fields.with(|all| all.iter().map(|f| (document_revision.get(), f.answer.id.clone())).collect::<Vec<_>>())
+                                key=|key| key.clone() children=move |(_, id)| view! {
+                                    <FieldChoice id=id fields=fields selected=selected current_page=current_page previewing=previewing render_original=render_original />
+                                } />
+                        </div>
+                        <Show when=move || fields.with(|f| f.is_empty())><p>"No fields found. Use Add text to place one anywhere on the page."</p></Show>
+                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing />
+                        <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
+                    </aside>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn FieldChoice(
+    id: String,
+    fields: RwSignal<Vec<EditorField>>,
+    selected: RwSignal<Option<String>>,
+    current_page: RwSignal<usize>,
+    previewing: RwSignal<bool>,
+    render_original: Callback<usize>,
+) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let field =
+        move || fields.with(|all| all.iter().find(|f| f.answer.id == id.get_value()).cloned());
+    view! {
+        <button class="pdf-fill-field-choice" data-testid="pdf-fill-field-choice"
+            class:active=move || selected.get() == Some(id.get_value())
+            disabled=move || previewing.get()
+            on:click=move |_| {
+                if let Some(field) = field() {
+                    if current_page.get_untracked() != field.answer.page_number {
+                        render_original.run(field.answer.page_number);
+                    }
+                    selected.set(Some(id.get_value()));
+                }
+            }>
+            <span>{move || field().map(|f| f.label).unwrap_or_default()}</span>
+            <small>{move || field().map(|f| format!("Page {}{}", f.answer.page_number, if f.suggested { " · suggested" } else { "" })).unwrap_or_default()}</small>
+        </button>
+    }
+}
+
+#[component]
+fn FieldOverlay(
+    id: String,
+    fields: RwSignal<Vec<EditorField>>,
+    pages: RwSignal<Vec<PdfFormPage>>,
+    selected: RwSignal<Option<String>>,
+    placing: RwSignal<bool>,
+    begin_drag: Callback<(String, web_sys::PointerEvent, bool)>,
+) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let input_ref = NodeRef::<leptos::html::Textarea>::new();
+    Effect::new(move |_| {
+        if selected.get() == Some(id.get_value())
+            && let Some(input) = input_ref.get()
+        {
+            let _ = input.focus();
+        }
+    });
+    let field =
+        move || fields.with(|all| all.iter().find(|f| f.answer.id == id.get_value()).cloned());
+    view! {
+        <div class="pdf-fill-field" class:selected=move || selected.get() == Some(id.get_value())
+            style=move || field().and_then(|f| pages.with(|p| p.iter().find(|p| p.page_number == f.answer.page_number).cloned()).map(|p| {
+                let r=f.answer.rect;
+                format!("left:{}%;top:{}%;width:{}%;height:{}%;--answer-color:{};--answer-size:{}cqw;pointer-events:{};",
+                    r.x/p.width_pt*100.0,r.y/p.height_pt*100.0,r.width/p.width_pt*100.0,r.height/p.height_pt*100.0,f.answer.color,f.answer.font_size_pt/p.width_pt*100.0,if placing.get() { "none" } else { "auto" })
+            })).unwrap_or_default()>
+            <textarea data-testid="pdf-fill-answer" node_ref=input_ref spellcheck="false" wrap="off"
+                aria-label=move || field().map(|f| f.label).unwrap_or_else(|| "Answer".into())
+                placeholder=move || field().map(|f| f.label).unwrap_or_default()
+                prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
+                on:focus=move |_| selected.set(Some(id.get_value()))
+                on:click=move |ev| ev.stop_propagation()
+                on:keydown=move |ev| ev.stop_propagation()
+                on:input=move |ev| {
+                    let value=api::event_target_value(&ev);
+                    fields.update(|all| { if let Some(f)=all.iter_mut().find(|f| f.answer.id==id.get_value()) { f.answer.text=value; } });
+                } />
+            <Show when=move || selected.get()==Some(id.get_value())>
+                <button class="pdf-fill-move" aria-label="Move field; position can also be changed in field settings" title="Drag to move" tabindex="-1"
+                    on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,false)) on:click=move |ev| ev.stop_propagation()>"⠿"</button>
+                <button class="pdf-fill-resize" aria-label="Resize field; size can also be changed in field settings" title="Drag to resize" tabindex="-1"
+                    on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,true)) on:click=move |ev| ev.stop_propagation()>"↘"</button>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn FieldInspector(
+    fields: RwSignal<Vec<EditorField>>,
+    pages: RwSignal<Vec<PdfFormPage>>,
+    selected: RwSignal<Option<String>>,
+    previewing: RwSignal<bool>,
+) -> impl IntoView {
+    let field = move || {
+        fields.with(|all| {
+            all.iter()
+                .find(|f| Some(&f.answer.id) == selected.get().as_ref())
+                .cloned()
+        })
+    };
+    let edit = Callback::new(move |(property, value): (&'static str, String)| {
+        let Some(id) = selected.get_untracked() else {
+            return;
+        };
+        fields.update(|all| {
+            let Some(field) = all.iter_mut().find(|f| f.answer.id == id) else {
+                return;
+            };
+            if property == "color" {
+                field.answer.color = value;
+                return;
+            }
+            if property == "text" {
+                field.answer.text = value;
+                return;
+            }
+            let Ok(number) = value.parse::<f32>() else {
+                return;
+            };
+            if !number.is_finite() {
+                return;
+            }
+            match property {
+                "font_size" => field.answer.font_size_pt = number.clamp(4.0, 144.0),
+                "x" => field.answer.rect.x = number,
+                "y" => field.answer.rect.y = number,
+                "width" => field.answer.rect.width = number,
+                "height" => field.answer.rect.height = number,
+                _ => return,
+            }
+            if let Some(page) = pages.with_untracked(|p| {
+                p.iter()
+                    .find(|p| p.page_number == field.answer.page_number)
+                    .cloned()
+            }) {
+                field.answer.rect = clamp_rect(field.answer.rect, &page);
+            }
+        });
+    });
+    view! {
+        <Show when=move || field().is_some()>
+            <fieldset class="pdf-fill-inspector" disabled=move || previewing.get()>
+                <legend>{move || field().map(|f| f.label).unwrap_or_default()}</legend>
+                <label>"Answer"<textarea class="input" data-testid="pdf-fill-inspector-answer" wrap="off"
+                    prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
+                    on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
+                <div class="pdf-fill-size-controls">
+                    <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
+                        prop:value=move || field().map(|f| f.answer.font_size_pt.to_string()).unwrap_or_default()
+                        on:change=move |ev| edit.run(("font_size",api::event_target_value(&ev))) /></label>
+                    <label>"Ink color"<select class="select" data-testid="pdf-fill-color" prop:value=move || field().map(|f| f.answer.color).unwrap_or_default()
+                        on:change=move |ev| edit.run(("color",api::event_target_value(&ev)))>
+                        <option value="#0033CC">"Blue"</option><option value="#000000">"Black"</option>
+                    </select></label>
+                </div>
+                <details><summary>"Position and size"</summary><p>"Measured in points from the top-left of the page."</p>
+                    <div class="pdf-fill-size-controls">
+                        <For each=|| [("x","Left"),("y","Top"),("width","Width"),("height","Height")]
+                            key=|(key,_)| *key children=move |(key,label)| view! {
+                                <label>{label}<input class="input" type="number" min="0" step="1" data-testid=format!("pdf-fill-{key}")
+                                    prop:value=move || field().map(|f| {
+                                        let n=match key {"x"=>f.answer.rect.x,"y"=>f.answer.rect.y,"width"=>f.answer.rect.width,_=>f.answer.rect.height};
+                                        format!("{n:.1}")
+                                    }).unwrap_or_default()
+                                    on:change=move |ev| edit.run((key,api::event_target_value(&ev))) /></label>
+                            } />
+                    </div>
+                </details>
+                <button class="btn" data-testid="pdf-fill-delete" on:click=move |_| {
+                    if let Some(id)=selected.get_untracked() { fields.update(|all| all.retain(|f| f.answer.id!=id)); selected.set(None); }
+                }>"Remove field"</button>
+            </fieldset>
+        </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> PdfFormPage {
+        PdfFormPage {
+            page_number: 1,
+            width_pt: 600.0,
+            height_pt: 800.0,
+        }
+    }
+
+    #[test]
+    fn manual_placement_near_edge_remains_on_page() {
+        let rect = new_field_rect(590.0, 795.0, &page());
+        assert_eq!(rect.x + rect.width, 600.0);
+        assert_eq!(rect.y + rect.height, 800.0);
+    }
+
+    #[test]
+    fn drag_and_resize_keep_usable_bounds() {
+        let rect = clamp_rect(
+            FillRect {
+                x: -40.0,
+                y: 900.0,
+                width: 900.0,
+                height: -12.0,
+            },
+            &page(),
+        );
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (0.0, 792.0, 600.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn redaction_drag_geometry_maps_to_displayed_pdf_points() {
+        let rect = selected_field_rect(RedactionRect::clamped(0.7, 0.4, 0.2, 0.1), &page());
+        assert_eq!(rect.x, 120.0);
+        assert_eq!(rect.y, 80.0);
+        assert!((rect.width - 300.0).abs() < 0.001);
+        assert!((rect.height - 240.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn automatic_text_size_fits_compact_table_rows() {
+        let mut rect = new_field_rect(0.0, 0.0, &page());
+        assert_eq!(suggested_font_size(&rect), 12.0);
+        rect.height = 14.4;
+        assert!((suggested_font_size(&rect) - 9.6).abs() < 0.001);
+    }
+
+    #[test]
+    fn preview_rejects_oversized_raster_even_at_renderer_minimum_scale() {
+        let oversized = PdfFormPage {
+            page_number: 1,
+            width_pt: 14_400.0,
+            height_pt: 14_400.0,
+        };
+        assert!(preview_dpi(&oversized).is_err());
+    }
+
+    #[test]
+    fn preview_reduces_resolution_for_large_pages() {
+        let large = PdfFormPage {
+            page_number: 1,
+            width_pt: 2000.0,
+            height_pt: 3000.0,
+        };
+        let dpi = preview_dpi(&large).unwrap();
+        assert!(dpi < 120.0);
+        assert!((large.height_pt * dpi / 72.0 - 2200.0).abs() < 0.01);
+    }
+}

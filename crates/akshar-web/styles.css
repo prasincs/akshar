@@ -6,6 +6,70 @@
   font-display: swap;
 }
 
+/* Local PDF form editor. All rules are scoped to the fill page. */
+.pdf-fill { padding-top: 1.5rem; padding-bottom: 2.5rem; }
+.pdf-fill-heading { display: flex; align-items: start; justify-content: space-between; gap: 1rem; margin-bottom: 1.2rem; }
+.pdf-fill-heading h1 { font-size: 1.65rem; margin: 0 0 .25rem; }
+.pdf-fill-heading p { margin: 0; color: var(--ink-muted); }
+.pdf-fill-private { font-size: .8rem; color: var(--ink-muted); border: 1px solid var(--border); border-radius: 999px; padding: .4rem .75rem; white-space: nowrap; }
+.pdf-fill-drop { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; padding: 1rem; border: 2px dashed var(--border); border-radius: 12px; margin-bottom: .8rem; }
+.pdf-fill-drop.dragging { border-color: #2359c5; background: #eef4ff; }
+.pdf-fill-drop label { font-weight: 700; }
+.pdf-fill-drop input { max-width: 100%; }
+.pdf-fill-drop span { color: var(--ink-muted); font-size: .85rem; overflow-wrap: anywhere; }
+.pdf-fill-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; }
+.pdf-fill-pagination { display: flex; align-items: center; gap: .5rem; margin-inline: auto; font-size: .85rem; }
+.pdf-fill-error, .pdf-fill-warning, .pdf-fill-notice { padding: .7rem .9rem; border-radius: 8px; font-size: .9rem; overflow-wrap: anywhere; }
+.pdf-fill-error { color: #991b1b; background: #fef2f2; border: 1px solid #fecaca; }
+.pdf-fill-warning { color: #854d0e; background: #fffbeb; border: 1px solid #fde68a; }
+.pdf-fill-notice { color: #1e3a8a; background: #eff6ff; border: 1px solid #bfdbfe; }
+.pdf-fill-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; align-items: start; gap: 1rem; }
+.pdf-fill-canvas-scroll { background: #e8eaf0; padding: 1.5rem; border-radius: 10px; overflow: auto; }
+.pdf-fill-page { position: relative; width: 100%; min-width: 320px; background: white; box-shadow: 0 3px 18px #0002; container-type: inline-size; isolation: isolate; }
+.pdf-fill-page.placing { cursor: crosshair; }
+.pdf-fill-page > img { width: 100%; height: 100%; display: block; pointer-events: none; user-select: none; }
+.pdf-fill-field { position: absolute; z-index: 1; }
+.pdf-fill-field.selected { z-index: 2; }
+.pdf-fill-field textarea { box-sizing: border-box; display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 1px dashed #7b99cf; border-radius: 1px; outline: none; background: #edf4ff66; resize: none; overflow: hidden; white-space: pre; color: var(--answer-color); font: var(--answer-size)/1.5 var(--font-dev); }
+.pdf-fill-field textarea::placeholder { color: #5f6f8d; opacity: .8; }
+.pdf-fill-field.selected textarea, .pdf-fill-field textarea:focus { border: 1px solid #2457bf; outline: 2px solid #2457bf44; background: #f8fbff80; }
+.pdf-fill-move, .pdf-fill-resize { position: absolute; display: grid; place-items: center; width: 23px; height: 23px; padding: 0; border: 1px solid white; border-radius: 4px; background: #2457bf; color: white; line-height: 1; font-size: 16px; touch-action: none; user-select: none; }
+.pdf-fill-move { top: -24px; left: -1px; cursor: move; }
+.pdf-fill-resize { bottom: -13px; right: -13px; cursor: nwse-resize; }
+.pdf-fill-sidebar { border: 1px solid var(--border); border-radius: 10px; padding: 1rem; min-width: 0; }
+.pdf-fill-sidebar h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
+.pdf-fill-sidebar p { font-size: .82rem; color: var(--ink-muted); margin: .5rem 0 .8rem; }
+.pdf-fill-field-list { max-height: 250px; overflow-y: auto; display: flex; flex-direction: column; gap: .3rem; }
+.pdf-fill-field-choice { text-align: left; border: 1px solid var(--border); border-radius: 6px; padding: .5rem .65rem; background: transparent; color: inherit; cursor: pointer; }
+.pdf-fill-field-choice span, .pdf-fill-field-choice small { display: block; }
+.pdf-fill-field-choice small { color: var(--ink-muted); font-size: .72rem; margin-top: .15rem; }
+.pdf-fill-field-choice.active { border-color: #2457bf; background: #eff6ff; color: #172554; }
+.pdf-fill-inspector { border: 0; padding: 0; margin: 1.2rem 0 0; min-width: 0; }
+.pdf-fill-inspector legend { font-weight: 700; margin-bottom: .6rem; overflow-wrap: anywhere; }
+.pdf-fill-inspector label { display: flex; flex-direction: column; gap: .25rem; font-size: .8rem; margin-bottom: .65rem; }
+.pdf-fill-inspector textarea { min-height: 76px; resize: vertical; }
+.pdf-fill-inspector .input, .pdf-fill-inspector .select { width: 100%; min-width: 0; box-sizing: border-box; }
+.pdf-fill-size-controls { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
+.pdf-fill-inspector details { margin-bottom: .8rem; }
+.pdf-fill-inspector summary { font-size: .85rem; cursor: pointer; }
+.pdf-fill-help { border-top: 1px solid var(--border); padding-top: .8rem; }
+@media (max-width: 860px) {
+  .pdf-fill-layout { grid-template-columns: minmax(0, 1fr); }
+  .pdf-fill-sidebar { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1rem; }
+  .pdf-fill-sidebar h2, .pdf-fill-sidebar > p { grid-column: 1 / -1; }
+  .pdf-fill-field-list { max-height: 280px; }
+  .pdf-fill-inspector { margin-top: 0; }
+  .pdf-fill-canvas-scroll { padding: 1rem; }
+}
+@media (max-width: 520px) {
+  .pdf-fill-heading { display: block; }
+  .pdf-fill-private { display: inline-block; margin-top: .75rem; }
+  .pdf-fill-pagination { order: 1; width: 100%; justify-content: center; margin-top: .35rem; }
+  .pdf-fill-sidebar { display: block; }
+  .pdf-fill-inspector { margin-top: 1rem; }
+  .pdf-fill-canvas-scroll { padding: .6rem; }
+}
+
 @font-face {
   font-family: "NotoSansDevanagari";
   src: url("assets/fonts/NotoSansDevanagari-Bold.ttf") format("truetype");

@@ -9,9 +9,8 @@ authors.workspace = true
 
 [features]
 default = []
-image-preprocess = ["akshar-types/image-preprocess", "akshar-pdf?/image-preprocess"]
+image-preprocess = ["akshar-types/image-preprocess", "akshar-pdf/image-preprocess"]
 static-wasm = [
-    "dep:akshar-pdf",
     "dep:hayro",
     "dep:sha2",
     "dep:hex",
@@ -21,7 +20,7 @@ static-wasm = [
 [dependencies]
 akshar-types.workspace = true
 akshar-transcode.workspace = true
-akshar-pdf = { workspace = true, optional = true }
+akshar-pdf.workspace = true
 hayro = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }

@@ -121,6 +121,10 @@ Decades of Nepali government gazettes (*नेपाल राजपत्र*),
 
 ## Core Features
 
+### Fill and Print Existing PDF Forms
+
+Open **Fill PDF** to drop a form, review suggested blank fields, enter answers, and add or adjust fields manually. Export keeps the original pages and adds a text layer with selectable font size and color. The form editor runs locally in browser memory in both deployment modes. A native `akshar fill` command exposes the same engine for automation. See the [form editor guide and synthetic demo](docs/pdf-forms.md).
+
 ### Runtime Modes: Static Browser Wasm vs. Standalone CLI & Server
 
 | Capability | Static Browser Wasm (`https://nextdoorhacker.com/akshar/`) | Standalone CLI & Server (`akshar serve` / `akshar convert`) |
@@ -222,6 +226,7 @@ flowchart LR
 | :--- | :--- |
 | **`akshar serve`** | Launch Private Workbench or `--public-corpus` Arena (Axum + SQLite FTS5 + leased OCR job queue + optional local `llama.cpp`). |
 | **`akshar convert`** | Batch PDF or JPG/PNG image → `md`, `txt`, `json`, or shaped Unicode `pdf`. |
+| **`akshar fill`** | Add positioned answers to the original PDF from JSON, with optional fill report and first-page PNG preview. See [PDF forms](docs/pdf-forms.md). |
 | **`akshar check-grammar`** | Filter/flag Nepali orthotactic & grammar defects on PDF, text, or stdin (`-`); `--mode editorial\|strict`, `--engine orthotactics\|varnavinyas\|both`, `--filter all\|flagged\|clean\|errors`, `--format text\|json`, `--fail-on-error`. |
 | **`akshar verify-visual`** | Visually compare extracted text against rendered PDF pages (`--pages`, `--dpi`, `--min-score`, `--json-out`, `--report-html`); rejects out-of-range pages and marks blank/image-only pages as not evaluated. |
 | **`akshar fetch-corpus`** | Download and SHA-256-verify public-domain Nepali legal/regulatory PDFs. |

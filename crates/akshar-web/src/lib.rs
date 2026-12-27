@@ -26,6 +26,7 @@ pub use demo_tour::DemoTourModal;
 pub use image_crop::ImageCropModal;
 pub use issue_report::IssueReportModal;
 pub use pages::dashboard::DashboardPage;
+pub use pages::pdf_fill::PdfFillPage;
 pub use pages::scratchpad::ScratchpadPage;
 pub use pages::workbench::WorkbenchPage;
 
@@ -770,6 +771,7 @@ pub fn App() -> impl IntoView {
 
                 <nav class="nav-links" aria-label="Primary navigation">
                     <A href=api::app_route("/") exact=true attr:class="nav-link" attr:data-testid="nav-library">"Library"</A>
+                    <A href=api::app_route("/fill") attr:class="nav-link" attr:data-testid="nav-fill">"Fill PDF"</A>
                     <A href=api::app_route("/scratchpad") attr:class="nav-link" attr:data-testid="nav-scratchpad"><span class="label-long">"Wasm Scratchpad"</span><span class="label-short">"Scratchpad"</span></A>
                     <a
                         href="https://github.com/prasincs/akshar"
@@ -924,6 +926,9 @@ pub fn App() -> impl IntoView {
                     } />
                     <Route path=path!("/scratchpad") view=move || view! {
                         <ScratchpadPage toast=toast />
+                    } />
+                    <Route path=path!("/fill") view=move || view! {
+                        <PdfFillPage />
                     } />
                 </Routes>
             </main>

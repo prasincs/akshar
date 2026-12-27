@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(crate) mod fill_render;
+
 /// Output layout mode for `krilla` PDF export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportPdfMode {

@@ -1,5 +1,8 @@
 pub mod export;
 pub mod extract;
+pub mod fill;
+pub mod form_fields;
+pub mod form_templates;
 pub mod image_intake;
 pub mod kalimati_cmap;
 pub mod render;
@@ -13,6 +16,14 @@ pub use export::{
 pub use extract::{
     CollectorSpan, ExtractedBlock, ExtractedDocument, ExtractedPage, RawSpan, SpanCollectorDev,
     extract_document_from_bytes,
+};
+pub use fill::{
+    FillError, FillExportEncoding, FillField, FillRect, FillReport, FillRequest,
+    FilledFieldReport, FilledPdf, fill_pdf, inspect_form_pages,
+};
+pub use form_fields::{FieldSource, FormInspection, PdfFormPage, SuggestedField, inspect_form_fields};
+pub use form_templates::{
+    FillProfile, FormClassification, FormTemplateKind, autofill_fields, classify_form_template,
 };
 pub use image_intake::{
     detect_image_crop_bounds, image_to_single_page_pdf, is_supported_image_bytes,
