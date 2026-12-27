@@ -12,7 +12,8 @@ use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
-    FillTextAlign, PdfFormPage, fill_pdf, inspect_form_fields, render_page_png,
+    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, build_zkp_verification_url, fill_pdf,
+    inspect_form_fields, render_page_png, render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -1899,7 +1900,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                 } />
                         </div>
                         <Show when=move || fields.with(|f| f.is_empty())><p>"No fields found. Use Add text to place one anywhere on the page."</p></Show>
-                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing />
+                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing form_id=form_id />
                         <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
                     </aside>
                 </div>
@@ -2167,6 +2168,7 @@ fn FieldInspector(
     pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
     previewing: RwSignal<bool>,
+    form_id: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2273,7 +2275,7 @@ fn FieldInspector(
                             on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
                     }
                 >
-                    <ImageFieldControls fields=fields selected=selected />
+                    <ImageFieldControls fields=fields selected=selected form_id=form_id />
                 </Show>
                 <div class="pdf-fill-size-controls">
                     <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
@@ -2323,6 +2325,7 @@ fn FieldInspector(
 fn ImageFieldControls(
     fields: RwSignal<Vec<EditorField>>,
     selected: RwSignal<Option<String>>,
+    form_id: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2332,6 +2335,8 @@ fn ImageFieldControls(
         })
     };
     let remove_bg = RwSignal::new(true);
+    let qr_mode = RwSignal::new(QrStampMode::SecondaryFactor);
+    let qr_issuer = RwSignal::new("secondfactor.ai".to_string());
     let img_error = RwSignal::new(Option::<String>::None);
     let sig_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let drawing = RwSignal::new(false);
@@ -2440,6 +2445,34 @@ fn ImageFieldControls(
         }
     };
 
+    let generate_qr = move |_| {
+        let mode = qr_mode.get_untracked();
+        let issuer = qr_issuer.get_untracked();
+        let doc_sha = form_id.get_untracked().unwrap_or_default();
+        let base_url = web_sys::window()
+            .and_then(|w| w.location().href().ok())
+            .unwrap_or_else(|| "https://nextdoorhacker.com/akshar/fill".to_string());
+        let payload_url =
+            build_zkp_verification_url(&base_url, mode, &issuer, &doc_sha, None);
+        match render_zkp_qr_stamp_png(&QrStampSpec {
+            mode,
+            issuer,
+            doc_sha256: doc_sha,
+            short_nullifier: None,
+            payload_url,
+        })
+        .and_then(|bytes| {
+            let url = blob_url(&bytes, "image/png")?;
+            Ok((bytes, url))
+        }) {
+            Ok((bytes, url)) => {
+                img_error.set(None);
+                set_image(bytes, url);
+            }
+            Err(msg) => img_error.set(Some(msg)),
+        }
+    };
+
     view! {
         <div class="pdf-fill-image-controls">
             <p class="pdf-fill-demo-warn" role="note" data-testid="pdf-fill-demo-warning">
@@ -2452,6 +2485,48 @@ fn ImageFieldControls(
                         "Demo · Not audited — image stays only in this browser tab (never saved to Library or shared schemas).",
                 }}
             </p>
+            <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>
+                <div style="border:1px solid var(--border);border-radius:6px;padding:.5rem;margin-bottom:.5rem;">
+                    <div style="font-size:.8rem;font-weight:600;margin-bottom:.35rem;">"Branded QR Stamp (demo)"</div>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.3rem;">
+                        "Issuer label"
+                        <input
+                            class="input"
+                            type="text"
+                            data-testid="pdf-fill-qr-issuer"
+                            prop:value=move || qr_issuer.get()
+                            on:input=move |ev| qr_issuer.set(api::event_target_value(&ev))
+                        />
+                    </label>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.35rem;">
+                        "Purpose"
+                        <select
+                            class="select"
+                            data-testid="pdf-fill-qr-mode"
+                            prop:value=move || qr_mode.get().as_str()
+                            on:change=move |ev| {
+                                let v = api::event_target_value(&ev);
+                                qr_mode.set(if v == "in_lieu" {
+                                    QrStampMode::InLieuOfFingerprint
+                                } else {
+                                    QrStampMode::SecondaryFactor
+                                });
+                            }
+                        >
+                            <option value="secondary_factor">"2FA + Wet Print (secondary factor)"</option>
+                            <option value="in_lieu">"Demo in lieu of wet print (not audited)"</option>
+                        </select>
+                    </label>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        data-testid="pdf-fill-qr-generate"
+                        on:click=generate_qr
+                    >
+                        "Generate QR stamp"
+                    </button>
+                </div>
+            </Show>
             <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>
                 <label style="display:flex;align-items:center;gap:.4rem;font-size:.82rem;margin-bottom:.4rem;">
                     <input
