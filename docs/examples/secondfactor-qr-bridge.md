@@ -29,9 +29,9 @@ AKSHAR_VERIFIER_BASE_URL=https://nextdoorhacker.com/akshar/ \
 cargo run -p akshar-cli --example secondfactor_qr_bridge -- --pdf path/to/form.pdf
 ```
 
-Endpoints used (matching `https://docs.secondfactor.ai/`):
-- `POST https://api.secondfactor.ai/v2/services/{service_id}/verifications` (`X-API-Key` header)
-- `POST https://api.secondfactor.ai/v2/services/{service_id}/verificationCheck` (`X-API-Key` header)
+Endpoints used (live-verified against `https://api.secondfactor.ai`):
+- `POST https://api.secondfactor.ai/v2/Services/{ServiceSid}/Verifications` (`X-API-Key` header, `{ "To", "Channel" }`)
+- `POST https://api.secondfactor.ai/v2/Services/{ServiceSid}/VerificationCheck` (`X-API-Key` header, `{ "VerificationSid", "To", "Code" }`)
 - Webhook signature header: `X-SF-Signature: sha256=<lowercase-hex-hmac-sha256>` (must return `2xx` within 5 s; retries ~30 s, ~1 m, ~2 m, ~4 m)
 
 ## 3. Verify Independently (Including iPhone Lockdown Mode)

@@ -43,33 +43,39 @@ const SF_API_BASE: &str = "https://api.secondfactor.ai";
 
 #[derive(Debug, Serialize)]
 struct StartVerificationReq<'a> {
+    #[serde(rename = "To")]
     to: &'a str,
+    #[serde(rename = "Channel")]
     channel: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
 struct StartVerificationResp {
-    #[serde(default, alias = "id", alias = "verification_sid")]
+    #[serde(default, alias = "sid", alias = "id", alias = "verification_sid")]
     sid: String,
-    #[serde(default)]
+    #[serde(default, alias = "Status")]
     status: String,
 }
 
 #[derive(Debug, Serialize)]
 struct CheckVerificationReq<'a> {
+    #[serde(rename = "VerificationSid")]
+    verification_sid: &'a str,
+    #[serde(rename = "To")]
     to: &'a str,
+    #[serde(rename = "Code")]
     code: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
 struct CheckVerificationResp {
-    #[serde(default)]
+    #[serde(default, alias = "Status")]
     status: String,
-    #[serde(default)]
+    #[serde(default, alias = "Valid")]
     valid: bool,
-    #[serde(default, alias = "id", alias = "verification_sid")]
+    #[serde(default, alias = "sid", alias = "id", alias = "verification_sid")]
     sid: String,
-    #[serde(default)]
+    #[serde(default, alias = "Channel")]
     channel: String,
 }
 
@@ -227,27 +233,39 @@ async fn main() -> Result<()> {
         let channel =
             std::env::var("SECONDFACTOR_CHANNEL").unwrap_or_else(|_| "sms".to_owned());
 
-        let client = reqwest::Client::new();
-        let start_url = format!("{SF_API_BASE}/v2/services/{service_id}/verifications");
-        let start_resp: StartVerificationResp = client
-            .post(&start_url)
-            .header("X-API-Key", &api_key)
-            .json(&StartVerificationReq {
-                to: &to,
-                channel: &channel,
-            })
-            .send()
-            .await
-            .context("POST /verifications failed")?
-            .error_for_status()
-            .context("SecondFactor /verifications returned error status")?
-            .json()
-            .await
-            .context("failed to parse /verifications JSON")?;
-        println!(
-            "OTP sent via {channel} (sid={}, status={}).",
-            start_resp.sid, start_resp.status
-        );
+        let client = reqwest::Client::builder()
+            .user_agent("akshar-secondfactor-bridge/0.1")
+            .build()?;
+        let start_sid = match std::env::var("SECONDFACTOR_VERIFICATION_SID") {
+            Ok(sid) if !sid.trim().is_empty() => sid.trim().to_owned(),
+            _ => {
+                let start_url = format!("{SF_API_BASE}/v2/Services/{service_id}/Verifications");
+                let start_http = client
+                    .post(&start_url)
+                    .header("X-API-Key", &api_key)
+                    .json(&StartVerificationReq {
+                        to: &to,
+                        channel: &channel,
+                    })
+                    .send()
+                    .await
+                    .context("POST /verifications failed")?;
+                if !start_http.status().is_success() {
+                    let status = start_http.status();
+                    let body = start_http.text().await.unwrap_or_default();
+                    bail!("SecondFactor /verifications returned {status}: {body}");
+                }
+                let start_resp: StartVerificationResp = start_http
+                    .json()
+                    .await
+                    .context("failed to parse /verifications JSON")?;
+                println!(
+                    "OTP sent via {channel} (sid={}, status={}).",
+                    start_resp.sid, start_resp.status
+                );
+                start_resp.sid
+            }
+        };
 
         let code = match std::env::var("SECONDFACTOR_CODE") {
             Ok(c) => c,
@@ -260,21 +278,32 @@ async fn main() -> Result<()> {
             }
         };
 
-        let check_url = format!("{SF_API_BASE}/v2/services/{service_id}/verificationCheck");
-        let check_resp: CheckVerificationResp = client
+        let check_url = format!("{SF_API_BASE}/v2/Services/{service_id}/VerificationCheck");
+        let check_http = client
             .post(&check_url)
             .header("X-API-Key", &api_key)
-            .json(&CheckVerificationReq { to: &to, code: &code })
+            .json(&CheckVerificationReq {
+                verification_sid: &start_sid,
+                to: &to,
+                code: &code,
+            })
             .send()
             .await
-            .context("POST /verificationCheck failed")?
-            .error_for_status()
-            .context("SecondFactor /verificationCheck returned error status")?
+            .context("POST /verificationCheck failed")?;
+        if !check_http.status().is_success() {
+            let status = check_http.status();
+            let body = check_http.text().await.unwrap_or_default();
+            bail!("SecondFactor /verificationCheck returned {status}: {body}");
+        }
+        let check_resp: CheckVerificationResp = check_http
             .json()
             .await
             .context("failed to parse /verificationCheck JSON")?;
 
-        if !check_resp.valid && check_resp.status != "approved" {
+        if !check_resp.valid
+            && !check_resp.status.eq_ignore_ascii_case("approved")
+            && !check_resp.status.eq_ignore_ascii_case("verified")
+        {
             bail!(
                 "OTP verification not approved (status={}, valid={})",
                 check_resp.status,
@@ -286,7 +315,7 @@ async fn main() -> Result<()> {
             check_resp.channel, check_resp.sid
         );
         if check_resp.sid.is_empty() {
-            start_resp.sid
+            start_sid
         } else {
             check_resp.sid
         }
