@@ -258,8 +258,11 @@ async fn main() -> Result<()> {
         let Some(id_token) = std::env::var("OIDC_ID_TOKEN").ok().filter(|t| !t.trim().is_empty())
         else {
             // Print Authorization Code + PKCE URL bound to our nonce (no client secret needed).
-            let verifier_seed = Sha256::digest(format!("pkce:{nonce}").as_bytes());
-            let code_verifier = b64url_encode(&verifier_seed);
+            // Use OS CSPRNG (two UUIDv4s = 256 bits of entropy) — NEVER derive code_verifier from public nonce.
+            let mut pkce_raw = [0u8; 32];
+            pkce_raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            pkce_raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            let code_verifier = b64url_encode(&pkce_raw);
             let code_challenge = b64url_encode(&Sha256::digest(code_verifier.as_bytes()));
             let auth_url = format!(
                 "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email&nonce={}&code_challenge={}&code_challenge_method=S256",
@@ -271,6 +274,7 @@ async fn main() -> Result<()> {
             );
             println!("Open this URL to authenticate with OIDC + PKCE bound to your PDF & schema:");
             println!("{auth_url}");
+            println!("\nKeep this PKCE code_verifier secret for token exchange:\n{code_verifier}");
             println!("\nThen re-run with OIDC_ID_TOKEN=<returned_id_token>.");
             return Ok(());
         };
@@ -317,11 +321,21 @@ async fn main() -> Result<()> {
             bail!("JWKS at {} does not contain kid={}", disco.jwks_uri, header.kid);
         }
 
+        let allow_unverified_demo = args.iter().any(|a| a == "--allow-unverified-demo");
+        if !allow_unverified_demo {
+            bail!(
+                "Claims matched (iss={}, kid={}, alg={}), but this example does NOT verify the cryptographic JWS signature. \
+                Refusing to mint a QR stamp from an unverified id_token. Pass --allow-unverified-demo only for local testing.",
+                disco.issuer,
+                header.kid,
+                header.alg
+            );
+        }
         std::fs::create_dir_all("target")?;
         std::fs::write("target/oidc-id-token.jwt", id_token.trim())?;
         std::fs::write("target/oidc-jwks.json", &jwks_raw)?;
         println!(
-            "Claims matched (iss={}, kid={}, alg={}). JWS signature must still be verified against target/oidc-jwks.json.",
+            "[WARNING --allow-unverified-demo] Claims matched (iss={}, kid={}, alg={}). JWS signature is NOT verified.",
             disco.issuer, header.kid, header.alg
         );
 
