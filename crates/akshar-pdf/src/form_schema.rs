@@ -158,7 +158,6 @@ impl FormSchema {
         struct CanonSchema<'a> {
             schema_version: u32,
             pdf_sha256: String,
-            title: &'a str,
             page_count: usize,
             fields: Vec<CanonField<'a>>,
         }
@@ -173,7 +172,6 @@ impl FormSchema {
         let canon = CanonSchema {
             schema_version: self.schema_version,
             pdf_sha256: self.pdf_sha256.trim().to_ascii_lowercase(),
-            title: &self.title,
             page_count: self.page_count,
             fields: sorted
                 .into_iter()
@@ -200,12 +198,54 @@ impl FormSchema {
     }
 
     /// Lowercase hex SHA-256 digest of [`Self::canonical_json`].
-    /// Any change to schema metadata or any field item changes this digest.
+    /// Excludes mutable filename `title` so exported `form-map.json` matches `/fill` stamps;
+    /// any change to PDF binding or any field item changes this digest.
     pub fn canonical_sha256_hex(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(self.canonical_json().as_bytes());
         hex::encode(hasher.finalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema(title: &str, max_length: Option<usize>) -> FormSchema {
+        FormSchema {
+            schema_version: FORM_SCHEMA_VERSION,
+            pdf_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            title: title.to_owned(),
+            page_count: 1,
+            fields: vec![FormSchemaField {
+                id: "applicant_name".to_owned(),
+                page_number: 1,
+                label: "Name".to_owned(),
+                rect: FillRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 16.0,
+                },
+                field_type: FormFieldType::Text,
+                max_length,
+                required: true,
+                font_size_pt: 10.0,
+                color: "#0033cc".to_owned(),
+                align: FillTextAlign::Left,
+            }],
+        }
+    }
+
+    #[test]
+    fn canonical_hash_ignores_title_and_detects_field_edits() {
+        let a = sample_schema("", Some(80));
+        let b = sample_schema("renamed-form.pdf", Some(80));
+        let tampered = sample_schema("", Some(81));
+        assert_eq!(a.canonical_sha256_hex(), b.canonical_sha256_hex());
+        assert_ne!(a.canonical_sha256_hex(), tampered.canonical_sha256_hex());
     }
 }
 

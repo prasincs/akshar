@@ -54,7 +54,7 @@
         <div class="body">
             <h1>Local Zero-Wasm PDF Verification</h1>
             <p class="sub">Runs entirely on this device without WebAssembly or network uploads.</p>
-            <p class="warn">UNAUTHENTICATED v1 DEMO — No issuer signature. Do not rely on this page alone as legal proof of identity.</p>
+            <p class="warn">UNAUTHENTICATED v1 DEMO — No issuer signature. Do not rely on this page alone as legal proof of identity.<br /><strong>यो पेजले डिजिटल फाइलको ह्यास मात्र जाँच्छ — छापिएको कागज वा व्यक्तिको पहिचान प्रमाणित गर्दैन।</strong></p>
             <noscript><p class="warn">JavaScript is disabled. Cannot parse QR fragments or compute local SHA-256 without JavaScript.</p></noscript>
             <dl id="details" hidden>
                 <dt>Self-asserted label (UNVERIFIED)</dt><dd><code id="issuer" dir="ltr"></code></dd>
@@ -148,7 +148,6 @@
                 return JSON.stringify({
                     schema_version: Number(raw.schema_version || 0),
                     pdf_sha256: String(raw.pdf_sha256 || "").trim().toLowerCase(),
-                    title: String(raw.title || ""),
                     page_count: Number(raw.page_count || 0),
                     fields: fields.map(function (f) {
                         var r = f.rect || {};
@@ -243,9 +242,9 @@
                     return window.crypto.subtle.digest("SHA-256", buf).then(function (digestBuf) {
                         if (seq !== opSeq || !target) return;
                         var hex = hexOf(digestBuf);
-                        resultEl.className = hex.startsWith(target) ? "result ok" : "result err";
+                        resultEl.className = hex.startsWith(target) ? "result note" : "result err";
                         resultEl.textContent = hex.startsWith(target)
-                            ? "File SHA-256 prefix matches QR stamp (file match only — issuer & signer identity NOT verified)." + pdfNote
+                            ? "Unsigned hash match only (issuer & signer identity NOT verified; does not verify printed paper)." + pdfNote
                             : "Mismatch: file SHA-256 starts with " + hex.slice(0, target.length) + " (expected " + target + ")." + pdfNote;
                     });
                 }).catch(function () {
@@ -271,9 +270,9 @@
                     return window.crypto.subtle.digest("SHA-256", bytes).then(function (digestBuf) {
                         if (seq !== opSeq || !target) return;
                         var hex = hexOf(digestBuf);
-                        schemaResultEl.className = hex.startsWith(target) ? "result ok" : "result err";
+                        schemaResultEl.className = hex.startsWith(target) ? "result note" : "result err";
                         schemaResultEl.textContent = hex.startsWith(target)
-                            ? "Form schema + items SHA-256 matches QR stamp."
+                            ? "Unsigned schema + items hash match only (no issuer signature)."
                             : "Schema mismatch: got " + hex.slice(0, target.length) + " (expected " + target + ").";
                     });
                 }).catch(function () {
