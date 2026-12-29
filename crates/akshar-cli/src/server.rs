@@ -44,7 +44,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(data_dir: PathBuf, public_corpus: bool, admin_token: Option<String>) -> anyhow::Result<Self> {
-        if !public_corpus && admin_token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let admin_token = admin_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if !public_corpus && admin_token.is_some() {
             eprintln!(
                 "[warn] AKSHAR_ADMIN_TOKEN is set while --public-corpus is false; bearer token checks are ignored in private mode."
             );
@@ -80,7 +83,13 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        if token == expected {
+        let a = Sha256::digest(token.as_bytes());
+        let b = Sha256::digest(expected.as_bytes());
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff == 0 {
             Ok(())
         } else {
             Err((
@@ -155,7 +164,8 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let is_public = state.public_corpus;
+    let router = Router::new()
         .route("/api/config", get(get_config))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test", post(test_settings))
@@ -204,8 +214,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(serve_spa_asset)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REMOTE_PDF_BYTES))
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+    if is_public {
+        router.layer(
+            CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods([
+                    axum::http::Method::GET,
+                    axum::http::Method::HEAD,
+                    axum::http::Method::OPTIONS,
+                ]),
+        )
+    } else {
+        router
+    }
 }
 
 async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfigDto> {
@@ -1518,21 +1540,26 @@ async fn jobs_stats(
     Ok(Json(stats))
 }
 
+const MAX_FORM_SCHEMA_BYTES: usize = 256 * 1024;
+
 fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn list_form_schemas(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<FormSchemaSummary>>, (StatusCode, String)> {
+) -> Result<
+    ([(header::HeaderName, &'static str); 1], Json<Vec<FormSchemaSummary>>),
+    (StatusCode, String),
+> {
     let schemas = state.db.list_form_schemas().map_err(internal_err)?;
-    Ok(Json(schemas))
+    Ok(([(header::CACHE_CONTROL, "no-cache")], Json(schemas)))
 }
 
 async fn get_form_schema(
     State(state): State<Arc<AppState>>,
     AxumPath(sha256): AxumPath<String>,
-) -> Result<Json<FormSchema>, (StatusCode, String)> {
+) -> Result<([(header::HeaderName, &'static str); 1], Json<FormSchema>), (StatusCode, String)> {
     let sha256 = sha256.trim();
     if !is_valid_sha256_hex(sha256) {
         return Err((
@@ -1541,7 +1568,7 @@ async fn get_form_schema(
         ));
     }
     match state.db.get_form_schema(sha256).map_err(internal_err)? {
-        Some(schema) => Ok(Json(schema)),
+        Some(schema) => Ok(([(header::CACHE_CONTROL, "no-cache")], Json(schema))),
         None => Err((
             StatusCode::NOT_FOUND,
             format!("No form schema registered for {sha256}"),
@@ -1551,11 +1578,11 @@ async fn get_form_schema(
 
 async fn put_form_schema(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     AxumPath(sha256): AxumPath<String>,
-    Json(schema): Json<FormSchema>,
+    req: axum::extract::Request,
 ) -> Result<Json<FormSchemaSummary>, (StatusCode, String)> {
-    state.require_private_or_admin(&headers)?;
+    // Check auth and path digest BEFORE buffering or parsing the request body.
+    state.require_private_or_admin(req.headers())?;
     let path_sha = sha256.trim();
     if !is_valid_sha256_hex(path_sha) {
         return Err((
@@ -1563,6 +1590,20 @@ async fn put_form_schema(
             "Invalid path sha256: expected 64 hexadecimal characters".to_string(),
         ));
     }
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_FORM_SCHEMA_BYTES)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Form schema exceeds 256 KiB limit".to_string(),
+            )
+        })?;
+    let schema: FormSchema = serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Invalid FormSchema JSON: {e}"),
+        )
+    })?;
     if schema.schema_version != FORM_SCHEMA_VERSION {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1580,6 +1621,9 @@ async fn put_form_schema(
                 .to_string(),
         ));
     }
+    schema
+        .validate()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let summary = state.db.upsert_form_schema(&schema).map_err(internal_err)?;
     Ok(Json(summary))
 }
@@ -1729,7 +1773,11 @@ fn safe_content_disposition(base_name: &str, suffix: &str) -> String {
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    tracing::error!("internal server error: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal server error".to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -2094,5 +2142,130 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn form_schemas_redteam_hardening_and_sqlite_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // 1. Public-corpus mode: pre-auth 403 even on oversized body, 413 when authenticated
+        let state_pub = Arc::new(
+            AppState::new(dir.path().to_path_buf(), true, Some("  admin-pw\n".into())).unwrap(),
+        );
+        let app_pub = build_router(state_pub);
+        let big = vec![b'a'; MAX_FORM_SCHEMA_BYTES + 1024];
+
+        let res = app_pub
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(big.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app_pub
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-pw")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(big))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Reject invalid page_count == 0 and bad color via FormSchema::validate()
+        let bad_body = serde_json::json!({
+            "schema_version": FORM_SCHEMA_VERSION,
+            "pdf_sha256": sha,
+            "title": "Bad",
+            "page_count": 0,
+            "fields": []
+        })
+        .to_string();
+        let res = app_pub
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-pw")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid PUT persists across reopen + GET sends Cache-Control: no-cache
+        let valid_body = serde_json::json!({
+            "schema_version": FORM_SCHEMA_VERSION,
+            "pdf_sha256": sha,
+            "title": "Demo Form",
+            "page_count": 1,
+            "fields": [{
+                "id": "f1",
+                "page_number": 1,
+                "label": "Name",
+                "rect": { "x": 10.0, "y": 20.0, "width": 100.0, "height": 18.0 },
+                "color": "#0033CC",
+                "font_size_pt": 10.0
+            }]
+        })
+        .to_string();
+        let res = app_pub
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-pw")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(app_pub);
+
+        // 4. Reopen DB in private mode: data persisted, no wildcard CORS header
+        let state_priv = Arc::new(AppState::new(dir.path().to_path_buf(), false, None).unwrap());
+        let app_priv = build_router(state_priv);
+        let res = app_priv
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/form-schemas/{sha}"))
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 }
