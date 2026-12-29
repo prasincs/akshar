@@ -131,37 +131,53 @@
             }
 
             function toCp(v) {
-                var n = Number(v);
-                return isFinite(n) ? Math.round(n * 100) : 0;
+                var n = Math.fround(Number(v));
+                if (!isFinite(n)) return 0;
+                var p = n * 100;
+                return (p < 0 ? -Math.round(-p) : Math.round(p)) || 0;
+            }
+
+            function onlyKeys(obj, allowed) {
+                if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+                return Object.keys(obj).every(function (k) { return allowed.indexOf(k) !== -1; });
             }
 
             function canonicalSchemaJson(raw) {
-                var fields = Array.isArray(raw.fields) ? raw.fields.slice() : [];
+                if (!onlyKeys(raw, ["schema_version", "pdf_sha256", "title", "page_count", "fields"])) throw new Error("unexpected schema keys");
+                var pdfSha = String(raw.pdf_sha256 || "").trim().toLowerCase();
+                if (!/^[0-9a-f]{64}$/.test(pdfSha) || !pdfSha.startsWith(expectedPrefix)) throw new Error("pdf mismatch");
+                var fields = Array.isArray(raw.fields) ? raw.fields.slice() : null;
+                if (!fields) throw new Error("invalid fields");
+                var fKeys = ["id", "page_number", "label", "rect", "field_type", "max_length", "required", "font_size_pt", "color", "align"];
+                fields.forEach(function (f) {
+                    if (!onlyKeys(f, fKeys) || !onlyKeys(f.rect, ["x", "y", "width", "height"])) throw new Error("unexpected field keys");
+                    if (f.max_length !== undefined && f.max_length !== null && !Number.isInteger(f.max_length)) throw new Error("bad max_length");
+                });
                 fields.sort(function (a, b) {
                     var dp = Number(a.page_number || 0) - Number(b.page_number || 0);
                     if (dp !== 0) return dp;
                     var ia = String(a.id || ""), ib = String(b.id || "");
                     if (ia !== ib) return ia < ib ? -1 : 1;
-                    var ra = a.rect || {}, rb = b.rect || {};
+                    var ra = a.rect, rb = b.rect;
                     return (toCp(ra.x) - toCp(rb.x)) || (toCp(ra.y) - toCp(rb.y)) || (toCp(ra.width) - toCp(rb.width)) || (toCp(ra.height) - toCp(rb.height));
                 });
                 return JSON.stringify({
-                    schema_version: Number(raw.schema_version || 0),
-                    pdf_sha256: String(raw.pdf_sha256 || "").trim().toLowerCase(),
-                    page_count: Number(raw.page_count || 0),
+                    schema_version: Number(raw.schema_version),
+                    pdf_sha256: pdfSha,
+                    page_count: Number(raw.page_count),
                     fields: fields.map(function (f) {
-                        var r = f.rect || {};
+                        var r = f.rect;
                         return {
-                            id: String(f.id || ""),
-                            page_number: Number(f.page_number || 0),
-                            label: String(f.label || ""),
+                            id: String(f.id),
+                            page_number: Number(f.page_number),
+                            label: String(f.label),
                             rect: { x: toCp(r.x), y: toCp(r.y), width: toCp(r.width), height: toCp(r.height) },
-                            field_type: String(f.field_type || "text"),
-                            max_length: f.max_length === undefined || f.max_length === null ? null : Number(f.max_length),
+                            field_type: f.field_type === undefined ? "text" : String(f.field_type),
+                            max_length: f.max_length === undefined || f.max_length === null ? null : f.max_length,
                             required: Boolean(f.required),
                             font_size_cp: toCp(f.font_size_pt === undefined ? 10 : f.font_size_pt),
-                            color: String(f.color || "#0033cc").trim().toLowerCase(),
-                            align: String(f.align || "left")
+                            color: (f.color === undefined ? "#0033cc" : String(f.color)).trim().toLowerCase(),
+                            align: f.align === undefined ? "left" : String(f.align)
                         };
                     })
                 });
@@ -178,10 +194,11 @@
                 var raw = window.location.hash || "";
                 if (raw.startsWith("#")) raw = raw.slice(1);
                 if (!raw) { showError("No #zkp=v1 fragment found. Scan an akshar QR stamp to open this verifier."); return; }
-                if (raw.length > 512) { showError("QR fragment exceeds the 512-character safety limit."); return; }
+                if (!/^[\x21-\x7e]{1,512}$/.test(raw)) { showError("QR fragment must be 1-512 printable ASCII characters."); return; }
                 var parts = raw.split("&");
                 if (parts[0] !== "zkp=v1") { showError("Unsupported QR link format (expected exact zkp=v1 prefix)."); return; }
                 var kv = Object.create(null);
+                kv.zkp = "v1";
                 for (var i = 1; i < parts.length; i++) {
                     var eq = parts[i].indexOf("=");
                     if (eq <= 0) { showError("Malformed token in QR fragment."); return; }
@@ -197,10 +214,10 @@
                 var digest = kv.d || "";
                 if (!/^[0-9a-fA-F]{16,64}$/.test(digest)) { showError("Invalid or missing document hash in QR link (minimum 16 hex characters required)."); return; }
                 var schemaDigest = kv.s === undefined ? "" : kv.s;
-                if (mode === "schema_attest" && !schemaDigest) { showError("Schema attestation mode requires an s= schema hash."); return; }
-                if (schemaDigest && !/^[0-9a-fA-F]{16,64}$/.test(schemaDigest)) { showError("Invalid schema hash in QR link (minimum 16 hex characters required)."); return; }
+                if (mode === "schema_attest" && kv.s === undefined) { showError("Schema attestation mode requires an s= schema hash."); return; }
+                if (kv.s !== undefined && !/^[0-9a-fA-F]{16,64}$/.test(kv.s)) { showError("Invalid schema hash in QR link (minimum 16 hex characters required)."); return; }
                 var answersDigest = kv.a === undefined ? "" : kv.a;
-                if (answersDigest && !/^[0-9a-fA-F]{16,64}$/.test(answersDigest)) { showError("Invalid answers hash in QR link (minimum 16 hex characters required)."); return; }
+                if (kv.a !== undefined && !/^[0-9a-fA-F]{16,64}$/.test(kv.a)) { showError("Invalid answers hash in QR link (minimum 16 hex characters required)."); return; }
                 var nul = kv.n === undefined ? "demo" : kv.n;
                 if (!/^[A-Za-z0-9-]{1,36}$/.test(nul)) { showError("Invalid reference token in QR fragment."); return; }
 

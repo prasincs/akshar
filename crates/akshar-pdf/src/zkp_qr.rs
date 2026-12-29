@@ -102,13 +102,18 @@ pub struct ZkpQrLink {
 /// - `n` (optional, defaults to `"demo"` when omitted) must be `1..=36` ASCII chars in `[A-Za-z0-9-]` (fits full UUIDv4/UUIDv7 without truncation).
 pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let trimmed = hash.strip_prefix('#').unwrap_or(hash);
-    if trimmed.is_empty() || trimmed.len() > 512 {
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || !trimmed.bytes().all(|b| matches!(b, 0x21..=0x7E))
+    {
         return None;
     }
     let mut parts = trimmed.split('&');
     if parts.next() != Some("zkp=v1") {
         return None;
     }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert("zkp");
     let mut mode = None;
     let mut issuer = None;
     let mut doc_sha_prefix = None;
@@ -117,7 +122,7 @@ pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let mut short_nullifier = None;
     for pair in parts {
         let (k, v) = pair.split_once('=')?;
-        if k.is_empty() {
+        if k.is_empty() || !seen.insert(k) {
             return None;
         }
         match k {
@@ -743,6 +748,12 @@ mod tests {
             )
             .is_none()
         );
+        // Round 3 hardening: duplicate zkp=, duplicate unknown key, non-ASCII, empty s=/a=
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&zkp=v2").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&x=1&x=2").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&s=").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&a=").is_none());
+        assert!(parse_zkp_verification_hash("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&x=ने").is_none());
         let oversized = format!("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&x={}", "a".repeat(600));
         assert!(parse_zkp_verification_hash(&oversized).is_none());
     }
