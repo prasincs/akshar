@@ -11,8 +11,8 @@ use crate::issue_report::{
 use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
-    EmbeddedFontBytes, FillError, FillField, FillRect, FillRequest, FillTextAlign, PdfFormPage,
-    fill_pdf, inspect_form_fields, render_page_png,
+    EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
+    FillTextAlign, PdfFormPage, fill_pdf, inspect_form_fields, render_page_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -81,6 +81,110 @@ struct EditorField {
     field_type: FormFieldType,
     max_length: Option<usize>,
     required: bool,
+    /// Session-local only (never stored in localStorage or FormSchema).
+    image_data: Option<Arc<Vec<u8>>>,
+    image_preview_url: Option<String>,
+}
+
+/// Remove bright/white paper background pixels from a scanned ink image (thumbprint/signature)
+/// on an offscreen canvas so printed form borders stay visible underneath via PDF `/SMask`.
+async fn process_image_bytes(
+    raw_bytes: &[u8],
+    mime: &str,
+    remove_white_bg: bool,
+) -> Result<(Vec<u8>, String), String> {
+    if !remove_white_bg {
+        let url = blob_url(raw_bytes, mime)?;
+        return Ok((raw_bytes.to_vec(), url));
+    }
+    let src_url = blob_url(raw_bytes, mime)?;
+    let result = async {
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or_else(|| "Browser document unavailable".to_string())?;
+        let img = document
+            .create_element("img")
+            .map_err(js_error)?
+            .dyn_into::<web_sys::HtmlImageElement>()
+            .map_err(|e| js_error(e.into()))?;
+        img.set_src(&src_url);
+        let load_promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let ok = wasm_bindgen::closure::Closure::once(move |_: web_sys::Event| {
+                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+            });
+            let err = wasm_bindgen::closure::Closure::once(move |_: web_sys::Event| {
+                let _ = reject.call1(
+                    &wasm_bindgen::JsValue::NULL,
+                    &wasm_bindgen::JsValue::from_str("Could not decode image"),
+                );
+            });
+            img.set_onload(Some(ok.as_ref().unchecked_ref()));
+            img.set_onerror(Some(err.as_ref().unchecked_ref()));
+            ok.forget();
+            err.forget();
+        });
+        JsFuture::from(load_promise).await.map_err(js_error)?;
+        let nat_w = img.natural_width();
+        let nat_h = img.natural_height();
+        if nat_w == 0 || nat_h == 0 {
+            return Err("Image has zero dimensions.".to_string());
+        }
+        // Cap working canvas at 1200px on longest side for fast mobile processing.
+        let scale = (1200.0_f64 / f64::from(nat_w.max(nat_h))).min(1.0);
+        let w = (f64::from(nat_w) * scale).round().max(1.0) as u32;
+        let h = (f64::from(nat_h) * scale).round().max(1.0) as u32;
+        let canvas = document
+            .create_element("canvas")
+            .map_err(js_error)?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|e| js_error(e.into()))?;
+        canvas.set_width(w);
+        canvas.set_height(h);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(js_error)?
+            .ok_or_else(|| "Canvas 2D context unavailable".to_string())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|e| js_error(e.into()))?;
+        ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, 0.0, 0.0, w as f64, h as f64)
+            .map_err(js_error)?;
+        let img_data = ctx
+            .get_image_data(0.0, 0.0, w as f64, h as f64)
+            .map_err(js_error)?;
+        let mut pixels = img_data.data().0;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let lum = (u16::from(px[0]) * 299 + u16::from(px[1]) * 587 + u16::from(px[2]) * 114) / 1000;
+            if lum >= 205 {
+                px[3] = 0;
+            }
+        }
+        let cleaned = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+            wasm_bindgen::Clamped(&pixels),
+            w,
+            h,
+        )
+        .map_err(js_error)?;
+        ctx.put_image_data(&cleaned, 0.0, 0.0).map_err(js_error)?;
+        let data_url = canvas.to_data_url_with_type("image/png").map_err(js_error)?;
+        let png_bytes = decode_data_url_base64(&data_url)?;
+        let out_url = blob_url(&png_bytes, "image/png")?;
+        Ok((png_bytes, out_url))
+    }
+    .await;
+    let _ = web_sys::Url::revoke_object_url(&src_url);
+    result
+}
+
+fn decode_data_url_base64(data_url: &str) -> Result<Vec<u8>, String> {
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| "Invalid canvas data URL".to_string())?;
+    let binary = web_sys::window()
+        .ok_or_else(|| "No browser window".to_string())?
+        .atob(b64)
+        .map_err(js_error)?;
+    Ok(binary.bytes().collect())
 }
 
 fn editor_fields_to_schema(
@@ -154,6 +258,8 @@ fn schema_to_editor_fields(schema: FormSchema, pages: &[PdfFormPage]) -> Vec<Edi
                 field_type: sf.field_type,
                 max_length: sf.max_length,
                 required: sf.required,
+                image_data: None,
+                image_preview_url: None,
             })
         })
         .collect()
@@ -465,6 +571,8 @@ pub fn PdfFillPage() -> impl IntoView {
                                     },
                                     max_length: None,
                                     required: false,
+                                    image_data: None,
+                                    image_preview_url: None,
                                 })
                                 .collect(),
                         );
@@ -509,6 +617,8 @@ pub fn PdfFillPage() -> impl IntoView {
                     field_type: FormFieldType::Text,
                     max_length: None,
                     required: false,
+                    image_data: None,
+                    image_preview_url: None,
                 })
             });
             selected.set(Some(id));
@@ -708,6 +818,21 @@ pub fn PdfFillPage() -> impl IntoView {
                     .map(|f| f.answer.clone())
                     .collect()
             }),
+            images: fields.with_untracked(|all| {
+                all.iter()
+                    .filter(|f| f.field_type.is_manual_only())
+                    .filter_map(|f| {
+                        let bytes = f.image_data.as_ref()?;
+                        Some(FillImage {
+                            id: f.answer.id.clone(),
+                            page_number: f.answer.page_number,
+                            rect: f.answer.rect,
+                            data: bytes.as_ref().clone(),
+                            fit: FillImageFit::Contain,
+                        })
+                    })
+                    .collect()
+            }),
             ..Default::default()
         };
         let print_window = if action == "print" {
@@ -868,11 +993,15 @@ pub fn PdfFillPage() -> impl IntoView {
             },
             fields: saved_fields,
         };
+        let op_gen = saved_forms::begin_draft_save(&did);
         let seq = save_sequence.get_value() + 1;
         save_sequence.set_value(seq);
 
         // Fast path: PDF bytes already committed in IndexedDB for this draft.
         if pdf_persisted_for_draft.get_value().as_deref() == Some(did.as_str()) {
+            if !saved_forms::can_commit_draft_save(&did, op_gen) {
+                return;
+            }
             match saved_forms::save_form_record(record) {
                 Ok(()) => save_status.set(SaveStatus::Saved),
                 Err(err) => {
@@ -890,8 +1019,8 @@ pub fn PdfFillPage() -> impl IntoView {
         spawn_local(async move {
             // Commit PDF bytes to IndexedDB first so Library never points at an unresumable entry.
             if let Err(err) = saved_forms::save_pdf_bytes(&did, &pdf_bytes).await {
-                if save_sequence.try_get_value() == Some(seq)
-                    && save_enabled.try_get_untracked() == Some(true)
+                if saved_forms::can_commit_draft_save(&did, op_gen)
+                    && save_sequence.try_get_value() == Some(seq)
                 {
                     let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
                     let _ = error.try_set(Some(format!(
@@ -900,28 +1029,25 @@ pub fn PdfFillPage() -> impl IntoView {
                 }
                 return;
             }
-            // If the page unmounted while awaiting IDB, do not touch disposed signals;
-            // still persist metadata and log loudly if storage rejects it.
-            let Some(live_seq) = save_sequence.try_get_value() else {
-                if let Err(err) = saved_forms::save_form_record(record) {
+            // Check lifetime-independent coordinator BEFORE committing metadata so a stale
+            // save after opt-out (even after unmount) can never resurrect deleted answers.
+            if !saved_forms::can_commit_draft_save(&did, op_gen) {
+                return;
+            }
+            if let Err(err) = saved_forms::save_form_record(record) {
+                if save_sequence.try_get_value() == Some(seq) {
+                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                    let _ = error.try_set(Some(err));
+                } else {
                     web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
                         "Failed persisting saved form metadata after unmount: {err}"
                     )));
                 }
                 return;
-            };
-            if live_seq != seq || save_enabled.try_get_untracked() != Some(true) {
-                return;
             }
-            pdf_persisted_for_draft.set_value(Some(did));
-            match saved_forms::save_form_record(record) {
-                Ok(()) => {
-                    let _ = save_status.try_set(SaveStatus::Saved);
-                }
-                Err(err) => {
-                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
-                    let _ = error.try_set(Some(err));
-                }
+            if save_sequence.try_get_value() == Some(seq) {
+                pdf_persisted_for_draft.set_value(Some(did));
+                let _ = save_status.try_set(SaveStatus::Saved);
             }
         });
     });
@@ -1049,6 +1175,8 @@ pub fn PdfFillPage() -> impl IntoView {
                                 field_type: f.field_type,
                                 max_length: f.max_length,
                                 required: f.required,
+                                image_data: None,
+                                image_preview_url: None,
                             })
                             .collect(),
                     );
@@ -1391,6 +1519,8 @@ pub fn PdfFillPage() -> impl IntoView {
                     field_type: FormFieldType::Text,
                     max_length: None,
                     required: false,
+                    image_data: None,
+                    image_preview_url: None,
                 });
             });
             selected.set(Some(id.clone()));
@@ -1561,11 +1691,14 @@ pub fn PdfFillPage() -> impl IntoView {
                                         .or_else(|| draft_id.get_untracked());
                                     pdf_persisted_for_draft.set_value(None);
                                     if let Some(id) = target_id {
+                                        let op_gen = saved_forms::begin_draft_delete(&id);
                                         save_status.set(SaveStatus::Saving);
                                         spawn_local(async move {
                                             // Delete IndexedDB bytes first so sensitive PDFs are never orphaned.
                                             if let Err(err) = saved_forms::delete_pdf_bytes(&id).await {
-                                                if save_sequence.try_get_value() == Some(seq) {
+                                                if saved_forms::can_commit_draft_delete(&id, op_gen)
+                                                    && save_sequence.try_get_value() == Some(seq)
+                                                {
                                                     let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
                                                     let _ = error.try_set(Some(format!(
                                                         "Could not remove saved PDF: {err}"
@@ -1573,21 +1706,31 @@ pub fn PdfFillPage() -> impl IntoView {
                                                 }
                                                 return;
                                             }
-                                            if save_sequence.try_get_value() != Some(seq) {
+                                            // Check lifetime-independent coordinator (NOT disposed signals)
+                                            // so unmounting /fill mid-delete still removes localStorage answers.
+                                            if !saved_forms::can_commit_draft_delete(&id, op_gen) {
                                                 return;
                                             }
                                             match saved_forms::delete_form_record(&id) {
                                                 Ok(()) => {
-                                                    let _ = save_status.try_set(SaveStatus::Off);
-                                                    let _ = notice.try_set(Some(
-                                                        "Removed saved form from Library.".into(),
-                                                    ));
+                                                    if save_sequence.try_get_value() == Some(seq) {
+                                                        let _ = save_status.try_set(SaveStatus::Off);
+                                                        let _ = notice.try_set(Some(
+                                                            "Removed saved form from Library.".into(),
+                                                        ));
+                                                    }
                                                 }
                                                 Err(err) => {
-                                                    let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
-                                                    let _ = error.try_set(Some(format!(
-                                                        "Could not remove saved form metadata: {err}"
-                                                    )));
+                                                    if save_sequence.try_get_value() == Some(seq) {
+                                                        let _ = save_status.try_set(SaveStatus::Failed(err.clone()));
+                                                        let _ = error.try_set(Some(format!(
+                                                            "Could not remove saved form metadata: {err}"
+                                                        )));
+                                                    } else {
+                                                        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                                                            "Failed removing saved form metadata after unmount: {err}"
+                                                        )));
+                                                    }
                                                 }
                                             }
                                         });
@@ -1667,6 +1810,8 @@ pub fn PdfFillPage() -> impl IntoView {
                                 field_type: FormFieldType::Checkbox,
                                 max_length: None,
                                 required: false,
+                                image_data: None,
+                                image_preview_url: None,
                             });
                         });
                         selected.set(Some(id));
@@ -1964,17 +2109,48 @@ fn FieldOverlay(
                 format!("left:{}%;top:{}%;width:{}%;height:{}%;--answer-color:{};--answer-align:{};--answer-size:{}cqw;pointer-events:{};",
                     r.x/p.width_pt*100.0,r.y/p.height_pt*100.0,r.width/p.width_pt*100.0,r.height/p.height_pt*100.0,f.answer.color,f.answer.align.as_str(),f.answer.font_size_pt/p.width_pt*100.0,if placing.get() { "none" } else { "auto" })
             })).unwrap_or_default()>
-            <textarea data-testid="pdf-fill-answer" node_ref=input_ref spellcheck="false" wrap="off"
-                aria-label=move || field().map(|f| f.label).unwrap_or_else(|| "Answer".into())
-                placeholder=move || field().map(|f| f.label).unwrap_or_default()
-                prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
-                on:focus=move |_| selected.set(Some(id.get_value()))
-                on:click=move |ev| ev.stop_propagation()
-                on:keydown=move |ev| ev.stop_propagation()
-                on:input=move |ev| {
-                    let value=api::event_target_value(&ev);
-                    fields.update(|all| { if let Some(f)=all.iter_mut().find(|f| f.answer.id==id.get_value()) { f.answer.text=value; } });
-                } />
+            <Show
+                when=move || field().is_some_and(|f| f.field_type.is_manual_only())
+                fallback=move || view! {
+                    <textarea data-testid="pdf-fill-answer" node_ref=input_ref spellcheck="false" wrap="off"
+                        aria-label=move || field().map(|f| f.label).unwrap_or_else(|| "Answer".into())
+                        placeholder=move || field().map(|f| f.label).unwrap_or_default()
+                        prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
+                        on:focus=move |_| selected.set(Some(id.get_value()))
+                        on:click=move |ev| ev.stop_propagation()
+                        on:keydown=move |ev| ev.stop_propagation()
+                        on:input=move |ev| {
+                            let value=api::event_target_value(&ev);
+                            fields.update(|all| { if let Some(f)=all.iter_mut().find(|f| f.answer.id==id.get_value()) { f.answer.text=value; } });
+                        } />
+                }
+            >
+                <div
+                    class="pdf-fill-field-placeholder"
+                    data-testid="pdf-fill-image-overlay"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        selected.set(Some(id.get_value()));
+                    }
+                >
+                    <Show
+                        when=move || field().and_then(|f| f.image_preview_url).is_some()
+                        fallback=move || view! {
+                            <span>{move || match field().map(|f| f.field_type) {
+                                Some(FormFieldType::Thumbprint) => "Thumbprint (demo)",
+                                Some(FormFieldType::Signature) => "Signature (demo)",
+                                _ => "Photo",
+                            }}</span>
+                        }
+                    >
+                        <img
+                            class="pdf-fill-field-img"
+                            src=move || field().and_then(|f| f.image_preview_url).unwrap_or_default()
+                            alt=move || field().map(|f| f.label).unwrap_or_else(|| "Uploaded image".into())
+                        />
+                    </Show>
+                </div>
+            </Show>
             <Show when=move || selected.get()==Some(id.get_value())>
                 <button class="pdf-fill-move" aria-label="Move field; position can also be changed in field settings" title="Drag to move" tabindex="-1"
                     on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,false)) on:click=move |ev| ev.stop_propagation()>"⠿"</button>
@@ -2089,9 +2265,16 @@ fn FieldInspector(
                         } />
                     "Required field"
                 </label>
-                <label>"Answer"<textarea class="input" data-testid="pdf-fill-inspector-answer" wrap="off"
-                    prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
-                    on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
+                <Show
+                    when=move || field().is_some_and(|f| f.field_type.is_manual_only())
+                    fallback=move || view! {
+                        <label>"Answer"<textarea class="input" data-testid="pdf-fill-inspector-answer" wrap="off"
+                            prop:value=move || field().map(|f| f.answer.text).unwrap_or_default()
+                            on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
+                    }
+                >
+                    <ImageFieldControls fields=fields selected=selected />
+                </Show>
                 <div class="pdf-fill-size-controls">
                     <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
                         prop:value=move || field().map(|f| f.answer.font_size_pt.to_string()).unwrap_or_default()
@@ -2133,6 +2316,220 @@ fn FieldInspector(
                 }>"Remove field"</button>
             </fieldset>
         </Show>
+    }
+}
+
+#[component]
+fn ImageFieldControls(
+    fields: RwSignal<Vec<EditorField>>,
+    selected: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let field = move || {
+        fields.with(|all| {
+            all.iter()
+                .find(|f| Some(&f.answer.id) == selected.get().as_ref())
+                .cloned()
+        })
+    };
+    let remove_bg = RwSignal::new(true);
+    let img_error = RwSignal::new(Option::<String>::None);
+    let sig_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let drawing = RwSignal::new(false);
+    let last_pt = StoredValue::new(Option::<(f64, f64)>::None);
+
+    let set_image = move |bytes: Vec<u8>, url: String| {
+        let Some(id) = selected.get_untracked() else {
+            let _ = web_sys::Url::revoke_object_url(&url);
+            return;
+        };
+        fields.update(|all| {
+            if let Some(f) = all.iter_mut().find(|f| f.answer.id == id) {
+                if let Some(old) = f.image_preview_url.replace(url) {
+                    let _ = web_sys::Url::revoke_object_url(&old);
+                }
+                f.image_data = Some(Arc::new(bytes));
+            }
+        });
+    };
+
+    let clear_image = move |_| {
+        let Some(id) = selected.get_untracked() else {
+            return;
+        };
+        fields.update(|all| {
+            if let Some(f) = all.iter_mut().find(|f| f.answer.id == id) {
+                if let Some(old) = f.image_preview_url.take() {
+                    let _ = web_sys::Url::revoke_object_url(&old);
+                }
+                f.image_data = None;
+            }
+        });
+    };
+
+    let on_upload = move |ev: web_sys::Event| {
+        let Some(file) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+            .and_then(|i| i.files())
+            .and_then(|f| f.get(0))
+        else {
+            return;
+        };
+        let mime = file.type_();
+        let clean_bg = remove_bg.get_untracked()
+            && field().is_some_and(|f| {
+                matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature)
+            });
+        img_error.set(None);
+        spawn_local(async move {
+            let res = async {
+                let buf = JsFuture::from(file.array_buffer()).await.map_err(js_error)?;
+                let raw = js_sys::Uint8Array::new(&buf).to_vec();
+                let resolved_mime = if mime == "image/jpeg" || mime == "image/jpg" {
+                    "image/jpeg"
+                } else {
+                    "image/png"
+                };
+                process_image_bytes(&raw, resolved_mime, clean_bg).await
+            }
+            .await;
+            match res {
+                Ok((bytes, url)) => set_image(bytes, url),
+                Err(msg) => img_error.set(Some(msg)),
+            }
+        });
+    };
+
+    let canvas_pt = move |ev: &web_sys::PointerEvent| -> Option<(f64, f64)> {
+        let canvas = sig_canvas_ref.get()?;
+        let rect = canvas.get_bounding_client_rect();
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let x = (f64::from(ev.client_x()) - rect.left()) * (f64::from(canvas.width()) / rect.width());
+        let y = (f64::from(ev.client_y()) - rect.top()) * (f64::from(canvas.height()) / rect.height());
+        Some((x, y))
+    };
+
+    let clear_canvas = move |_| {
+        if let Some(canvas) = sig_canvas_ref.get()
+            && let Ok(Some(ctx)) = canvas.get_context("2d")
+            && let Ok(ctx) = ctx.dyn_into::<web_sys::CanvasRenderingContext2d>()
+        {
+            ctx.clear_rect(0.0, 0.0, f64::from(canvas.width()), f64::from(canvas.height()));
+        }
+    };
+
+    let apply_canvas = move |_| {
+        let Some(canvas) = sig_canvas_ref.get() else {
+            return;
+        };
+        match canvas
+            .to_data_url_with_type("image/png")
+            .map_err(js_error)
+            .and_then(|url| decode_data_url_base64(&url))
+            .and_then(|bytes| {
+                let url = blob_url(&bytes, "image/png")?;
+                Ok((bytes, url))
+            }) {
+            Ok((bytes, url)) => {
+                img_error.set(None);
+                set_image(bytes, url);
+            }
+            Err(msg) => img_error.set(Some(msg)),
+        }
+    };
+
+    view! {
+        <div class="pdf-fill-image-controls">
+            <p class="pdf-fill-demo-warn" role="note" data-testid="pdf-fill-demo-warning">
+                {move || match field().map(|f| f.field_type) {
+                    Some(FormFieldType::Thumbprint) =>
+                        "Demo · Not audited — most Nepali offices require a wet-ink thumbprint on the printed paper form. Uploaded scans stay only in this browser tab (never saved to Library or shared schemas).",
+                    Some(FormFieldType::Signature) =>
+                        "Demo · Not audited — visual ink only, not a cryptographic PAdES signature. Stays only in this browser tab.",
+                    _ =>
+                        "Demo · Not audited — image stays only in this browser tab (never saved to Library or shared schemas).",
+                }}
+            </p>
+            <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>
+                <label style="display:flex;align-items:center;gap:.4rem;font-size:.82rem;margin-bottom:.4rem;">
+                    <input
+                        type="checkbox"
+                        data-testid="pdf-fill-remove-white-bg"
+                        prop:checked=move || remove_bg.get()
+                        on:change=move |ev| {
+                            let checked = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).is_some_and(|i| i.checked());
+                            remove_bg.set(checked);
+                        }
+                    />
+                    "Remove white paper background (transparent ink)"
+                </label>
+            </Show>
+            <label>
+                "Upload PNG/JPEG"
+                <input
+                    type="file"
+                    accept="image/png,image/jpeg"
+                    data-testid="pdf-fill-image-upload"
+                    on:change=on_upload
+                />
+            </label>
+            <Show when=move || field().is_some_and(|f| f.field_type == FormFieldType::Signature)>
+                <div style="margin-top:.4rem;">
+                    <span style="font-size:.8rem;color:var(--ink-muted);">"Or draw signature (demo):"</span>
+                    <canvas
+                        node_ref=sig_canvas_ref
+                        class="pdf-fill-sig-pad"
+                        width="360"
+                        height="110"
+                        data-testid="pdf-fill-signature-pad"
+                        on:pointerdown=move |ev| {
+                            if let Some(pt) = canvas_pt(&ev) {
+                                drawing.set(true);
+                                last_pt.set_value(Some(pt));
+                                if let Some(c) = sig_canvas_ref.get() {
+                                    let _ = c.set_pointer_capture(ev.pointer_id());
+                                }
+                            }
+                        }
+                        on:pointermove=move |ev| {
+                            if !drawing.get_untracked() {
+                                return;
+                            }
+                            if let (Some(prev), Some(next), Some(canvas)) =
+                                (last_pt.get_value(), canvas_pt(&ev), sig_canvas_ref.get())
+                                && let Ok(Some(ctx)) = canvas.get_context("2d")
+                                && let Ok(ctx) = ctx.dyn_into::<web_sys::CanvasRenderingContext2d>()
+                            {
+                                let color = field().map(|f| f.answer.color).unwrap_or_else(|| "#0033CC".into());
+                                ctx.set_stroke_style_str(&color);
+                                ctx.set_line_width(2.5);
+                                ctx.set_line_cap("round");
+                                ctx.set_line_join("round");
+                                ctx.begin_path();
+                                ctx.move_to(prev.0, prev.1);
+                                ctx.line_to(next.0, next.1);
+                                ctx.stroke();
+                                last_pt.set_value(Some(next));
+                            }
+                        }
+                        on:pointerup=move |_| { drawing.set(false); last_pt.set_value(None); }
+                        on:pointercancel=move |_| { drawing.set(false); last_pt.set_value(None); }
+                    />
+                    <div class="pdf-fill-check-row">
+                        <button type="button" class="btn btn-sm btn-primary" data-testid="pdf-fill-sig-apply" on:click=apply_canvas>"Apply signature"</button>
+                        <button type="button" class="btn btn-sm" data-testid="pdf-fill-sig-clear" on:click=clear_canvas>"Clear pad"</button>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || field().is_some_and(|f| f.image_data.is_some())>
+                <button type="button" class="btn btn-sm" data-testid="pdf-fill-image-clear" on:click=clear_image>"Clear image"</button>
+            </Show>
+            <Show when=move || img_error.get().is_some()>
+                <p class="pdf-fill-error" role="alert">{move || img_error.get().unwrap_or_default()}</p>
+            </Show>
+        </div>
     }
 }
 

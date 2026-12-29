@@ -230,18 +230,42 @@ fn printed_blanks(
             if marker_count < minimum || chars.is_empty() {
                 continue;
             }
-            let span_len = end - start;
-            let width = label.rect.width * span_len as f32 / chars.len() as f32;
+            let prefix: String = chars[..start].iter().collect();
+            // Weight Devanagari/Preeti label glyphs heavier than narrow dots/spaces so the
+            // blank box starts at the actual dot leader instead of overlapping the label tail.
+            let char_weight = |c: char| -> f32 {
+                if c.is_whitespace() || matches!(c, '.' | ',' | ':' | ';' | '!' | '\'' | '"' | '`' | '‘' | '’') {
+                    0.35
+                } else if matches!(c, '=' | '-' | '_' | '–' | '—') {
+                    0.50
+                } else if c.is_ascii() {
+                    0.72
+                } else {
+                    1.0
+                }
+            };
+            let total_weight: f32 = chars.iter().copied().map(char_weight).sum();
+            let start_weight: f32 = chars[..start].iter().copied().map(char_weight).sum();
+            let end_weight: f32 = chars[..end].iter().copied().map(char_weight).sum();
+            let width = if total_weight > 0.0 {
+                label.rect.width * (end_weight - start_weight) / total_weight
+            } else {
+                label.rect.width * (end - start) as f32 / chars.len() as f32
+            };
             if width < 18.0 || label.rect.height > 40.0 {
                 continue;
             }
+            let x_offset = if total_weight > 0.0 {
+                label.rect.width * start_weight / total_weight
+            } else {
+                label.rect.width * start as f32 / chars.len() as f32
+            };
             let rect = FillRect {
-                x: label.rect.x + label.rect.width * start as f32 / chars.len() as f32,
+                x: label.rect.x + x_offset,
                 y: (label.rect.y - 6.0).max(0.0),
                 width,
                 height: (label.rect.height + 3.0).clamp(18.0, 32.0),
             };
-            let prefix: String = chars[..start].iter().collect();
             let clean_prefix = label_spans
                 .get(idx)
                 .map(|s| {
@@ -284,13 +308,23 @@ fn colon_trailing_blanks(
     let right_margin = (page.width_pt - 40.0).max(200.0);
     for span in spans {
         let text = span.text.trim();
-        let has_inline_dash = text.ends_with(":-")
-            || text.ends_with(":–")
-            || text.ends_with("ः-")
-            || text.ends_with("ः–")
-            || text.ends_with("–");
+        // If a grouped line contains a dotted/underscore leader earlier on the line
+        // (e.g. "बाबुको नामः–........ ना.प्र.प. जारी मिति :–"), inspect only the trailing
+        // label segment after the last leader run.
+        let trailing_text = text
+            .rsplit("...")
+            .next()
+            .and_then(|s| s.rsplit(". . .").next())
+            .and_then(|s| s.rsplit("___").next())
+            .unwrap_or(text)
+            .trim();
+        let has_inline_dash = trailing_text.ends_with(":-")
+            || trailing_text.ends_with(":–")
+            || trailing_text.ends_with("ः-")
+            || trailing_text.ends_with("ः–")
+            || trailing_text.ends_with("–");
         let mid_y = span.rect.y + span.rect.height * 0.5;
-        let has_adjacent_dash = (text.ends_with(':') || text.ends_with('ः'))
+        let has_adjacent_dash = (trailing_text.ends_with(':') || trailing_text.ends_with('ः'))
             && spans.iter().any(|other| {
                 matches!(other.text.trim(), "–" | "-" | "—")
                     && (other.rect.y + other.rect.height * 0.5 - mid_y).abs() <= 8.0
@@ -299,23 +333,20 @@ fn colon_trailing_blanks(
             });
         // Require either a colon+dash (`:-` / `:–`) or Nepali visarga `ः` so plain
         // English `Label:` inside clipped/table cells is not falsely turned into a blank.
-        let ends_with_form_colon = has_inline_dash || has_adjacent_dash || text.ends_with('ः');
-        if !ends_with_form_colon || (text.contains('.') && text.matches('.').count() >= 4) {
+        let ends_with_form_colon = has_inline_dash || has_adjacent_dash || trailing_text.ends_with('ः');
+        if !ends_with_form_colon || (trailing_text.contains('.') && trailing_text.matches('.').count() >= 5) {
             continue;
         }
         // Only handle pure labels ending in colon (or colon + dash), not prose or standalone dashes.
-        if text == "–" || text == "-" || text == ":" || span.rect.height > 28.0 {
+        if trailing_text == "–" || trailing_text == "-" || trailing_text == ":" || span.rect.height > 28.0 {
             continue;
         }
         let name = clean_label(
-            text.trim_end_matches(['-', '–', '—', ':', 'ः', ' '])
+            trailing_text
+                .trim_end_matches(['-', '–', '—', ':', 'ः', ' '])
                 .trim(),
         );
         if !meaningful_label(&name) || manual_only(&name) || name.contains(['।', '॥']) {
-            continue;
-        }
-        // Skip if this span already contains a dotted blank (handled by printed_blanks).
-        if text.contains("..") || text.contains(". .") || text.contains("__") {
             continue;
         }
         let mut x = span.rect.x + span.rect.width + 4.0;
@@ -1822,5 +1853,37 @@ mod tests {
         assert_eq!(rows[1].label, "बुँदा (२)");
         assert_eq!(rows[2].label, "बुँदा (३)");
         assert!(rows[0].rect.width > 450.0);
+    }
+
+    #[test]
+    fn detects_trailing_colon_dash_after_dotted_leader_and_shifts_dot_box_right() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let geom = vec![Label {
+            rect: FillRect {
+                x: 60.0,
+                y: 268.0,
+                width: 370.0,
+                height: 14.0,
+            },
+            text: "हालमा मेरो बसोबास भएको ठाउँः .................... मेरो ना.प्र.नं. :–".into(),
+        }];
+        let printed = printed_blanks(&geom, &geom, &geom, &page);
+        assert_eq!(printed.len(), 1);
+        assert!(
+            printed[0].rect.x > 190.0,
+            "expected weighted dot-box start past label tail, got {}",
+            printed[0].rect.x
+        );
+        let trailing = colon_trailing_blanks(&geom, &geom, &page);
+        assert_eq!(trailing.len(), 1);
+        assert!(
+            trailing[0].label.contains("ना.प्र.नं"),
+            "expected trailing label 'ना.प्र.नं', got {:?}",
+            trailing[0].label
+        );
     }
 }

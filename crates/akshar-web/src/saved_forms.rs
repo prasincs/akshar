@@ -119,6 +119,65 @@ pub fn remove_record(records: &mut Vec<SavedFormRecord>, id: &str) {
     records.retain(|r| r.meta.id != id);
 }
 
+/// Lifetime-independent per-draft persistence coordinator.
+///
+/// Tracks generation tokens and explicit opt-out outside Leptos component owners so
+/// unmounting `/fill` mid-operation can never leave deleted answer metadata behind
+/// or let a stale delayed save resurrect a deleted draft.
+#[derive(Debug, Default)]
+pub struct DraftCoordinator {
+    entries: std::collections::HashMap<String, (u64, bool)>,
+}
+
+impl DraftCoordinator {
+    pub fn begin_save(&mut self, draft_id: &str) -> u64 {
+        let entry = self.entries.entry(draft_id.to_owned()).or_insert((0, false));
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = false;
+        entry.0
+    }
+
+    pub fn begin_delete(&mut self, draft_id: &str) -> u64 {
+        let entry = self.entries.entry(draft_id.to_owned()).or_insert((0, true));
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = true;
+        entry.0
+    }
+
+    pub fn can_commit_save(&self, draft_id: &str, generation: u64) -> bool {
+        self.entries
+            .get(draft_id)
+            .is_some_and(|&(cur, opted_out)| cur == generation && !opted_out)
+    }
+
+    pub fn can_commit_delete(&self, draft_id: &str, generation: u64) -> bool {
+        self.entries
+            .get(draft_id)
+            .is_some_and(|&(cur, opted_out)| cur == generation && opted_out)
+    }
+}
+
+thread_local! {
+    static DRAFT_COORDINATOR: std::cell::RefCell<DraftCoordinator> =
+        std::cell::RefCell::new(DraftCoordinator::default());
+}
+
+pub fn begin_draft_save(draft_id: &str) -> u64 {
+    DRAFT_COORDINATOR.with(|c| c.borrow_mut().begin_save(draft_id))
+}
+
+pub fn begin_draft_delete(draft_id: &str) -> u64 {
+    DRAFT_COORDINATOR.with(|c| c.borrow_mut().begin_delete(draft_id))
+}
+
+pub fn can_commit_draft_save(draft_id: &str, generation: u64) -> bool {
+    DRAFT_COORDINATOR.with(|c| c.borrow().can_commit_save(draft_id, generation))
+}
+
+pub fn can_commit_draft_delete(draft_id: &str, generation: u64) -> bool {
+    DRAFT_COORDINATOR.with(|c| c.borrow().can_commit_delete(draft_id, generation))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn now_ms() -> f64 {
     js_sys::Date::now()
@@ -528,5 +587,27 @@ mod tests {
         remove_record(&mut records, "new");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].meta.id, "old");
+    }
+
+    #[test]
+    fn coordinator_prevents_stale_save_and_allows_delete_after_unmount() {
+        let mut coord = DraftCoordinator::default();
+        // 1. User saves draft containing answers (IDB write in flight).
+        let save_gen = coord.begin_save("draft-1");
+        assert!(coord.can_commit_save("draft-1", save_gen));
+
+        // 2. User disables Save state to Library while IDB save is pending.
+        let del_gen = coord.begin_delete("draft-1");
+
+        // 3. Editor unmounts — coordinator state persists independently of signals.
+        // 4. Deletion completes -> still allowed to remove metadata.
+        assert!(coord.can_commit_delete("draft-1", del_gen));
+        // 5. Delayed save resolves later -> must NOT resurrect deleted metadata.
+        assert!(!coord.can_commit_save("draft-1", save_gen));
+
+        // 6. If user re-enables saving later, stale delete must NOT wipe new save.
+        let save_gen_2 = coord.begin_save("draft-1");
+        assert!(!coord.can_commit_delete("draft-1", del_gen));
+        assert!(coord.can_commit_save("draft-1", save_gen_2));
     }
 }

@@ -37,6 +37,8 @@
 .pdf-fill-field-img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; border: 1px dashed #7b99cf; background: #edf4ff33; }
 .pdf-fill-field-placeholder { display: grid; place-items: center; width: 100%; height: 100%; font-size: .7rem; color: #5f6f8d; border: 1px dashed #7b99cf; background: #edf4ff55; box-sizing: border-box; text-align: center; }
 .pdf-fill-check-row { display: flex; gap: .35rem; margin-bottom: .5rem; }
+.pdf-fill-demo-warn { margin: .45rem 0; padding: .5rem .6rem; border-radius: 6px; font-size: .78rem; line-height: 1.35; color: #92400e; background: #fffbeb; border: 1px solid #fcd34d; }
+.pdf-fill-sig-pad { width: 100%; height: 110px; border: 1px solid var(--border); border-radius: 6px; background: #ffffff; touch-action: none; cursor: crosshair; display: block; margin: .4rem 0; }
 .pdf-fill-field textarea::placeholder { color: #5f6f8d; opacity: .8; }
 .pdf-fill-field.selected textarea, .pdf-fill-field textarea:focus { border: 1px solid #2457bf; outline: 2px solid #2457bf44; background: #f8fbff80; }
 .pdf-fill-move, .pdf-fill-resize { position: absolute; display: grid; place-items: center; width: 23px; height: 23px; padding: 0; border: 1px solid white; border-radius: 4px; background: #2457bf; color: white; line-height: 1; font-size: 16px; touch-action: none; user-select: none; }
