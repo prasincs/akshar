@@ -153,7 +153,8 @@ async fn process_image_bytes(
             .map_err(js_error)?;
         let mut pixels = img_data.data().0;
         for px in pixels.as_chunks_mut::<4>().0 {
-            let lum = (u16::from(px[0]) * 299 + u16::from(px[1]) * 587 + u16::from(px[2]) * 114) / 1000;
+            let lum =
+                (u32::from(px[0]) * 299 + u32::from(px[1]) * 587 + u32::from(px[2]) * 114) / 1000;
             if lum >= 205 {
                 px[3] = 0;
             }
@@ -180,11 +181,28 @@ fn decode_data_url_base64(data_url: &str) -> Result<Vec<u8>, String> {
         .split_once(',')
         .map(|(_, rest)| rest)
         .ok_or_else(|| "Invalid canvas data URL".to_string())?;
-    let binary = web_sys::window()
-        .ok_or_else(|| "No browser window".to_string())?
-        .atob(b64)
-        .map_err(js_error)?;
-    Ok(binary.bytes().collect())
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in b64.bytes() {
+        let val: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("Invalid base64 byte in data URL: {b}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn editor_fields_to_schema(
@@ -2367,15 +2385,23 @@ fn ImageFieldControls(
     };
 
     let on_upload = move |ev: web_sys::Event| {
-        let Some(file) = ev
+        let Some(input) = ev
             .target()
             .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-            .and_then(|i| i.files())
-            .and_then(|f| f.get(0))
         else {
             return;
         };
-        let mime = file.type_();
+        let Some(file) = input.files().and_then(|f| f.get(0)) else {
+            return;
+        };
+        input.set_value("");
+        if file.size() > (10 * 1024 * 1024) as f64 {
+            img_error.set(Some("Image exceeds the 10 MB upload limit.".to_string()));
+            return;
+        }
+        let Some(target_id) = selected.get_untracked() else {
+            return;
+        };
         let clean_bg = remove_bg.get_untracked()
             && field().is_some_and(|f| {
                 matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature)
@@ -2385,17 +2411,27 @@ fn ImageFieldControls(
             let res = async {
                 let buf = JsFuture::from(file.array_buffer()).await.map_err(js_error)?;
                 let raw = js_sys::Uint8Array::new(&buf).to_vec();
-                let resolved_mime = if mime == "image/jpeg" || mime == "image/jpg" {
+                let resolved_mime = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "image/png"
+                } else if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
                     "image/jpeg"
                 } else {
-                    "image/png"
+                    return Err("Only PNG and JPEG images are supported.".to_string());
                 };
                 process_image_bytes(&raw, resolved_mime, clean_bg).await
             }
             .await;
             match res {
-                Ok((bytes, url)) => set_image(bytes, url),
-                Err(msg) => img_error.set(Some(msg)),
+                Ok((bytes, url)) => {
+                    if selected.try_get_untracked().flatten().as_deref() != Some(target_id.as_str()) {
+                        let _ = web_sys::Url::revoke_object_url(&url);
+                        return;
+                    }
+                    set_image(bytes, url);
+                }
+                Err(msg) => {
+                    let _ = img_error.try_set(Some(msg));
+                }
             }
         });
     };
@@ -2424,6 +2460,14 @@ fn ImageFieldControls(
         let Some(canvas) = sig_canvas_ref.get() else {
             return;
         };
+        if let Ok(Some(ctx)) = canvas.get_context("2d")
+            && let Ok(ctx) = ctx.dyn_into::<web_sys::CanvasRenderingContext2d>()
+            && let Ok(data) = ctx.get_image_data(0.0, 0.0, f64::from(canvas.width()), f64::from(canvas.height()))
+            && data.data().0.as_chunks::<4>().0.iter().all(|px| px[3] == 0)
+        {
+            img_error.set(Some("Draw a signature before applying.".to_string()));
+            return;
+        }
         match canvas
             .to_data_url_with_type("image/png")
             .map_err(js_error)
