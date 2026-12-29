@@ -3,7 +3,7 @@
 //! by default unless the user opts in on `/fill` or via `?save=1`.
 
 use crate::form_schema::FormFieldType;
-use akshar_pdf::{FillRect, pdf_sha256_hex};
+use akshar_pdf::{FillRect, FillTextAlign, pdf_sha256_hex};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
@@ -21,6 +21,8 @@ pub struct SavedFormField {
     pub text: String,
     pub font_size_pt: f32,
     pub color: String,
+    #[serde(default)]
+    pub align: FillTextAlign,
     pub label: String,
     pub suggested: bool,
     #[serde(default)]
@@ -439,6 +441,7 @@ mod tests {
             text: text.into(),
             font_size_pt: 10.0,
             color: "#0033CC".into(),
+            align: FillTextAlign::Left,
             label: id.into(),
             suggested: true,
             field_type: FormFieldType::Text,

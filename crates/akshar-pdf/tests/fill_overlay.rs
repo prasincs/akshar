@@ -1,7 +1,7 @@
 //! Generated fixtures only: no user documents, identifiers, or addresses.
 use akshar_pdf::{
-    EmbeddedFontBytes, FillField, FillRect, FillRequest, extract_document_from_bytes, fill_pdf,
-    inspect_form_pages, render_page_png,
+    EmbeddedFontBytes, FillField, FillImage, FillImageFit, FillRect, FillRequest, FillTextAlign,
+    extract_document_from_bytes, fill_pdf, inspect_form_pages, render_page_png,
 };
 use lopdf::{Document, Object, Stream, dictionary};
 use std::sync::Arc;
@@ -90,6 +90,7 @@ fn answer() -> FillField {
         text: "Demo Applicant".into(),
         font_size_pt: 12.,
         color: "#0033CC".into(),
+        align: FillTextAlign::Left,
     }
 }
 
@@ -460,4 +461,538 @@ fn compact_14pt_single_line_field_accepts_12pt_nepali_and_latin() {
         .unwrap_or_else(|e| panic!("expected 14pt box to fit 12pt {text:?}, got {e}"));
         assert_eq!(filled.report.filled_fields.len(), 1);
     }
+}
+
+fn blue_ink_centroid_x(source: &[u8], output: &[u8], rect: FillRect) -> (f32, usize) {
+    let before = image::load_from_memory(&render_page_png(source, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let after = image::load_from_memory(&render_page_png(output, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let mut sum_x = 0.0_f64;
+    let mut count = 0usize;
+    for (x, y, pixel) in after.enumerate_pixels() {
+        if pixel != before.get_pixel(x, y) {
+            assert!(
+                x as f32 >= rect.x - 1. && x as f32 <= rect.x + rect.width + 1.,
+                "changed x={x}, y={y} outside rect {rect:?}"
+            );
+            assert!(
+                y as f32 >= rect.y - 1. && y as f32 <= rect.y + rect.height + 1.,
+                "changed x={x}, y={y} outside rect {rect:?}"
+            );
+            sum_x += x as f64;
+            count += 1;
+        }
+    }
+    assert!(count > 10, "expected visible ink inside {rect:?}");
+    ((sum_x / count as f64) as f32, count)
+}
+
+#[test]
+fn text_alignment_left_center_right_shifts_ink_centroid_within_rect() {
+    let source = fixture(0, false, 1);
+    let rect = FillRect {
+        x: 80.0,
+        y: 120.0,
+        width: 300.0,
+        height: 30.0,
+    };
+    let mut centroids = Vec::new();
+    for align in [
+        FillTextAlign::Left,
+        FillTextAlign::Center,
+        FillTextAlign::Right,
+    ] {
+        let field = FillField {
+            rect,
+            text: "ABC".into(),
+            align,
+            ..answer()
+        };
+        let filled = fill_pdf(
+            &source,
+            &FillRequest {
+                fields: vec![field],
+                ..Default::default()
+            },
+            &fonts(),
+        )
+        .unwrap();
+        assert_eq!(filled.report.filled_fields[0].align, align);
+        let (cx, _) = blue_ink_centroid_x(&source, &filled.pdf_bytes, rect);
+        centroids.push(cx);
+    }
+    assert!(
+        centroids[0] + 60.0 < centroids[1] && centroids[1] + 60.0 < centroids[2],
+        "expected left < center < right centroids, got {centroids:?}"
+    );
+}
+
+#[test]
+fn checkmark_and_cross_marks_render_without_missing_glyph_in_compact_boxes() {
+    let source = fixture(0, false, 1);
+    for (idx, mark) in ["✓", "✔", "☑", "×", "✕", "✖", "✗", "✘", "☒"]
+        .iter()
+        .enumerate()
+    {
+        let rect = FillRect {
+            x: 80.0 + (idx as f32) * 30.0,
+            y: 180.0,
+            width: 14.0,
+            height: 14.0,
+        };
+        let field = FillField {
+            id: format!("chk_{idx}"),
+            rect,
+            text: (*mark).to_owned(),
+            font_size_pt: 12.0,
+            align: FillTextAlign::Center,
+            ..answer()
+        };
+        // Follow each mark with a text field to confirm stroke state is reset.
+        let text_field = FillField {
+            id: format!("txt_{idx}"),
+            rect: FillRect {
+                x: 80.0,
+                y: 220.0,
+                width: 160.0,
+                height: 24.0,
+            },
+            text: "After Mark".into(),
+            ..answer()
+        };
+        let filled = fill_pdf(
+            &source,
+            &FillRequest {
+                fields: vec![field, text_field],
+                ..Default::default()
+            },
+            &fonts(),
+        )
+        .unwrap_or_else(|e| panic!("mark {mark:?} failed: {e}"));
+        assert_eq!(filled.report.filled_fields.len(), 2);
+        let before = image::load_from_memory(&render_page_png(&source, 1, 72.).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let after = image::load_from_memory(&render_page_png(&filled.pdf_bytes, 1, 72.).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let mut mark_pixels = 0usize;
+        for y in (rect.y as u32)..((rect.y + rect.height) as u32) {
+            for x in (rect.x as u32)..((rect.x + rect.width) as u32) {
+                if after.get_pixel(x, y) != before.get_pixel(x, y) {
+                    mark_pixels += 1;
+                }
+            }
+        }
+        assert!(mark_pixels >= 10, "mark {mark:?} produced no visible ink");
+    }
+}
+
+fn encode_png_rgba(img: &image::RgbaImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    image::DynamicImage::ImageRgba8(img.clone())
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn encode_jpeg_rgb(img: &image::RgbImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    image::DynamicImage::ImageRgb8(img.clone())
+        .write_to(&mut cursor, image::ImageFormat::Jpeg)
+        .unwrap();
+    out
+}
+
+#[test]
+fn transparent_png_signature_preserves_underlying_printed_line_across_rotations() {
+    // 40x20 transparent PNG with a single vertical blue stroke at x=20.
+    let mut sig = image::RgbaImage::from_pixel(40, 20, image::Rgba([0, 0, 0, 0]));
+    for y in 2..18 {
+        sig.put_pixel(20, y, image::Rgba([0, 51, 204, 255]));
+        sig.put_pixel(21, y, image::Rgba([0, 51, 204, 255]));
+    }
+    let png_bytes = encode_png_rgba(&sig);
+
+    for rotation in [0, 90, 180, 270] {
+        // Draw a red horizontal line right through the middle of where the signature lands.
+        let mut doc = Document::load_mem(&fixture(rotation, true, 1)).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let pages = inspect_form_pages(&fixture(rotation, true, 1)).unwrap();
+        let rect = FillRect {
+            x: 100.0,
+            y: 300.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let (pw, ph) = (pages[0].width_pt, pages[0].height_pt);
+        let [x0, y0, x1, y1] = [10.0_f32, 20.0, 580.0, 750.0];
+        let (a, b, c, d, e, f) = match rotation {
+            90 => (0., 1., -1., 0., x1, y0),
+            180 => (-1., 0., 0., -1., x1, y1),
+            270 => (0., -1., 1., 0., x0, y1),
+            _ => (1., 0., 0., 1., x0, y0),
+        };
+        let line_pdf_y = ph - (rect.y + rect.height * 0.5);
+        let line_stream = doc.add_object(Stream::new(
+            dictionary! {},
+            format!(
+                "q\n{a} {b} {c} {d} {e} {f} cm\n1 0 0 RG 2 w {} {line_pdf_y} m {} {line_pdf_y} l S\nQ\n",
+                rect.x,
+                rect.x + rect.width
+            )
+            .into_bytes(),
+        ));
+        let prefix = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+        let pop = doc.add_object(Stream::new(dictionary! {}, b"Q\n".to_vec()));
+        let mut contents: Vec<Object> = vec![Object::Reference(prefix)];
+        contents.extend(
+            doc.get_page_contents(page_id)
+                .into_iter()
+                .map(Object::Reference),
+        );
+        contents.push(Object::Reference(pop));
+        contents.push(Object::Reference(line_stream));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", contents);
+        let mut source = Vec::new();
+        doc.save_to(&mut source).unwrap();
+
+        let filled = fill_pdf(
+            &source,
+            &FillRequest {
+                fields: Vec::new(),
+                images: vec![FillImage {
+                    id: "sig_1".into(),
+                    page_number: 1,
+                    rect,
+                    data: png_bytes.clone(),
+                    fit: FillImageFit::Stretch,
+                }],
+                ..Default::default()
+            },
+            &fonts(),
+        )
+        .unwrap();
+        assert_eq!(filled.report.filled_images.len(), 1);
+        assert_eq!(filled.report.page_count, 1);
+
+        let before = image::load_from_memory(&render_page_png(&source, 1, 72.).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let after = image::load_from_memory(&render_page_png(&filled.pdf_bytes, 1, 72.).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(before.dimensions(), (pw as u32, ph as u32));
+
+        // Left side of rect along the red line should still be red (transparent PNG pixel).
+        let mid_y = (rect.y + rect.height * 0.5) as u32;
+        let transparent_sample = after.get_pixel(110, mid_y);
+        assert!(
+            transparent_sample[0] > 180 && transparent_sample[2] < 80,
+            "rot={rotation}: underlying red line was overwritten at (110, {mid_y}): {transparent_sample:?}"
+        );
+        // Middle of rect where the blue stroke lands should be blue.
+        let stroke_sample = after.get_pixel(141, mid_y);
+        assert!(
+            stroke_sample[2] > 150 && stroke_sample[0] < 80,
+            "rot={rotation}: expected blue signature stroke at (141, {mid_y}): {stroke_sample:?}"
+        );
+    }
+}
+
+#[test]
+fn opaque_jpeg_photo_contain_vs_stretch_letterboxes_inside_rect() {
+    let source = fixture(0, false, 1);
+    // Wide 60x20 solid green JPEG placed inside a square 60x60 rect.
+    let img = image::RgbImage::from_pixel(60, 20, image::Rgb([20, 160, 40]));
+    let jpeg_bytes = encode_jpeg_rgb(&img);
+    let rect = FillRect {
+        x: 100.0,
+        y: 200.0,
+        width: 60.0,
+        height: 60.0,
+    };
+
+    let contain = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "photo_contain".into(),
+                page_number: 1,
+                rect,
+                data: jpeg_bytes.clone(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap();
+    let placed_contain = contain.report.filled_images[0].placed_rect;
+    assert!((placed_contain.width - 60.0).abs() < 0.01);
+    assert!((placed_contain.height - 20.0).abs() < 0.01);
+    assert!((placed_contain.y - 220.0).abs() < 0.01);
+
+    let stretch = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "photo_stretch".into(),
+                page_number: 1,
+                rect,
+                data: jpeg_bytes,
+                fit: FillImageFit::Stretch,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap();
+    let placed_stretch = stretch.report.filled_images[0].placed_rect;
+    assert_eq!(placed_stretch, rect);
+
+    let before = image::load_from_memory(&render_page_png(&source, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let after_contain = image::load_from_memory(&render_page_png(&contain.pdf_bytes, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let after_stretch = image::load_from_memory(&render_page_png(&stretch.pdf_bytes, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+
+    // Top margin (y=205) should remain unchanged in Contain, but painted green in Stretch.
+    assert_eq!(after_contain.get_pixel(130, 205), before.get_pixel(130, 205));
+    let stretched_px = after_stretch.get_pixel(130, 205);
+    assert!(
+        stretched_px[1] > 120 && stretched_px[0] < 80,
+        "expected stretched green pixel at (130, 205), got {stretched_px:?}"
+    );
+}
+
+#[test]
+fn image_only_fill_request_and_validation_errors() {
+    let source = fixture(0, false, 1);
+    let png = encode_png_rgba(&image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([10, 20, 200, 255]),
+    ));
+
+    // Empty image data is skipped and returns identical source bytes.
+    let skipped = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "empty_img".into(),
+                page_number: 1,
+                rect: answer().rect,
+                data: Vec::new(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap();
+    assert_eq!(skipped.pdf_bytes, source);
+    assert!(skipped.report.filled_images.is_empty());
+    assert_eq!(skipped.report.skipped_field_ids, ["empty_img"]);
+
+    // Data URI serde deserialization works for PNG.
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let req: FillRequest = serde_json::from_str(&format!(
+        r#"{{"fields":[],"images":[{{"id":"sig","page_number":1,"rect":{{"x":10,"y":10,"width":20,"height":20}},"data":"data:image/png;base64,{b64}"}}]}}"#
+    ))
+    .unwrap();
+    assert_eq!(req.images[0].data, png);
+    assert_eq!(req.images[0].fit, FillImageFit::Contain);
+
+    // Duplicate ID across fields and images is rejected.
+    let dup = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![answer()],
+            images: vec![FillImage {
+                id: answer().id,
+                page_number: 1,
+                rect: FillRect {
+                    x: 80.0,
+                    y: 200.0,
+                    width: 40.0,
+                    height: 20.0,
+                },
+                data: png.clone(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(dup.code(), "INVALID_REQUEST");
+
+    // Non-image garbage bytes rejected.
+    let bad_img = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "bad".into(),
+                page_number: 1,
+                rect: answer().rect,
+                data: b"not a png or jpeg".to_vec(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(bad_img.code(), "INVALID_IMAGE");
+
+    // Invalid page and rect rejected.
+    let bad_page = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "bad_page".into(),
+                page_number: 5,
+                rect: answer().rect,
+                data: png.clone(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(bad_page.code(), "INVALID_PAGE");
+
+    let bad_rect = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "bad_rect".into(),
+                page_number: 1,
+                rect: FillRect {
+                    x: -5.0,
+                    ..answer().rect
+                },
+                data: png.clone(),
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(bad_rect.code(), "INVALID_RECT");
+
+    // Widget overlap is rejected for images too.
+    let mut doc = Document::load_mem(&source).unwrap();
+    let page = *doc.get_pages().get(&1).unwrap();
+    let widget = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+        "Rect" => vec![60.into(), 620.into(), 400.into(), 710.into()],
+    });
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Annots", vec![widget.into()]);
+    let mut widget_source = Vec::new();
+    doc.save_to(&mut widget_source).unwrap();
+    let overlap = fill_pdf(
+        &widget_source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "overlap_img".into(),
+                page_number: 1,
+                rect: answer().rect,
+                data: png,
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(overlap.code(), "INTERACTIVE_FIELD_OVERLAP");
+
+    // Oversized payload rejected (> 10 MB).
+    let oversized = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "huge".into(),
+                page_number: 1,
+                rect: answer().rect,
+                data: vec![0u8; 10 * 1024 * 1024 + 1],
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(oversized.code(), "IMAGE_TOO_LARGE");
+
+    // Decompression bomb header (5000x5000 = 25 MP > 16 MP) rejected before decode.
+    let mut bomb_png = Vec::new();
+    {
+        let mut cursor = std::io::Cursor::new(&mut bomb_png);
+        let encoder = image::codecs::png::PngEncoder::new(&mut cursor);
+        use image::ImageEncoder as _;
+        // Minimal valid PNG header with 5000x5000 dimensions would require huge raw data;
+        // write a 1x1 PNG and patch IHDR width/height + CRC32.
+        encoder
+            .write_image(&[0, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+    bomb_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+    bomb_png[20..24].copy_from_slice(&5000u32.to_be_bytes());
+    // Recompute IEEE CRC-32 over the PNG IHDR chunk type + data (bytes 12..29).
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in &bomb_png[12..29] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    bomb_png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    let bomb = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: Vec::new(),
+            images: vec![FillImage {
+                id: "bomb".into(),
+                page_number: 1,
+                rect: answer().rect,
+                data: bomb_png,
+                fit: FillImageFit::Contain,
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(bomb.code(), "IMAGE_TOO_LARGE");
 }

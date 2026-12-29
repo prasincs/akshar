@@ -120,6 +120,7 @@ mod tests {
                     required: true,
                     font_size_pt: 10.0,
                     color: "#0033CC".into(),
+                    align: Default::default(),
                 },
                 FormSchemaField {
                     id: "thumb_1".into(),
@@ -136,6 +137,7 @@ mod tests {
                     required: false,
                     font_size_pt: 10.0,
                     color: "#0033CC".into(),
+                    align: Default::default(),
                 },
             ],
         }
@@ -170,5 +172,6 @@ mod tests {
         assert!(!FormFieldType::Multiline.is_manual_only());
         assert!(!FormFieldType::Date.is_manual_only());
         assert!(!FormFieldType::Number.is_manual_only());
+        assert!(!FormFieldType::Checkbox.is_manual_only());
     }
 }

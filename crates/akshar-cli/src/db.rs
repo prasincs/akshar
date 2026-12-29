@@ -3169,6 +3169,7 @@ mod tests {
                 required: true,
                 font_size_pt: 10.0,
                 color: "#0033CC".to_string(),
+                align: Default::default(),
             }],
         };
 
@@ -3203,6 +3204,7 @@ mod tests {
             required: false,
             font_size_pt: 10.0,
             color: "#0033CC".to_string(),
+            align: Default::default(),
         });
         let updated = db.upsert_form_schema(&schema_v2).unwrap();
         assert_eq!(updated.pdf_sha256, sha_lower);

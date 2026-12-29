@@ -434,6 +434,7 @@ pub fn autofill_fields(fields: &[SuggestedField], profile: &FillProfile) -> Vec<
                 text: value.to_owned(),
                 font_size_pt: 11.0,
                 color: "#0033CC".to_owned(),
+                align: Default::default(),
             })
         })
         .collect()

@@ -127,6 +127,8 @@ export interface FillProfile {
 }
 
 export type FillExportEncoding = "unicode" | "preeti_legacy";
+export type FillTextAlign = "left" | "center" | "right";
+export type FillImageFit = "contain" | "stretch";
 
 export interface FillField {
   id: string;
@@ -135,10 +137,21 @@ export interface FillField {
   text: string;
   font_size_pt?: number;
   color?: string;
+  align?: FillTextAlign;
+}
+
+export interface FillImage {
+  id: string;
+  page_number: number;
+  rect: FillRect;
+  /** Raw base64 or data:image/{png,jpeg};base64,... */
+  data: string;
+  fit?: FillImageFit;
 }
 
 export interface FillRequest {
   fields: FillField[];
+  images?: FillImage[];
   encoding?: FillExportEncoding;
 }
 
