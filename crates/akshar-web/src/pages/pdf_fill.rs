@@ -208,6 +208,28 @@ fn decode_data_url_base64(data_url: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn remove_field_by_id(
+    fields: RwSignal<Vec<EditorField>>,
+    selected: RwSignal<Option<String>>,
+    id: &str,
+) {
+    fields.update(|all| {
+        all.retain(|f| {
+            if f.answer.id == id {
+                if let Some(url) = f.image_preview_url.as_deref() {
+                    let _ = web_sys::Url::revoke_object_url(url);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    });
+    if selected.get_untracked().as_deref() == Some(id) {
+        selected.set(None);
+    }
+}
+
 fn editor_fields_to_schema(
     pdf_sha256: String,
     title: String,
@@ -432,6 +454,7 @@ pub fn PdfFillPage() -> impl IntoView {
     let selected = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(1usize);
     let default_font_size = RwSignal::new(10.0f32);
+    let toolbar_open = RwSignal::new(true);
     let save_enabled = RwSignal::new(
         query.get_untracked().get("save").as_deref() == Some("1")
             || query.get_untracked().get("saved").is_some(),
@@ -1097,6 +1120,32 @@ pub fn PdfFillPage() -> impl IntoView {
     });
 
     // Keep scanned QR banner in sync across live #hash edits/navigation.
+    // Delete the selected field with Delete/Backspace when focus is not inside a text control.
+    let key_delete_listener = window_event_listener(ev::keydown, move |ev| {
+        if previewing.get_untracked() {
+            return;
+        }
+        let key = ev.key();
+        if key != "Delete" && key != "Backspace" {
+            return;
+        }
+        let is_editing = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+            .is_some_and(|el| {
+                let tag = el.tag_name().to_ascii_uppercase();
+                tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || el.is_content_editable()
+            });
+        if is_editing {
+            return;
+        }
+        if let Some(id) = selected.get_untracked() {
+            ev.prevent_default();
+            remove_field_by_id(fields, selected, &id);
+        }
+    });
+    on_cleanup(move || key_delete_listener.remove());
+
     let hashchange_listener = window_event_listener(leptos::ev::hashchange, move |_| {
         let hash = web_sys::window()
             .and_then(|w| w.location().hash().ok())
@@ -1931,7 +1980,22 @@ pub fn PdfFillPage() -> impl IntoView {
             <Show when=move || notice.get().is_some()><p class="pdf-fill-notice" role="status">{move || notice.get().unwrap_or_default()}</p></Show>
             <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
             <Show when=move || !pages.get().is_empty()>
-                <div class="pdf-fill-toolbar" role="toolbar" aria-label="PDF Fill & Sign tools">
+                <div
+                    class="pdf-fill-toolbar"
+                    class:collapsed=move || !toolbar_open.get()
+                    role="toolbar"
+                    aria-label="PDF Fill & Sign tools"
+                >
+                    <button
+                        type="button"
+                        class="btn btn-sm pdf-fill-toolbar-toggle"
+                        data-testid="pdf-fill-toolbar-toggle"
+                        aria-expanded=move || if toolbar_open.get() { "true" } else { "false" }
+                        title="Show or hide drawing and sizing tools"
+                        on:click=move |_| toolbar_open.update(|v| *v = !*v)
+                    >
+                        {move || if toolbar_open.get() { "Tools ▾" } else { "Tools ▸" }}
+                    </button>
                     <div class="pdf-fill-tool-strip" role="group" aria-label="Insert tools">
                         <button
                             class="pdf-fill-tool-btn"
@@ -2376,20 +2440,33 @@ fn FieldChoice(
     let field =
         move || fields.with(|all| all.iter().find(|f| f.answer.id == id.get_value()).cloned());
     view! {
-        <button class="pdf-fill-field-choice" data-testid="pdf-fill-field-choice"
-            class:active=move || selected.get() == Some(id.get_value())
-            disabled=move || previewing.get()
-            on:click=move |_| {
-                if let Some(field) = field() {
-                    if current_page.get_untracked() != field.answer.page_number {
-                        render_original.run(field.answer.page_number);
+        <div class="pdf-fill-field-row">
+            <button class="pdf-fill-field-choice" data-testid="pdf-fill-field-choice"
+                class:active=move || selected.get() == Some(id.get_value())
+                disabled=move || previewing.get()
+                on:click=move |_| {
+                    if let Some(field) = field() {
+                        if current_page.get_untracked() != field.answer.page_number {
+                            render_original.run(field.answer.page_number);
+                        }
+                        selected.set(Some(id.get_value()));
                     }
-                    selected.set(Some(id.get_value()));
-                }
-            }>
-            <span>{move || field().map(|f| f.label).unwrap_or_default()}</span>
-            <small>{move || field().map(|f| format!("Page {}{}", f.answer.page_number, if f.suggested { " · suggested" } else { "" })).unwrap_or_default()}</small>
-        </button>
+                }>
+                <span>{move || field().map(|f| f.label).unwrap_or_default()}</span>
+                <small>{move || field().map(|f| format!("Page {}{}", f.answer.page_number, if f.suggested { " · suggested" } else { "" })).unwrap_or_default()}</small>
+            </button>
+            <button
+                type="button"
+                class="pdf-fill-list-delete"
+                data-testid="pdf-fill-list-delete"
+                disabled=move || previewing.get()
+                aria-label="Delete field"
+                title="Delete field"
+                on:click=move |_| remove_field_by_id(fields, selected, &id.get_value())
+            >
+                "×"
+            </button>
+        </div>
     }
 }
 
@@ -2465,6 +2542,12 @@ fn FieldOverlay(
             <Show when=move || selected.get()==Some(id.get_value())>
                 <button class="pdf-fill-move" aria-label="Move field; position can also be changed in field settings" title="Drag to move" tabindex="-1"
                     on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,false)) on:click=move |ev| ev.stop_propagation()>"⠿"</button>
+                <button type="button" class="pdf-fill-delete" data-testid="pdf-fill-quick-delete" aria-label="Delete field" title="Delete field (Del)" tabindex="-1"
+                    on:pointerdown=move |ev| ev.stop_propagation()
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        remove_field_by_id(fields, selected, &id.get_value());
+                    }>"×"</button>
                 <button class="pdf-fill-resize" aria-label="Resize field; size can also be changed in field settings" title="Drag to resize" tabindex="-1"
                     on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,true)) on:click=move |ev| ev.stop_propagation()>"↘"</button>
             </Show>
@@ -2625,7 +2708,9 @@ fn FieldInspector(
                     </div>
                 </details>
                 <button class="btn" data-testid="pdf-fill-delete" on:click=move |_| {
-                    if let Some(id)=selected.get_untracked() { fields.update(|all| all.retain(|f| f.answer.id!=id)); selected.set(None); }
+                    if let Some(id) = selected.get_untracked() {
+                        remove_field_by_id(fields, selected, &id);
+                    }
                 }>"Remove field"</button>
             </fieldset>
         </Show>
