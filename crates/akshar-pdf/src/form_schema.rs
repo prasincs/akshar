@@ -128,6 +128,78 @@ impl FormSchema {
         !self.pdf_sha256.is_empty() && self.pdf_sha256.eq_ignore_ascii_case(sha256_hex.trim())
     }
 
+    /// Strict domain validation preventing SQLite `i64` wrap-around, `wasm32` `u32`
+    /// deserialization failures, duplicate/empty field IDs, and PII smuggling via `color`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != FORM_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported schema_version {} (expected {FORM_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        let sha = self.pdf_sha256.trim();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("pdf_sha256 must be 64 hexadecimal characters".to_owned());
+        }
+        if self.title.trim().is_empty()
+            || self.title.len() > 256
+            || self.title.chars().any(char::is_control)
+        {
+            return Err("title must be 1..=256 bytes without control characters".to_owned());
+        }
+        if !(1..=2_000).contains(&self.page_count) {
+            return Err("page_count must be between 1 and 2000".to_owned());
+        }
+        if self.fields.len() > 2_000 {
+            return Err("fields count exceeds maximum of 2000".to_owned());
+        }
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.fields.len());
+        for f in &self.fields {
+            if f.id.trim().is_empty() || f.id.len() > 128 || f.id.chars().any(char::is_control) {
+                return Err("field id must be 1..=128 bytes without control characters".to_owned());
+            }
+            if !seen_ids.insert(f.id.as_str()) {
+                return Err(format!("duplicate field id: {}", f.id));
+            }
+            if f.label.len() > 512 {
+                return Err(format!("field label exceeds 512 bytes for {}", f.id));
+            }
+            if !(1..=self.page_count).contains(&f.page_number) {
+                return Err(format!(
+                    "field {} page_number {} out of range 1..={}",
+                    f.id, f.page_number, self.page_count
+                ));
+            }
+            let r = f.rect;
+            if !r.x.is_finite()
+                || !r.y.is_finite()
+                || !r.width.is_finite()
+                || !r.height.is_finite()
+                || r.x < 0.0
+                || r.y < 0.0
+                || r.width <= 0.0
+                || r.height <= 0.0
+                || r.x + r.width > 14_400.0
+                || r.y + r.height > 14_400.0
+            {
+                return Err(format!("invalid rect bounds for field {}", f.id));
+            }
+            if !f.font_size_pt.is_finite() || !(4.0..=144.0).contains(&f.font_size_pt) {
+                return Err(format!("font_size_pt out of range 4..=144 for field {}", f.id));
+            }
+            if f.color.len() != 7
+                || !f.color.starts_with('#')
+                || !f.color.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(format!("color must be #RRGGBB for field {}", f.id));
+            }
+            if f.max_length.is_some_and(|n| !(1..=10_000).contains(&n)) {
+                return Err(format!("max_length must be 1..=10000 for field {}", f.id));
+            }
+        }
+        Ok(())
+    }
+
     /// Deterministic JSON representation of this schema and every field item inside it
     /// (fields sorted by `(page_number, id, rect)`, normalized lowercase hex/color, integer
     /// centipoints so Rust `serde_json` and JavaScript `JSON.stringify` emit **byte-for-byte

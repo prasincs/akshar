@@ -234,7 +234,12 @@ fn printed_blanks(
             // Weight Devanagari/Preeti label glyphs heavier than narrow dots/spaces so the
             // blank box starts at the actual dot leader instead of overlapping the label tail.
             let char_weight = |c: char| -> f32 {
-                if c.is_whitespace() || matches!(c, '.' | ',' | ':' | ';' | '!' | '\'' | '"' | '`' | '‘' | '’') {
+                if matches!(
+                    c,
+                    '\u{0901}' | '\u{0902}' | '\u{093C}' | '\u{0941}'..='\u{0948}' | '\u{094D}' | '\u{200C}' | '\u{200D}'
+                ) {
+                    0.0
+                } else if c.is_whitespace() || matches!(c, '.' | ',' | ':' | ';' | '!' | '\'' | '"' | '`' | '‘' | '’') {
                     0.35
                 } else if matches!(c, '=' | '-' | '_' | '–' | '—') {
                     0.50
