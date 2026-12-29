@@ -35,6 +35,7 @@ pub fn decode_schema_hash_fragment(hash: &str) -> Option<Result<FormSchema, Stri
                         schema.schema_version
                     ));
                 }
+                schema.validate()?;
                 Ok(schema)
             }),
     )
