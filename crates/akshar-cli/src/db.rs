@@ -159,10 +159,14 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS form_schemas (
-                pdf_sha256 TEXT PRIMARY KEY,
+                pdf_sha256 TEXT PRIMARY KEY CHECK (
+                    length(pdf_sha256) = 64
+                    AND pdf_sha256 = lower(pdf_sha256)
+                    AND pdf_sha256 NOT GLOB '*[^0-9a-f]*'
+                ),
                 title TEXT NOT NULL,
-                page_count INTEGER NOT NULL,
-                field_count INTEGER NOT NULL,
+                page_count INTEGER NOT NULL CHECK (page_count >= 1),
+                field_count INTEGER NOT NULL CHECK (field_count >= 0),
                 schema_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1842,14 +1846,15 @@ impl Database {
 
     pub fn get_form_schema(&self, sha256: &str) -> Result<Option<FormSchema>> {
         let key = sha256.trim().to_ascii_lowercase();
-        let conn = self.conn.lock().unwrap();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT schema_json FROM form_schemas WHERE LOWER(pdf_sha256) = ?1",
+        let raw: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT schema_json FROM form_schemas WHERE pdf_sha256 = ?1",
                 params![key],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         match raw {
             Some(json) => {
                 let schema: FormSchema = serde_json::from_str(&json)
@@ -1861,12 +1866,13 @@ impl Database {
     }
 
     pub fn upsert_form_schema(&self, schema: &FormSchema) -> Result<FormSchemaSummary> {
+        schema.validate().map_err(|e| anyhow::anyhow!(e))?;
         let mut normalized = schema.clone();
         normalized.pdf_sha256 = schema.pdf_sha256.trim().to_ascii_lowercase();
         let schema_json = serde_json::to_string(&normalized)?;
         let field_count = normalized.fields.len();
-        let updated_at = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        let updated_at = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO form_schemas (pdf_sha256, title, page_count, field_count, schema_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1898,7 +1904,7 @@ impl Database {
         let key = sha256.trim().to_ascii_lowercase();
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "DELETE FROM form_schemas WHERE LOWER(pdf_sha256) = ?1",
+            "DELETE FROM form_schemas WHERE pdf_sha256 = ?1",
             params![key],
         )?;
         Ok(changed > 0)
