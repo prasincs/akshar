@@ -1154,7 +1154,6 @@ pub fn PdfFillPage() -> impl IntoView {
                     } else {
                         record.meta.pdf_sha256.clone()
                     };
-                    pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
                     source.set_value(Some(Arc::new(bytes)));
                     form_id.set(Some(pdf_sha));
                     draft_id.set(Some(record.meta.id.clone()));
@@ -1200,26 +1199,34 @@ pub fn PdfFillPage() -> impl IntoView {
                     );
                     // Preserve explicit opt-out if the user unchecked saving while this load was pending.
                     if save_enabled.try_get_untracked() == Some(true) {
+                        pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
                         save_status.set(SaveStatus::Saved);
                         notice.set(Some("Resumed saved form from browser storage.".into()));
                     } else {
+                        pdf_persisted_for_draft.set_value(None);
                         save_status.set(SaveStatus::Off);
                         let del_id = saved_id.clone();
+                        let del_gen = saved_forms::begin_draft_delete(&del_id);
                         spawn_local(async move {
                             match saved_forms::delete_pdf_bytes(&del_id).await {
-                                Ok(()) => match saved_forms::delete_form_record(&del_id) {
-                                    Ok(()) => {
-                                        let _ = notice.try_set(Some(
-                                            "Resumed form with saving turned off; saved copy removed."
-                                                .into(),
-                                        ));
+                                Ok(()) => {
+                                    if !saved_forms::can_commit_draft_delete(&del_id, del_gen) {
+                                        return;
                                     }
-                                    Err(err) => {
-                                        let _ = error.try_set(Some(format!(
-                                            "Could not remove saved form metadata: {err}"
-                                        )));
+                                    match saved_forms::delete_form_record(&del_id) {
+                                        Ok(()) => {
+                                            let _ = notice.try_set(Some(
+                                                "Resumed form with saving turned off; saved copy removed."
+                                                    .into(),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let _ = error.try_set(Some(format!(
+                                                "Could not remove saved form metadata: {err}"
+                                            )));
+                                        }
                                     }
-                                },
+                                }
                                 Err(err) => {
                                     let _ = error.try_set(Some(format!(
                                         "Could not remove saved PDF: {err}"
