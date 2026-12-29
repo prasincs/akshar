@@ -127,6 +127,128 @@ impl FormSchema {
     pub fn matches_pdf_sha256(&self, sha256_hex: &str) -> bool {
         !self.pdf_sha256.is_empty() && self.pdf_sha256.eq_ignore_ascii_case(sha256_hex.trim())
     }
+    /// Deterministic JSON representation of this schema and every field item inside it
+    /// (fields sorted by `(page_number, id)`, normalized lowercase hex/color, fixed key order).
+    ///
+    /// Designed so both Rust and zero-Wasm `verify.html` produce byte-for-byte identical
+    /// input to SHA-256 when verifying a schema attestation QR stamp.
+    pub fn canonical_json(&self) -> String {
+        #[derive(Serialize)]
+        struct CanonRect {
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        }
+        #[derive(Serialize)]
+        struct CanonField<'a> {
+            id: &'a str,
+            page_number: usize,
+            label: &'a str,
+            rect: CanonRect,
+            field_type: &'static str,
+            max_length: Option<usize>,
+            required: bool,
+            font_size_pt: f32,
+            color: String,
+            align: &'static str,
+        }
+        #[derive(Serialize)]
+        struct CanonSchema<'a> {
+            schema_version: u32,
+            pdf_sha256: String,
+            page_count: usize,
+            fields: Vec<CanonField<'a>>,
+        }
+
+        fn norm_f32(v: f32) -> f32 {
+            let r = (v * 100.0).round() / 100.0;
+            if r == 0.0 { 0.0 } else { r }
+        }
+
+        let mut sorted: Vec<&FormSchemaField> = self.fields.iter().collect();
+        sorted.sort_by(|a, b| a.page_number.cmp(&b.page_number).then_with(|| a.id.cmp(&b.id)));
+        let canon = CanonSchema {
+            schema_version: self.schema_version,
+            pdf_sha256: self.pdf_sha256.trim().to_ascii_lowercase(),
+            page_count: self.page_count,
+            fields: sorted
+                .into_iter()
+                .map(|f| CanonField {
+                    id: &f.id,
+                    page_number: f.page_number,
+                    label: &f.label,
+                    rect: CanonRect {
+                        x: norm_f32(f.rect.x),
+                        y: norm_f32(f.rect.y),
+                        width: norm_f32(f.rect.width),
+                        height: norm_f32(f.rect.height),
+                    },
+                    field_type: f.field_type.as_str(),
+                    max_length: f.max_length,
+                    required: f.required,
+                    font_size_pt: norm_f32(f.font_size_pt),
+                    color: f.color.trim().to_ascii_lowercase(),
+                    align: f.align.as_str(),
+                })
+                .collect(),
+        };
+        serde_json::to_string(&canon).unwrap_or_default()
+    }
+
+    /// Lowercase hex SHA-256 digest of [`Self::canonical_json`].
+    /// Excludes mutable filename `title` so exported `form-map.json` matches `/fill` stamps;
+    /// any change to PDF binding or any field item changes this digest.
+    pub fn canonical_sha256_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.canonical_json().as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema(title: &str, max_length: Option<usize>) -> FormSchema {
+        FormSchema {
+            schema_version: FORM_SCHEMA_VERSION,
+            pdf_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            title: title.to_owned(),
+            page_count: 1,
+            fields: vec![FormSchemaField {
+                id: "applicant_name".to_owned(),
+                page_number: 1,
+                label: "Name".to_owned(),
+                rect: FillRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 16.0,
+                },
+                field_type: FormFieldType::Text,
+                max_length,
+                required: true,
+                font_size_pt: 10.0,
+                color: "#0033cc".to_owned(),
+                align: FillTextAlign::Left,
+            }],
+        }
+    }
+
+    #[test]
+    fn canonical_hash_ignores_title_and_detects_field_edits() {
+        let a = sample_schema("", Some(80));
+        let b = sample_schema("renamed-form.pdf", Some(80));
+        let tampered = sample_schema("", Some(81));
+        assert_eq!(a.canonical_sha256_hex(), b.canonical_sha256_hex());
+        assert_ne!(a.canonical_sha256_hex(), tampered.canonical_sha256_hex());
+    }
+}
+
+impl FormSchema {
     /// Strict domain validation preventing SQLite `i64` wrap-around, `wasm32` `u32`
     /// deserialization failures, duplicate/empty field IDs, and PII smuggling via `color`.
     pub fn validate(&self) -> Result<(), String> {

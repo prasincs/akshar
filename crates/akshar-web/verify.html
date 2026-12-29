@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+    <title>akshar — Lightweight QR Stamp Verifier</title>
+    <style>
+        :root {
+            --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #475569;
+            --border: #cbd5e1; --blue: #0033cc; --blue-ink: #0033cc;
+            --amber: #b45309; --amber-ink: #92400e; --teal: #0f766e; --teal-ink: #0f766e;
+            --ok: #15803d; --err: #b91c1c;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #0f172a; --card: #1e293b; --ink: #f8fafc; --muted: #cbd5e1;
+                --border: #334155; --blue-ink: #93c5fd; --amber-ink: #fcd34d;
+                --teal-ink: #5eead4; --ok: #86efac; --err: #fca5a5;
+            }
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 1.25rem; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        main { max-width: 34rem; margin: 0 auto; background: var(--card); border: 2px solid var(--border); border-radius: 12px; overflow: hidden; }
+        main[data-mode="secondary_factor"] { border-color: var(--blue-ink); }
+        main[data-mode="in_lieu"] { border-color: var(--amber-ink); }
+        main[data-mode="schema_attest"] { border-color: var(--teal-ink); }
+        .banner { padding: 0.9rem 1.1rem; font-weight: 700; color: #ffffff; background: #334155; }
+        main[data-mode="secondary_factor"] .banner { background: var(--blue); }
+        main[data-mode="in_lieu"] .banner { background: var(--amber); }
+        main[data-mode="schema_attest"] .banner { background: var(--teal); }
+        .body { padding: 1.1rem; }
+        h1 { margin: 0 0 0.25rem; font-size: 1.15rem; }
+        .sub { margin: 0 0 0.9rem; font-size: 0.85rem; color: var(--muted); }
+        .warn { margin: 0 0 1rem; padding: 0.65rem 0.8rem; border-radius: 8px; border: 1px solid var(--amber-ink); font-size: 0.86rem; color: var(--amber-ink); }
+        dl { margin: 0 0 1rem; display: grid; grid-template-columns: auto 1fr; gap: 0.45rem 0.75rem; }
+        dt { font-size: 0.82rem; color: var(--muted); }
+        dd { margin: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+        code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
+        .checker { border-top: 1px solid var(--border); padding-top: 0.95rem; margin-top: 0.95rem; }
+        label { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.4rem; }
+        input[type="file"] { width: 100%; font-size: 0.9rem; color: var(--ink); }
+        .hint { margin: 0.45rem 0 0; font-size: 0.8rem; color: var(--muted); }
+        .result { margin-top: 0.75rem; font-weight: 600; font-size: 0.92rem; }
+        .result.ok { color: var(--ok); }
+        .result.err { color: var(--err); }
+        .result.note { color: var(--amber-ink); }
+    </style>
+</head>
+<body>
+    <main id="card" data-mode="invalid">
+        <div id="banner" class="banner">akshar · QR Stamp Verifier</div>
+        <div class="body">
+            <h1>Local Zero-Wasm PDF Verification</h1>
+            <p class="sub">Runs entirely on this device without WebAssembly or network uploads.</p>
+            <p class="warn">UNAUTHENTICATED v1 DEMO — No issuer signature. Do not rely on this page alone as legal proof of identity.<br /><strong>यो पेजले डिजिटल फाइलको ह्यास मात्र जाँच्छ — छापिएको कागज वा व्यक्तिको पहिचान प्रमाणित गर्दैन।</strong></p>
+            <noscript><p class="warn">JavaScript is disabled. Cannot parse QR fragments or compute local SHA-256 without JavaScript.</p></noscript>
+            <dl id="details" hidden>
+                <dt>Self-asserted label (UNVERIFIED)</dt><dd><code id="issuer" dir="ltr"></code></dd>
+                <dt>Mode</dt><dd id="mode-text"></dd>
+                <dt>Expected PDF SHA-256 prefix</dt><dd><code id="hash" dir="ltr"></code></dd>
+                <dt id="schema-dt" hidden>Expected Schema SHA-256 prefix</dt><dd id="schema-dd" hidden><code id="schema-hash" dir="ltr"></code></dd>
+                <dt>Reference</dt><dd><code id="nul" dir="ltr"></code></dd>
+            </dl>
+            <p id="error-msg" class="result err" hidden></p>
+            <p id="short-hash-note" class="warn" hidden>Legacy 64-bit short hash (&lt; 32 hex chars). New stamps emit 128-bit prefixes to reduce birthday-collision risk.</p>
+            <div class="checker" id="checker" hidden>
+                <label for="pdf-file">Verify a PDF against this QR stamp (local SHA-256)</label>
+                <input id="pdf-file" type="file" accept="application/pdf,.pdf" />
+                <p class="hint">Embedded stamps bind to the pre-stamp input PDF (pre-PAdES /ByteRange). For a filled PDF match, hash the final PDF and use a detached QR stamp.</p>
+                <p id="check-result" class="result" role="status"></p>
+            </div>
+            <div class="checker" id="schema-checker" hidden>
+                <label for="schema-file">Verify a Form Schema JSON (fields + geometry + items)</label>
+                <input id="schema-file" type="file" accept="application/json,.json" />
+                <p class="hint">Canonicalizes field order and properties identically to Rust before hashing. Any edit to labels, rects, types, or rules fails.</p>
+                <p id="schema-result" class="result" role="status"></p>
+            </div>
+        </div>
+    </main>
+    <script>
+        (function () {
+            "use strict";
+            var card = document.getElementById("card");
+            var banner = document.getElementById("banner");
+            var details = document.getElementById("details");
+            var errEl = document.getElementById("error-msg");
+            var shortNote = document.getElementById("short-hash-note");
+            var checker = document.getElementById("checker");
+            var schemaChecker = document.getElementById("schema-checker");
+            var fileInput = document.getElementById("pdf-file");
+            var schemaInput = document.getElementById("schema-file");
+            var resultEl = document.getElementById("check-result");
+            var schemaResultEl = document.getElementById("schema-result");
+            var expectedPrefix = "";
+            var expectedSchemaPrefix = "";
+            var opSeq = 0;
+
+            function showError(msg) {
+                opSeq += 1;
+                expectedPrefix = "";
+                expectedSchemaPrefix = "";
+                fileInput.value = "";
+                schemaInput.value = "";
+                card.setAttribute("data-mode", "invalid");
+                banner.textContent = "Invalid or Unsupported QR Link";
+                details.hidden = true;
+                shortNote.hidden = true;
+                checker.hidden = true;
+                schemaChecker.hidden = true;
+                errEl.textContent = msg;
+                errEl.hidden = false;
+            }
+
+            if (window.top !== window.self) {
+                fileInput.disabled = true;
+                schemaInput.disabled = true;
+                showError("Refusing to run inside an embedded frame.");
+                return;
+            }
+
+            function hexOf(buf) {
+                var bytes = new Uint8Array(buf);
+                var hex = "";
+                for (var j = 0; j < bytes.length; j++) {
+                    hex += bytes[j].toString(16).padStart(2, "0");
+                }
+                return hex;
+            }
+
+            function normNum(v) {
+                var n = Number(v);
+                if (!isFinite(n)) return 0;
+                var r = Math.round(n * 100) / 100;
+                return r === 0 ? 0 : r;
+            }
+
+            function canonicalSchemaJson(raw) {
+                var fields = Array.isArray(raw.fields) ? raw.fields.slice() : [];
+                fields.sort(function (a, b) {
+                    var dp = Number(a.page_number || 0) - Number(b.page_number || 0);
+                    if (dp !== 0) return dp;
+                    var ia = String(a.id || "");
+                    var ib = String(b.id || "");
+                    return ia < ib ? -1 : (ia > ib ? 1 : 0);
+                });
+                return JSON.stringify({
+                    schema_version: Number(raw.schema_version || 0),
+                    pdf_sha256: String(raw.pdf_sha256 || "").trim().toLowerCase(),
+                    page_count: Number(raw.page_count || 0),
+                    fields: fields.map(function (f) {
+                        var r = f.rect || {};
+                        return {
+                            id: String(f.id || ""),
+                            page_number: Number(f.page_number || 0),
+                            label: String(f.label || ""),
+                            rect: { x: normNum(r.x), y: normNum(r.y), width: normNum(r.width), height: normNum(r.height) },
+                            field_type: String(f.field_type || "text"),
+                            max_length: f.max_length === undefined || f.max_length === null ? null : Number(f.max_length),
+                            required: Boolean(f.required),
+                            font_size_pt: normNum(f.font_size_pt === undefined ? 10 : f.font_size_pt),
+                            color: String(f.color || "#0033cc").trim().toLowerCase(),
+                            align: String(f.align || "left")
+                        };
+                    })
+                });
+            }
+
+            function renderFromHash() {
+                opSeq += 1;
+                fileInput.value = "";
+                schemaInput.value = "";
+                resultEl.textContent = "";
+                resultEl.className = "result";
+                schemaResultEl.textContent = "";
+                schemaResultEl.className = "result";
+                var raw = window.location.hash || "";
+                if (raw.startsWith("#")) raw = raw.slice(1);
+                if (!raw) { showError("No #zkp=v1 fragment found. Scan an akshar QR stamp to open this verifier."); return; }
+                if (raw.length > 512) { showError("QR fragment exceeds the 512-character safety limit."); return; }
+                var parts = raw.split("&");
+                if (parts[0] !== "zkp=v1") { showError("Unsupported QR link format (expected exact zkp=v1 prefix)."); return; }
+                var kv = Object.create(null);
+                for (var i = 1; i < parts.length; i++) {
+                    var eq = parts[i].indexOf("=");
+                    if (eq <= 0) { showError("Malformed token in QR fragment."); return; }
+                    var k = parts[i].slice(0, eq);
+                    var v = parts[i].slice(eq + 1);
+                    if (k === "m" || k === "i" || k === "d" || k === "s" || k === "n") {
+                        if (k in kv) { showError("Duplicate parameter rejected in QR fragment."); return; }
+                    }
+                    kv[k] = v;
+                }
+                var mode = kv.m;
+                if (mode !== "secondary_factor" && mode !== "in_lieu" && mode !== "schema_attest") { showError("Unknown or missing stamp mode."); return; }
+                var issuer = kv.i || "";
+                if (!/^[A-Za-z0-9._-]{1,24}$/.test(issuer)) { showError("Invalid issuer label format in QR fragment."); return; }
+                var digest = kv.d || "";
+                if (!/^[0-9a-fA-F]{16,64}$/.test(digest)) { showError("Invalid or missing document hash in QR link (minimum 16 hex characters required)."); return; }
+                var schemaDigest = kv.s === undefined ? "" : kv.s;
+                if (mode === "schema_attest" && !schemaDigest) { showError("Schema attestation mode requires an s= schema hash."); return; }
+                if (schemaDigest && !/^[0-9a-fA-F]{16,64}$/.test(schemaDigest)) { showError("Invalid schema hash in QR link (minimum 16 hex characters required)."); return; }
+                var nul = kv.n === undefined ? "demo" : kv.n;
+                if (!/^[A-Za-z0-9]{1,16}$/.test(nul)) { showError("Invalid reference token in QR fragment."); return; }
+
+                expectedPrefix = digest.toLowerCase();
+                expectedSchemaPrefix = schemaDigest.toLowerCase();
+                errEl.hidden = true;
+                details.hidden = false;
+                checker.hidden = false;
+                schemaChecker.hidden = !expectedSchemaPrefix;
+                document.getElementById("schema-dt").hidden = !expectedSchemaPrefix;
+                document.getElementById("schema-dd").hidden = !expectedSchemaPrefix;
+                shortNote.hidden = expectedPrefix.length >= 32 && (!expectedSchemaPrefix || expectedSchemaPrefix.length >= 32);
+                card.setAttribute("data-mode", mode);
+                banner.textContent = mode === "in_lieu"
+                    ? "DEMO · In lieu of wet print (NOT AUDITED)"
+                    : (mode === "schema_attest" ? "Schema + Field Items Attestation" : "2FA Secondary Factor (+ wet print required)");
+                document.getElementById("issuer").textContent = issuer;
+                document.getElementById("mode-text").textContent = mode === "in_lieu"
+                    ? "Demo in lieu of wet-ink thumbprint (not audited)"
+                    : (mode === "schema_attest" ? "Binds PDF SHA-256 + canonical FormSchema & all field items" : "Secondary factor alongside wet-ink thumbprint (औंठाको छाप)");
+                document.getElementById("hash").textContent = expectedPrefix;
+                document.getElementById("schema-hash").textContent = expectedSchemaPrefix;
+                document.getElementById("nul").textContent = nul.toLowerCase();
+            }
+
+            fileInput.addEventListener("change", function () {
+                var file = fileInput.files && fileInput.files[0];
+                if (!file || !expectedPrefix) return;
+                if (!window.crypto || !window.crypto.subtle) { resultEl.className = "result note"; resultEl.textContent = "Local WebCrypto SHA-256 requires HTTPS (or localhost)."; return; }
+                if (file.size > 50 * 1024 * 1024) { resultEl.className = "result err"; resultEl.textContent = "File exceeds the 50 MB client-side hashing safety limit."; return; }
+                var seq = ++opSeq;
+                var target = expectedPrefix;
+                resultEl.className = "result";
+                resultEl.textContent = "Hashing locally...";
+                Promise.resolve().then(function () { return file.arrayBuffer(); }).then(function (buf) {
+                    if (seq !== opSeq || !target) return;
+                    var head = new TextDecoder("latin1").decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 1024)));
+                    var pdfNote = head.indexOf("%PDF-") !== -1 ? "" : " (Warning: file header does not look like a PDF.)";
+                    return window.crypto.subtle.digest("SHA-256", buf).then(function (digestBuf) {
+                        if (seq !== opSeq || !target) return;
+                        var hex = hexOf(digestBuf);
+                        resultEl.className = hex.startsWith(target) ? "result note" : "result err";
+                        resultEl.textContent = hex.startsWith(target)
+                            ? "Unsigned hash match only (issuer & signer identity NOT verified; does not verify printed paper)." + pdfNote
+                            : "Mismatch: file SHA-256 starts with " + hex.slice(0, target.length) + " (expected " + target + ")." + pdfNote;
+                    });
+                }).catch(function () {
+                    if (seq !== opSeq) return;
+                    resultEl.className = "result err";
+                    resultEl.textContent = "Could not read or hash the selected file locally.";
+                });
+            });
+
+            schemaInput.addEventListener("change", function () {
+                var file = schemaInput.files && schemaInput.files[0];
+                if (!file || !expectedSchemaPrefix) return;
+                if (!window.crypto || !window.crypto.subtle) { schemaResultEl.className = "result note"; schemaResultEl.textContent = "Local WebCrypto SHA-256 requires HTTPS (or localhost)."; return; }
+                if (file.size > 5 * 1024 * 1024) { schemaResultEl.className = "result err"; schemaResultEl.textContent = "Schema JSON exceeds the 5 MB safety limit."; return; }
+                var seq = ++opSeq;
+                var target = expectedSchemaPrefix;
+                schemaResultEl.className = "result";
+                schemaResultEl.textContent = "Hashing canonical schema locally...";
+                Promise.resolve().then(function () { return file.text(); }).then(function (txt) {
+                    if (seq !== opSeq || !target) return;
+                    var canon = canonicalSchemaJson(JSON.parse(txt));
+                    var bytes = new TextEncoder().encode(canon);
+                    return window.crypto.subtle.digest("SHA-256", bytes).then(function (digestBuf) {
+                        if (seq !== opSeq || !target) return;
+                        var hex = hexOf(digestBuf);
+                        schemaResultEl.className = hex.startsWith(target) ? "result note" : "result err";
+                        schemaResultEl.textContent = hex.startsWith(target)
+                            ? "Unsigned schema + items hash match only (no issuer signature)."
+                            : "Schema mismatch: got " + hex.slice(0, target.length) + " (expected " + target + ").";
+                    });
+                }).catch(function () {
+                    if (seq !== opSeq) return;
+                    schemaResultEl.className = "result err";
+                    schemaResultEl.textContent = "Could not parse or hash the selected schema JSON.";
+                });
+            });
+
+            window.addEventListener("hashchange", renderFromHash);
+            renderFromHash();
+        })();
+    </script>
+</body>
+</html>

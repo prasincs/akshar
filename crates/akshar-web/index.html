@@ -10,7 +10,47 @@
     <title>अक्षर akshar — Nepali PDF &amp; Image Converter</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23b91c1c'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='38' font-family='sans-serif' font-weight='700' fill='%23ffffff'%3E%E0%A4%85%3C/text%3E%3C/svg%3E" />
     <link data-trunk rel="css" href="styles.css" />
+    <link data-trunk rel="copy-file" href="verify.html" />
     <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue" />
 </head>
-<body></body>
+<body>
+    <noscript>
+        <div style="font:15px/1.5 system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:1rem;border:1px solid #cbd5e1;border-radius:8px;">
+            <p><strong>akshar</strong> requires JavaScript and WebAssembly for the full PDF editor. If you scanned a QR stamp, open the lightweight verifier at <a href="/verify.html">verify.html</a>.</p>
+        </div>
+    </noscript>
+    <div id="akshar-nowasm-fallback" hidden style="font:15px/1.5 system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:1rem;border:1px solid #cbd5e1;border-radius:8px;">
+        <p><strong>WebAssembly is unavailable</strong> (for example, in iOS Lockdown Mode or a restricted browser policy). The full editor cannot run here, but QR stamp verification works without WebAssembly:</p>
+        <p><a id="akshar-verify-link" href="/verify.html">Open lightweight QR verifier</a></p>
+    </div>
+    <script>
+        (function () {
+            var box = document.getElementById("akshar-nowasm-fallback");
+            var link = document.getElementById("akshar-verify-link");
+            function syncHref() {
+                if (!link) return;
+                var baseEl = document.querySelector("base[href]");
+                var target = baseEl ? new URL("verify.html", baseEl.href).pathname : "/verify.html";
+                link.setAttribute("href", target + (window.location.hash || ""));
+            }
+            function showFallback() {
+                if (!box || document.getElementById("main-content")) return;
+                syncHref();
+                box.hidden = false;
+            }
+            syncHref();
+            window.addEventListener("hashchange", syncHref);
+            if (typeof WebAssembly !== "object") {
+                showFallback();
+            }
+            function checkErr(err) {
+                if (typeof WebAssembly === "object" && (err instanceof WebAssembly.CompileError || err instanceof WebAssembly.InstantiateError)) {
+                    showFallback();
+                }
+            }
+            window.addEventListener("error", function (ev) { checkErr(ev && ev.error); });
+            window.addEventListener("unhandledrejection", function (ev) { checkErr(ev && ev.reason); });
+        })();
+    </script>
+</body>
 </html>

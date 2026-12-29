@@ -2,8 +2,8 @@
 
 use crate::api;
 use crate::form_schema::{
-    FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField, decode_schema_hash_fragment,
-    encode_schema_hash_fragment,
+    self, FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField,
+    decode_schema_hash_fragment, encode_schema_hash_fragment,
 };
 use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
@@ -12,7 +12,10 @@ use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
-    FillTextAlign, PdfFormPage, fill_pdf, inspect_form_fields, render_page_png,
+    FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink,
+    build_zkp_verification_url_with_schema, fill_pdf, inspect_form_fields,
+    parse_zkp_verification_hash, render_page_png,
+    render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -441,6 +444,7 @@ pub fn PdfFillPage() -> impl IntoView {
     let draft_id = RwSignal::new(Option::<String>::None);
     let form_id = RwSignal::new(Option::<String>::None);
     let pending_schema = RwSignal::new(Option::<FormSchema>::None);
+    let scanned_zkp = RwSignal::new(Option::<ZkpQrLink>::None);
     let filename = RwSignal::new(String::new());
     let preview_url = RwSignal::new(String::new());
     let exported_urls = StoredValue::new(Vec::<String>::new());
@@ -1070,24 +1074,36 @@ pub fn PdfFillPage() -> impl IntoView {
         });
     });
 
-    // Check URL hash fragment for a shared answer-free #schema=<base64url> payload
+    // Check URL hash fragment for a shared answer-free #schema=<base64url> or scanned #zkp=v1 QR stamp
     Effect::new(move |_| {
-        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok())
-            && let Some(parsed) = decode_schema_hash_fragment(&hash)
-        {
-            match parsed {
-                Ok(schema) => {
-                    notice.set(Some(format!(
-                        "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
-                        schema.title,
-                        &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
-                    )));
-                    pending_schema.set(Some(schema));
+        if let Some(hash) = web_sys::window().and_then(|w| w.location().hash().ok()) {
+            if let Some(parsed) = decode_schema_hash_fragment(&hash) {
+                match parsed {
+                    Ok(schema) => {
+                        notice.set(Some(format!(
+                            "Shared schema loaded for '{}' (SHA-256 {}…). Open the matching PDF to apply.",
+                            schema.title,
+                            &schema.pdf_sha256[..schema.pdf_sha256.len().min(12)]
+                        )));
+                        pending_schema.set(Some(schema));
+                    }
+                    Err(msg) => error.set(Some(msg)),
                 }
-                Err(msg) => error.set(Some(msg)),
+            }
+            if let Some(link) = parse_zkp_verification_hash(&hash) {
+                scanned_zkp.set(Some(link));
             }
         }
     });
+
+    // Keep scanned QR banner in sync across live #hash edits/navigation.
+    let hashchange_listener = window_event_listener(leptos::ev::hashchange, move |_| {
+        let hash = web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .unwrap_or_default();
+        scanned_zkp.set(parse_zkp_verification_hash(&hash));
+    });
+    on_cleanup(move || hashchange_listener.remove());
 
     // Reactively resume a saved draft whenever router query `?saved=<id>` changes.
     // Clears previous unsaved editor state BEFORE enabling save so private unsaved
@@ -1149,10 +1165,16 @@ pub fn PdfFillPage() -> impl IntoView {
                     if let Ok(url) = blob_url(&png, "image/png") {
                         replace_preview_url(preview_url, url);
                     }
-                    let pdf_sha = if record.meta.pdf_sha256.is_empty() {
-                        saved_forms::form_id_from_bytes(&bytes)
+                    let pdf_sha = if record.meta.pdf_sha256.len() == 64
+                        && record
+                            .meta
+                            .pdf_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit())
+                    {
+                        record.meta.pdf_sha256.to_ascii_lowercase()
                     } else {
-                        record.meta.pdf_sha256.clone()
+                        saved_forms::form_id_from_bytes(&bytes)
                     };
                     source.set_value(Some(Arc::new(bytes)));
                     form_id.set(Some(pdf_sha));
@@ -1786,112 +1808,362 @@ pub fn PdfFillPage() -> impl IntoView {
                     } />
                 <span>{move || if busy.get() { "Opening PDF…".to_string() } else { filename.get() }}</span>
             </section>
+            <Show when=move || scanned_zkp.get().is_some()>
+                {move || scanned_zkp.get().map(|zkp| {
+                    let is_in_lieu = zkp.mode == QrStampMode::InLieuOfFingerprint;
+                    let is_schema = zkp.mode == QrStampMode::SchemaAttestation;
+                    let prefix = zkp.doc_sha_prefix.clone();
+                    let schema_part = zkp
+                        .schema_sha_prefix
+                        .as_deref()
+                        .map(|s| format!("&s={s}"))
+                        .unwrap_or_default();
+                    let verifier_href = format!(
+                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}",
+                        api::app_base_path(),
+                        zkp.mode.as_str(),
+                        zkp.issuer,
+                        zkp.doc_sha_prefix,
+                        zkp.short_nullifier
+                    );
+                    let match_text = move || {
+                        if prefix.len() < 16 {
+                            "Invalid or missing PDF hash prefix (minimum 16 hex chars required).".to_string()
+                        } else if let Some(loaded) = form_id.get() {
+                            if loaded.to_ascii_lowercase().starts_with(&prefix) {
+                                format!("✓ File SHA-256 prefix matches ({prefix}… · file match only — issuer NOT verified)")
+                            } else {
+                                format!("⚠ Loaded PDF does NOT match stamp hash ({prefix}…)")
+                            }
+                        } else {
+                            format!("Stamp bound to PDF SHA-256: {prefix}… — drop that PDF below to verify.")
+                        }
+                    };
+                    let expected_schema = zkp.schema_sha_prefix.clone();
+                    let schema_match_text = Memo::new(move |_| {
+                        let expected = expected_schema.as_deref()?;
+                        let Some(loaded_sha) = form_id.get() else {
+                            return Some(format!("Schema SHA-256: {expected}… — open the PDF to compare current fields."));
+                        };
+                        let cur_schema = form_schema::FormSchema {
+                            schema_version: form_schema::FORM_SCHEMA_VERSION,
+                            pdf_sha256: loaded_sha,
+                            title: String::new(),
+                            page_count: pages.with(|p| p.len()),
+                            fields: fields.with(|all| {
+                                all.iter()
+                                    .map(|f| form_schema::FormSchemaField {
+                                        id: f.answer.id.clone(),
+                                        page_number: f.answer.page_number,
+                                        label: f.label.clone(),
+                                        rect: f.answer.rect,
+                                        field_type: f.field_type,
+                                        max_length: f.max_length,
+                                        required: f.required,
+                                        font_size_pt: f.answer.font_size_pt,
+                                        color: f.answer.color.clone(),
+                                        align: f.answer.align,
+                                    })
+                                    .collect()
+                            }),
+                        };
+                        let actual = cur_schema.canonical_sha256_hex();
+                        if actual.starts_with(expected) {
+                            Some(format!("✓ Form schema + field items match ({expected}…)"))
+                        } else {
+                            Some(format!(
+                                "⚠ Schema mismatch: current fields hash to {}… (expected {expected}…)",
+                                &actual[..expected.len().min(actual.len())]
+                            ))
+                        }
+                    });
+                    view! {
+                        <div
+                            class=if is_in_lieu { "pdf-fill-warning" } else { "pdf-fill-notice" }
+                            role="status"
+                            data-testid="pdf-fill-zkp-banner"
+                        >
+                            <strong>
+                                {if is_in_lieu {
+                                    "Scanned QR Stamp · DEMO in lieu of wet print (NOT AUDITED)"
+                                } else if is_schema {
+                                    "Scanned QR Stamp · Form schema + field items attestation"
+                                } else {
+                                    "Scanned QR Stamp · 2FA secondary factor (+ wet print required)"
+                                }}
+                            </strong>
+                            <div>
+                                {format!(
+                                    "Self-asserted label (UNVERIFIED): {} · Ref: {}",
+                                    zkp.issuer, zkp.short_nullifier
+                                )}
+                            </div>
+                            <div>{match_text}</div>
+                            <Show when=move || schema_match_text.get().is_some()>
+                                <div>{move || schema_match_text.get().unwrap_or_default()}</div>
+                            </Show>
+                            <div>
+                                <a rel="external" href=verifier_href>
+                                    "Open lightweight verifier →"
+                                </a>
+                            </div>
+                        </div>
+                    }
+                })}
+            </Show>
             <Show when=move || error.get().is_some()>
                 <p class="pdf-fill-error" role="alert" data-testid="pdf-fill-error">{move || error.get().unwrap_or_default()}</p>
             </Show>
             <Show when=move || notice.get().is_some()><p class="pdf-fill-notice" role="status">{move || notice.get().unwrap_or_default()}</p></Show>
             <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
             <Show when=move || !pages.get().is_empty()>
-                <div class="pdf-fill-toolbar">
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    placement.set(SelectionDrag::Idle);
-                    adding.set(!adding.get_untracked());
-                    if adding.get_untracked() && let Some(page)=page_ref.get() { let _=page.focus(); }
-                } data-testid="pdf-fill-add">
-                    {move || if adding.get() { "Cancel placement" } else { "Add text" }}
-                </button>
-                <button class="btn" disabled=move || busy.get() || previewing.get() on:click=move |_| {
-                    let page = pages.with_untracked(|all| {
-                        all.iter()
-                            .find(|p| p.page_number == current_page.get_untracked())
-                            .cloned()
-                    });
-                    if let Some(page) = page {
-                        let number = next_id.get_value();
-                        next_id.set_value(number + 1);
-                        let id = format!("manual-{number}");
-                        let rect = clamp_rect(
-                            FillRect {
-                                x: (page.width_pt * 0.5 - 7.0).max(0.0),
-                                y: (page.height_pt * 0.5 - 7.0).max(0.0),
-                                width: 14.0,
-                                height: 14.0,
-                            },
-                            &page,
-                        );
-                        fields.update(|all| {
-                            all.push(EditorField {
-                                answer: FillField {
-                                    id: id.clone(),
-                                    page_number: page.page_number,
-                                    rect,
-                                    text: "✓".into(),
-                                    font_size_pt: 12.0,
-                                    color: "#0033CC".into(),
-                                    align: FillTextAlign::Center,
-                                },
-                                label: format!("Checkbox {number}"),
-                                suggested: false,
-                                field_type: FormFieldType::Checkbox,
-                                max_length: None,
-                                required: false,
-                                image_data: None,
-                                image_preview_url: None,
-                            });
-                        });
-                        selected.set(Some(id));
-                    }
-                } data-testid="pdf-fill-add-checkbox">
-                    "Add checkbox"
-                </button>
-                    <button class="btn" disabled=move || busy.get() on:click=move |_| {
-                        if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
-                    } data-testid="pdf-fill-preview">{move || if previewing.get() { "Back to editing" } else { "Preview" }}</button>
-                    <div class="pdf-fill-default-size" role="group" aria-label="Default text size">
-                        <label for="pdf-fill-default-font-size">"Size (pt)"</label>
-                        <input
-                            id="pdf-fill-default-font-size"
-                            data-testid="pdf-fill-default-font-size"
-                            class="input"
-                            type="number"
-                            min="4"
-                            max="144"
-                            step="0.5"
-                            prop:value=move || format!("{:.1}", default_font_size.get())
-                            on:change=move |ev| {
-                                if let Ok(v) = api::event_target_value(&ev).trim().parse::<f32>()
-                                    && v.is_finite()
-                                {
-                                    default_font_size.set(v.clamp(4.0, 144.0));
+                <div class="pdf-fill-toolbar" role="toolbar" aria-label="PDF Fill & Sign tools">
+                    <div class="pdf-fill-tool-strip" role="group" aria-label="Insert tools">
+                        <button
+                            class="pdf-fill-tool-btn"
+                            class:active=move || adding.get()
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add text box"
+                            data-testid="pdf-fill-add"
+                            on:click=move |_| {
+                                placement.set(SelectionDrag::Idle);
+                                adding.set(!adding.get_untracked());
+                                if adding.get_untracked() && let Some(page) = page_ref.get() {
+                                    let _ = page.focus();
                                 }
                             }
-                        />
+                        >
+                            {move || if adding.get() { "✕ Cancel" } else { "T Text" }}
+                        </button>
                         <button
-                            type="button"
-                            class="btn btn-sm"
-                            data-testid="pdf-fill-apply-font-size"
-                            disabled=move || busy.get() || previewing.get() || fields.with(|f| f.is_empty())
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add checkbox mark (✓ / ×)"
+                            data-testid="pdf-fill-add-checkbox"
                             on:click=move |_| {
-                                let sz = default_font_size.get_untracked().clamp(4.0, 144.0);
-                                fields.update(|all| {
-                                    for f in all.iter_mut() {
-                                        f.answer.font_size_pt = sz;
-                                    }
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
                                 });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 7.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 7.0).max(0.0),
+                                            width: 14.0,
+                                            height: 14.0,
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: "✓".into(),
+                                                font_size_pt: 12.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Center,
+                                            },
+                                            label: format!("Checkbox {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Checkbox,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
                             }
                         >
-                            "Apply all"
+                            "✓ Check"
+                        </button>
+                        <button
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add signature box (draw, upload, or QR stamp)"
+                            data-testid="pdf-fill-add-signature"
+                            on:click=move |_| {
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
+                                });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 80.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 24.0).max(0.0),
+                                            width: 160.0_f32.min(page.width_pt),
+                                            height: 48.0_f32.min(page.height_pt),
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: String::new(),
+                                                font_size_pt: 10.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Left,
+                                            },
+                                            label: format!("Signature {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Signature,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
+                            }
+                        >
+                            "✎ Sign"
+                        </button>
+                        <button
+                            class="pdf-fill-tool-btn"
+                            disabled=move || busy.get() || previewing.get()
+                            title="Add thumbprint scan or branded QR stamp (demo)"
+                            data-testid="pdf-fill-add-thumbprint"
+                            on:click=move |_| {
+                                let page = pages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|p| p.page_number == current_page.get_untracked())
+                                        .cloned()
+                                });
+                                if let Some(page) = page {
+                                    let number = next_id.get_value();
+                                    next_id.set_value(number + 1);
+                                    let id = format!("manual-{number}");
+                                    let rect = clamp_rect(
+                                        FillRect {
+                                            x: (page.width_pt * 0.5 - 36.0).max(0.0),
+                                            y: (page.height_pt * 0.5 - 36.0).max(0.0),
+                                            width: 72.0_f32.min(page.width_pt),
+                                            height: 72.0_f32.min(page.height_pt),
+                                        },
+                                        &page,
+                                    );
+                                    fields.update(|all| {
+                                        all.push(EditorField {
+                                            answer: FillField {
+                                                id: id.clone(),
+                                                page_number: page.page_number,
+                                                rect,
+                                                text: String::new(),
+                                                font_size_pt: 10.0,
+                                                color: "#0033CC".into(),
+                                                align: FillTextAlign::Center,
+                                            },
+                                            label: format!("Thumbprint / QR {number}"),
+                                            suggested: false,
+                                            field_type: FormFieldType::Thumbprint,
+                                            max_length: None,
+                                            required: false,
+                                            image_data: None,
+                                            image_preview_url: None,
+                                        });
+                                    });
+                                    selected.set(Some(id));
+                                }
+                            }
+                        >
+                            "▦ Thumb/QR"
                         </button>
                     </div>
-                    <div class="pdf-fill-pagination" aria-label="PDF page navigation">
-                        <button class="btn" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
-                            on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
-                        <span>{move || format!("Page {} of {}", current_page.get(), pages.with(|p| p.len()))}</span>
-                        <button class="btn" aria-label="Next page" disabled=move || { busy.get() || current_page.get() >= pages.with(|p| p.len()) }
-                            on:click=move |_| change_page.run(current_page.get_untracked() + 1)>"→"</button>
+
+                    <div class="pdf-fill-format-strip">
+                        <div class="pdf-fill-default-size" role="group" aria-label="Default text size">
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                aria-label="Decrease default text size"
+                                disabled=move || busy.get() || previewing.get()
+                                on:click=move |_| {
+                                    let next = (default_font_size.get_untracked() - 0.5).clamp(4.0, 144.0);
+                                    default_font_size.set(next);
+                                }
+                            >
+                                "A−"
+                            </button>
+                            <input
+                                id="pdf-fill-default-font-size"
+                                data-testid="pdf-fill-default-font-size"
+                                aria-label="Default text size in points"
+                                class="input"
+                                type="number"
+                                min="4"
+                                max="144"
+                                step="0.5"
+                                prop:value=move || format!("{:.1}", default_font_size.get())
+                                on:change=move |ev| {
+                                    if let Ok(v) = api::event_target_value(&ev).trim().parse::<f32>()
+                                        && v.is_finite()
+                                    {
+                                        default_font_size.set(v.clamp(4.0, 144.0));
+                                    }
+                                }
+                            />
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                aria-label="Increase default text size"
+                                disabled=move || busy.get() || previewing.get()
+                                on:click=move |_| {
+                                    let next = (default_font_size.get_untracked() + 0.5).clamp(4.0, 144.0);
+                                    default_font_size.set(next);
+                                }
+                            >
+                                "A+"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm"
+                                data-testid="pdf-fill-apply-font-size"
+                                disabled=move || busy.get() || previewing.get() || fields.with(|f| f.is_empty())
+                                on:click=move |_| {
+                                    let sz = default_font_size.get_untracked().clamp(4.0, 144.0);
+                                    fields.update(|all| {
+                                        for f in all.iter_mut() {
+                                            f.answer.font_size_pt = sz;
+                                        }
+                                    });
+                                }
+                            >
+                                "Apply all"
+                            </button>
+                        </div>
+                        <div class="pdf-fill-pagination" aria-label="PDF page navigation">
+                            <button class="btn btn-sm" aria-label="Previous page" disabled=move || busy.get() || current_page.get() <= 1
+                                on:click=move |_| change_page.run(current_page.get_untracked() - 1)>"←"</button>
+                            <span>{move || format!("{}/{}", current_page.get(), pages.with(|p| p.len()))}</span>
+                            <button class="btn btn-sm" aria-label="Next page" disabled=move || { busy.get() || current_page.get() >= pages.with(|p| p.len()) }
+                                on:click=move |_| change_page.run(current_page.get_untracked() + 1)>"→"</button>
+                        </div>
                     </div>
-                    <button class="btn btn-primary" disabled=move || busy.get() on:click=move |_| export.run("download") data-testid="pdf-fill-download">"Download PDF"</button>
-                    <button class="btn" disabled=move || busy.get() on:click=move |_| export.run("print") data-testid="pdf-fill-print" title="Open the filled PDF in a new tab for printing">"Open for printing"</button>
+
+                    <div class="pdf-fill-action-strip" role="group" aria-label="Preview and export">
+                        <button class="btn btn-sm" disabled=move || busy.get() on:click=move |_| {
+                            if previewing.get_untracked() { render_original.run(current_page.get_untracked()); } else { export.run("preview"); }
+                        } data-testid="pdf-fill-preview">{move || if previewing.get() { "Edit" } else { "Preview" }}</button>
+                        <button class="btn btn-sm" disabled=move || busy.get() on:click=move |_| export.run("print") data-testid="pdf-fill-print" title="Open the filled PDF in a new tab for printing">"Print"</button>
+                        <button class="btn btn-sm btn-primary" disabled=move || busy.get() on:click=move |_| export.run("download") data-testid="pdf-fill-download">"Download"</button>
+                    </div>
                 </div>
                 <Show when=move || adding.get()><p role="status">"Drag a box on the page, click to place one, or focus the page and press Enter."</p></Show>
                 <div class="pdf-fill-layout">
@@ -1924,7 +2196,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                 } />
                         </div>
                         <Show when=move || fields.with(|f| f.is_empty())><p>"No fields found. Use Add text to place one anywhere on the page."</p></Show>
-                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing />
+                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing form_id=form_id exported_urls=exported_urls />
                         <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
                     </aside>
                 </div>
@@ -2192,6 +2464,8 @@ fn FieldInspector(
     pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
     previewing: RwSignal<bool>,
+    form_id: RwSignal<Option<String>>,
+    exported_urls: StoredValue<Vec<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2298,7 +2572,7 @@ fn FieldInspector(
                             on:input=move |ev| edit.run(("text",api::event_target_value(&ev))) /></label>
                     }
                 >
-                    <ImageFieldControls fields=fields selected=selected />
+                    <ImageFieldControls fields=fields pages=pages selected=selected form_id=form_id exported_urls=exported_urls />
                 </Show>
                 <div class="pdf-fill-size-controls">
                     <label>"Text size"<input class="input" type="number" min="4" max="144" step="0.5" data-testid="pdf-fill-font-size"
@@ -2347,7 +2621,10 @@ fn FieldInspector(
 #[component]
 fn ImageFieldControls(
     fields: RwSignal<Vec<EditorField>>,
+    pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
+    form_id: RwSignal<Option<String>>,
+    exported_urls: StoredValue<Vec<String>>,
 ) -> impl IntoView {
     let field = move || {
         fields.with(|all| {
@@ -2357,6 +2634,10 @@ fn ImageFieldControls(
         })
     };
     let remove_bg = RwSignal::new(true);
+    let qr_mode = RwSignal::new(QrStampMode::SecondaryFactor);
+    let qr_issuer = RwSignal::new("secondfactor.ai".to_string());
+    let qr_logo = StoredValue::new(Option::<Vec<u8>>::None);
+    let qr_logo_name = RwSignal::new(String::new());
     let img_error = RwSignal::new(Option::<String>::None);
     let sig_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let drawing = RwSignal::new(false);
@@ -2367,14 +2648,19 @@ fn ImageFieldControls(
             let _ = web_sys::Url::revoke_object_url(&url);
             return;
         };
+        let mut applied = false;
         fields.update(|all| {
             if let Some(f) = all.iter_mut().find(|f| f.answer.id == id) {
-                if let Some(old) = f.image_preview_url.replace(url) {
+                applied = true;
+                if let Some(old) = f.image_preview_url.replace(url.clone()) {
                     let _ = web_sys::Url::revoke_object_url(&old);
                 }
                 f.image_data = Some(Arc::new(bytes));
             }
         });
+        if !applied {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
     };
 
     let clear_image = move |_| {
@@ -2491,6 +2777,79 @@ fn ImageFieldControls(
         }
     };
 
+    let render_current_qr_bytes = move || -> Result<Vec<u8>, String> {
+        let mode = qr_mode.get_untracked();
+        let issuer = qr_issuer.get_untracked();
+        let doc_sha = form_id.get_untracked().unwrap_or_default();
+        if doc_sha.bytes().filter(|b| b.is_ascii_hexdigit()).count() < 16 {
+            return Err("Open a PDF before generating a QR stamp.".to_owned());
+        }
+        let schema_sha = if mode == QrStampMode::SchemaAttestation {
+            let schema = form_schema::FormSchema {
+                schema_version: form_schema::FORM_SCHEMA_VERSION,
+                pdf_sha256: doc_sha.clone(),
+                title: String::new(),
+                page_count: pages.with_untracked(|p| p.len()),
+                fields: fields.with_untracked(|all| {
+                    all.iter()
+                        .map(|f| form_schema::FormSchemaField {
+                            id: f.answer.id.clone(),
+                            page_number: f.answer.page_number,
+                            label: f.label.clone(),
+                            rect: f.answer.rect,
+                            field_type: f.field_type,
+                            max_length: f.max_length,
+                            required: f.required,
+                            font_size_pt: f.answer.font_size_pt,
+                            color: f.answer.color.clone(),
+                            align: f.answer.align,
+                        })
+                        .collect()
+                }),
+            };
+            Some(schema.canonical_sha256_hex())
+        } else {
+            None
+        };
+        let base_url = api::current_app_base_url();
+        let payload_url = build_zkp_verification_url_with_schema(
+            &base_url,
+            mode,
+            &issuer,
+            &doc_sha,
+            None,
+            schema_sha.as_deref(),
+        );
+        render_zkp_qr_stamp_png(&QrStampSpec {
+            mode,
+            issuer,
+            doc_sha256: doc_sha,
+            short_nullifier: None,
+            payload_url,
+            center_logo: qr_logo.get_value(),
+        })
+    };
+
+    let generate_qr = move |_| match render_current_qr_bytes().and_then(|bytes| {
+        let url = blob_url(&bytes, "image/png")?;
+        Ok((bytes, url))
+    }) {
+        Ok((bytes, url)) => {
+            img_error.set(None);
+            set_image(bytes, url);
+        }
+        Err(msg) => img_error.set(Some(msg)),
+    };
+
+    let download_qr = move |_| match render_current_qr_bytes().and_then(|bytes| {
+        let dl_url = blob_url(&bytes, "image/png")?;
+        exported_urls.update_value(|urls| urls.push(dl_url.clone()));
+        download_pdf(&dl_url, "akshar-qr-stamp.png")
+    }) {
+        Ok(()) => img_error.set(None),
+        Err(msg) => img_error.set(Some(msg)),
+    };
+
     view! {
         <div class="pdf-fill-image-controls">
             <p class="pdf-fill-demo-warn" role="note" data-testid="pdf-fill-demo-warning">
@@ -2503,6 +2862,102 @@ fn ImageFieldControls(
                         "Demo · Not audited — image stays only in this browser tab (never saved to Library or shared schemas).",
                 }}
             </p>
+            <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>
+                <div style="border:1px solid var(--border);border-radius:6px;padding:.5rem;margin-bottom:.5rem;">
+                    <div style="font-size:.8rem;font-weight:600;margin-bottom:.35rem;">"Branded QR Stamp (demo)"</div>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.3rem;">
+                        "Issuer label"
+                        <input
+                            class="input"
+                            type="text"
+                            data-testid="pdf-fill-qr-issuer"
+                            prop:value=move || qr_issuer.get()
+                            on:input=move |ev| qr_issuer.set(api::event_target_value(&ev))
+                        />
+                    </label>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.35rem;">
+                        "Purpose"
+                        <select
+                            class="select"
+                            data-testid="pdf-fill-qr-mode"
+                            prop:value=move || qr_mode.get().as_str()
+                            on:change=move |ev| {
+                                let v = api::event_target_value(&ev);
+                                qr_mode.set(match v.as_str() {
+                                    "in_lieu" => QrStampMode::InLieuOfFingerprint,
+                                    "schema_attest" => QrStampMode::SchemaAttestation,
+                                    _ => QrStampMode::SecondaryFactor,
+                                });
+                            }
+                        >
+                            <option value="secondary_factor">"2FA + Wet Print (secondary factor)"</option>
+                            <option value="schema_attest">"Schema + Field Items Attestation (tamper-evident)"</option>
+                            <option value="in_lieu">"Demo in lieu of wet print (not audited)"</option>
+                        </select>
+                    </label>
+                    <label style="display:block;font-size:.78rem;margin-bottom:.35rem;">
+                        "Badge logo (optional PNG/JPEG)"
+                        <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            data-testid="pdf-fill-qr-logo"
+                            on:change=move |ev| {
+                                let Some(file) = ev
+                                    .target()
+                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    .and_then(|i| i.files())
+                                    .and_then(|f| f.get(0))
+                                else {
+                                    return;
+                                };
+                                let name = file.name();
+                                if file.size() > (2 * 1024 * 1024) as f64 {
+                                    img_error.set(Some("Badge logo exceeds the 2 MB size limit.".to_owned()));
+                                    return;
+                                }
+                                spawn_local(async move {
+                                    match JsFuture::from(file.array_buffer()).await {
+                                        Ok(buf) => {
+                                            let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                                            qr_logo.set_value(Some(bytes));
+                                            qr_logo_name.set(name);
+                                            img_error.set(None);
+                                        }
+                                        Err(e) => img_error.set(Some(js_error(e))),
+                                    }
+                                });
+                            }
+                        />
+                    </label>
+                    <Show when=move || !qr_logo_name.get().is_empty()>
+                        <div style="display:flex;justify-content:space-between;align-items:center;font-size:.74rem;color:var(--ink-muted);margin-bottom:.35rem;">
+                            <span>{move || qr_logo_name.get()}</span>
+                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                qr_logo.set_value(None);
+                                qr_logo_name.set(String::new());
+                            }>"Clear logo"</button>
+                        </div>
+                    </Show>
+                    <div style="display:flex;flex-wrap:wrap;gap:.35rem;">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            data-testid="pdf-fill-qr-generate"
+                            on:click=generate_qr
+                        >
+                            "Generate QR stamp"
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            data-testid="pdf-fill-qr-download"
+                            on:click=download_qr
+                        >
+                            "Download QR PNG"
+                        </button>
+                    </div>
+                </div>
+            </Show>
             <Show when=move || field().is_some_and(|f| matches!(f.field_type, FormFieldType::Thumbprint | FormFieldType::Signature))>
                 <label style="display:flex;align-items:center;gap:.4rem;font-size:.82rem;margin-bottom:.4rem;">
                     <input

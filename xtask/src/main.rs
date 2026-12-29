@@ -144,11 +144,13 @@ fn build_static(public_url: Option<&str>) -> Result<()> {
             try {{
                 sessionStorage.setItem("akshar_spa_redirect", fullPath);
             }} catch (e) {{}}
-            window.location.replace(base);
+            window.location.replace(base + (window.location.hash || ""));
         }})();
     </script>
 </head>
-<body></body>
+<body>
+    <noscript><p style="font:15px/1.5 system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:1rem;">JavaScript is disabled. Open <a href="{escaped_base}verify.html">verify.html</a> to verify a QR stamp without WebAssembly.</p></noscript>
+</body>
 </html>
 "#
     );
