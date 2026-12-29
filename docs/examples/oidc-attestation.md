@@ -38,4 +38,6 @@ cargo run -p akshar-cli --example oidc_attestation -- --pdf path/to/form.pdf
 
 ## Privacy Note
 
-The QR stamp (`target/oidc-qr-stamp.png`) carries **only** `d=` (PDF SHA-256 prefix), `s=` (canonical `FormSchema` SHA-256 prefix), `n=` (nonce prefix), and the issuer hostname — **never** your raw email address or the full `id_token`.
+The QR stamp (`target/oidc-qr-stamp.png`) carries **only** `d=` (PDF SHA-256 prefix), `s=` (canonical `FormSchema` SHA-256 prefix), optional `a=` (OCR-ready answers digest excluding manual stamp rects), `n=` (nonce prefix), and the issuer hostname — **never** your raw email address, full `id_token`, or any raw/partial citizenship/SSN/national ID digits (not even last 4).
+
+For replay protection and registry redemption, assign an opaque per-document **`UUIDv7` `doc_id`** (noting its 48-bit ms timestamp) and use a separate **128-bit CSPRNG salt** when committing low-entropy fields.

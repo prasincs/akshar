@@ -1793,8 +1793,13 @@ pub fn PdfFillPage() -> impl IntoView {
                         .as_deref()
                         .map(|s| format!("&s={s}"))
                         .unwrap_or_default();
+                    let answers_part = zkp
+                        .answers_sha_prefix
+                        .as_deref()
+                        .map(|a| format!("&a={a}"))
+                        .unwrap_or_default();
                     let verifier_href = format!(
-                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}",
+                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}{answers_part}",
                         api::app_base_path(),
                         zkp.mode.as_str(),
                         zkp.issuer,

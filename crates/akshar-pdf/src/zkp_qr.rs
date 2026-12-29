@@ -99,7 +99,7 @@ pub struct ZkpQrLink {
 /// - `d` must be `16..=64` ASCII hex chars (lowercase normalized).
 /// - `s` (required when `m=schema_attest`) must be `16..=64` ASCII hex chars.
 /// - `a` (optional OCR-verifiable answers + field rects hash) must be `16..=64` ASCII hex chars.
-/// - `n` (optional, defaults to `"demo"` when omitted) must be `1..=16` ASCII alphanumeric chars.
+/// - `n` (optional, defaults to `"demo"` when omitted) must be `1..=36` ASCII chars in `[A-Za-z0-9-]` (fits full UUIDv4/UUIDv7 without truncation).
 pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let trimmed = hash.strip_prefix('#').unwrap_or(hash);
     if trimmed.is_empty() || trimmed.len() > 512 {
@@ -174,8 +174,10 @@ pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
             "n" => {
                 if short_nullifier.is_some()
                     || v.is_empty()
-                    || v.len() > 16
-                    || !v.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || v.len() > 36
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 {
                     return None;
                 }
@@ -287,8 +289,8 @@ pub fn build_zkp_verification_url_with_attestation(
     let nul_part = short_nullifier
         .map(|n| {
             n.chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(16)
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .take(36)
                 .collect::<String>()
                 .to_ascii_lowercase()
         })

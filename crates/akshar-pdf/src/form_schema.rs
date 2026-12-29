@@ -129,17 +129,16 @@ impl FormSchema {
     }
 
     /// Deterministic JSON representation of this schema and every field item inside it
-    /// (fields sorted by `(page_number, id)`, normalized lowercase hex/color, fixed key order).
-    ///
-    /// Designed so both Rust and zero-Wasm `verify.html` produce byte-for-byte identical
-    /// input to SHA-256 when verifying a schema attestation QR stamp.
+    /// (fields sorted by `(page_number, id, rect)`, normalized lowercase hex/color, integer
+    /// centipoints so Rust `serde_json` and JavaScript `JSON.stringify` emit **byte-for-byte
+    /// identical** output without `.0` float drift).
     pub fn canonical_json(&self) -> String {
         #[derive(Serialize)]
         struct CanonRect {
-            x: f32,
-            y: f32,
-            width: f32,
-            height: f32,
+            x: i64,
+            y: i64,
+            width: i64,
+            height: i64,
         }
         #[derive(Serialize)]
         struct CanonField<'a> {
@@ -150,7 +149,7 @@ impl FormSchema {
             field_type: &'static str,
             max_length: Option<usize>,
             required: bool,
-            font_size_pt: f32,
+            font_size_cp: i64,
             color: String,
             align: &'static str,
         }
@@ -162,13 +161,23 @@ impl FormSchema {
             fields: Vec<CanonField<'a>>,
         }
 
-        fn norm_f32(v: f32) -> f32 {
-            let r = (v * 100.0).round() / 100.0;
-            if r == 0.0 { 0.0 } else { r }
+        fn to_cp(v: f32) -> i64 {
+            if !v.is_finite() {
+                return 0;
+            }
+            (f64::from(v) * 100.0).round() as i64
         }
 
         let mut sorted: Vec<&FormSchemaField> = self.fields.iter().collect();
-        sorted.sort_by(|a, b| a.page_number.cmp(&b.page_number).then_with(|| a.id.cmp(&b.id)));
+        sorted.sort_by(|a, b| {
+            a.page_number
+                .cmp(&b.page_number)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| to_cp(a.rect.x).cmp(&to_cp(b.rect.x)))
+                .then_with(|| to_cp(a.rect.y).cmp(&to_cp(b.rect.y)))
+                .then_with(|| to_cp(a.rect.width).cmp(&to_cp(b.rect.width)))
+                .then_with(|| to_cp(a.rect.height).cmp(&to_cp(b.rect.height)))
+        });
         let canon = CanonSchema {
             schema_version: self.schema_version,
             pdf_sha256: self.pdf_sha256.trim().to_ascii_lowercase(),
@@ -180,15 +189,15 @@ impl FormSchema {
                     page_number: f.page_number,
                     label: &f.label,
                     rect: CanonRect {
-                        x: norm_f32(f.rect.x),
-                        y: norm_f32(f.rect.y),
-                        width: norm_f32(f.rect.width),
-                        height: norm_f32(f.rect.height),
+                        x: to_cp(f.rect.x),
+                        y: to_cp(f.rect.y),
+                        width: to_cp(f.rect.width),
+                        height: to_cp(f.rect.height),
                     },
                     field_type: f.field_type.as_str(),
                     max_length: f.max_length,
                     required: f.required,
-                    font_size_pt: norm_f32(f.font_size_pt),
+                    font_size_cp: to_cp(f.font_size_pt),
                     color: f.color.trim().to_ascii_lowercase(),
                     align: f.align.as_str(),
                 })
@@ -207,37 +216,25 @@ impl FormSchema {
         hex::encode(hasher.finalize())
     }
 
-    /// Deterministic JSON of every non-manual field's geometry + OCR-normalized answer value
-    /// (sorted by `(page_number, id)`).
+    /// Deterministic JSON of every non-manual field's `(id, ocr_normalized_value)` bound to
+    /// `schema_sha256` (which already commits to every field's `rect`, `label`, `field_type`,
+    /// and manual-field bounding boxes).
     ///
-    /// Manual-only fields (`Signature`, `Thumbprint`, `Photo`) are excluded so embedding the
-    /// QR stamp itself never creates a circular hash dependency. This enables later OCR of
-    /// each `rect` on a printed/scanned page to verify against the attested `a=` digest.
-    pub fn canonical_answers_json(&self, values: &std::collections::BTreeMap<String, String>) -> String {
-        #[derive(Serialize)]
-        struct CanonRect {
-            x: f32,
-            y: f32,
-            width: f32,
-            height: f32,
-        }
+    /// Manual-only fields (`Signature`, `Thumbprint`, `Photo`) are excluded from `items` so
+    /// embedding the QR stamp itself never creates a circular hash dependency.
+    pub fn canonical_answers_json(
+        &self,
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> String {
         #[derive(Serialize)]
         struct CanonAnswer<'a> {
             id: &'a str,
-            page_number: usize,
-            label: &'a str,
-            rect: CanonRect,
-            field_type: &'static str,
             value: String,
         }
         #[derive(Serialize)]
         struct CanonAnswersPayload<'a> {
             schema_sha256: String,
             items: Vec<CanonAnswer<'a>>,
-        }
-        fn norm_f32(v: f32) -> f32 {
-            let r = (v * 100.0).round() / 100.0;
-            if r == 0.0 { 0.0 } else { r }
         }
         let mut sorted: Vec<&FormSchemaField> = self
             .fields
@@ -251,15 +248,6 @@ impl FormSchema {
                 .into_iter()
                 .map(|f| CanonAnswer {
                     id: &f.id,
-                    page_number: f.page_number,
-                    label: &f.label,
-                    rect: CanonRect {
-                        x: norm_f32(f.rect.x),
-                        y: norm_f32(f.rect.y),
-                        width: norm_f32(f.rect.width),
-                        height: norm_f32(f.rect.height),
-                    },
-                    field_type: f.field_type.as_str(),
                     value: values
                         .get(&f.id)
                         .map(|v| normalize_ocr_value(v))
@@ -270,9 +258,29 @@ impl FormSchema {
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
-    /// Lowercase hex SHA-256 digest of [`Self::canonical_answers_json`].
-    /// Any edit to a non-manual field's value, label, type, or `rect` changes this digest,
-    /// while replacing/embedding a `Thumbprint`/`Signature`/`Photo` QR stamp leaves it intact.
+    /// Salted SHA-256 commitment over [`Self::canonical_answers_json`].
+    ///
+    /// Always use a **128-bit CSPRNG `salt`** kept in an authenticated sidecar/registry (NOT
+    /// in the public QR URL) to prevent offline GPU brute-force of low-entropy fields such as
+    /// Nepali Citizenship No., DOB, or gender.
+    pub fn canonical_answers_sha256_salted(
+        &self,
+        salt: [u8; 16],
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"akshar-answers-v1\0");
+        hasher.update(salt);
+        hasher.update(self.canonical_answers_json(values).as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Unsalted lowercase hex SHA-256 digest of [`Self::canonical_answers_json`].
+    ///
+    /// **Warning:** Vulnerable to offline dictionary/GPU brute-force when fields are
+    /// low-entropy (e.g., Citizenship No., DOB, age). Prefer
+    /// [`Self::canonical_answers_sha256_salted`] for any real submission.
     pub fn canonical_answers_sha256_hex(
         &self,
         values: &std::collections::BTreeMap<String, String>,
@@ -284,9 +292,36 @@ impl FormSchema {
     }
 }
 
-/// Collapse runs of ASCII/Unicode whitespace so OCR scans compare cleanly against attested values.
+/// Normalize text for OCR comparison against attested field values:
+/// - Strips invisible format/BiDi/zero-width chars (`ZWSP`, `ZWJ`, `ZWNJ`, `BOM`, soft hyphen).
+/// - Folds Nepali digits (`०`–`९`) to ASCII (`0`–`9`), danda/double-danda to `.`, and dashes to `-`.
+/// - Canonicalizes checkbox marks (`✓`/`✔`/`☑` → `"1"`, `×`/`✕`/`✖`/`✗`/`✘`/`☒` → `"0"`).
+/// - Collapses runs of whitespace.
 pub fn normalize_ocr_value(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    let trimmed = raw.trim();
+    match trimmed {
+        "✓" | "✔" | "☑" => return "1".to_owned(),
+        "×" | "✕" | "✖" | "✗" | "✘" | "☒" => return "0".to_owned(),
+        _ => {}
+    }
+    let mapped: String = trimmed
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+        .map(|c| match c {
+            '०'..='९' => char::from_u32(('0' as u32) + (c as u32 - '०' as u32)).unwrap_or(c),
+            '।' | '॥' => '.',
+            '‐' | '‑' | '–' | '—' => '-',
+            '‘' | '’' => '\'',
+            '“' | '”' => '"',
+            other => other,
+        })
+        .collect();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -346,15 +381,26 @@ mod tests {
         let tampered = sample_schema("", Some(81));
         assert_eq!(a.canonical_sha256_hex(), b.canonical_sha256_hex());
         assert_ne!(a.canonical_sha256_hex(), tampered.canonical_sha256_hex());
+        // Must emit integer centipoints (no `.0` float drift vs JS JSON.stringify)
+        let json = a.canonical_json();
+        assert!(json.contains("\"x\":1000"), "expected centipoints in {json}");
+        assert!(
+            json.contains("\"font_size_cp\":1000"),
+            "expected integer font_size_cp in {json}"
+        );
+        assert!(!json.contains(".0"), "unexpected .0 float in {json}");
     }
 
     #[test]
     fn answers_hash_normalizes_ocr_whitespace_and_skips_manual_stamp_values() {
         let schema = sample_schema("", Some(80));
         let mut v1 = std::collections::BTreeMap::new();
-        v1.insert("applicant_name".to_owned(), "Demo  Applicant".to_owned());
+        v1.insert("applicant_name".to_owned(), "Demo  Applicant २०८१".to_owned());
         let mut v2 = std::collections::BTreeMap::new();
-        v2.insert("applicant_name".to_owned(), " Demo Applicant ".to_owned());
+        v2.insert(
+            "applicant_name".to_owned(),
+            " Demo\u{200B} Applicant 2081 ".to_owned(),
+        );
         v2.insert("thumb_qr".to_owned(), "qr-stamp-bytes-ignored".to_owned());
         let mut v3 = v1.clone();
         v3.insert("applicant_name".to_owned(), "Tampered Name".to_owned());
@@ -367,6 +413,12 @@ mod tests {
             schema.canonical_answers_sha256_hex(&v1),
             schema.canonical_answers_sha256_hex(&v3)
         );
+        assert_ne!(
+            schema.canonical_answers_sha256_salted([1u8; 16], &v1),
+            schema.canonical_answers_sha256_salted([2u8; 16], &v1)
+        );
+        assert_eq!(normalize_ocr_value("✓"), "1");
+        assert_eq!(normalize_ocr_value("×"), "0");
     }
 }
 

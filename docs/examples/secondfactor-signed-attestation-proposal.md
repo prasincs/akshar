@@ -80,7 +80,7 @@ When a verification succeeds (`status: "VERIFIED"` / `valid: true`), return an *
 }
 ```
 
-- **Privacy:** Do **not** include the raw phone number (`To`) or OTP code (`Code`) in the signed payload. Either omit `sub_hash` or let the caller supply a blind salt / keyed commitment.
+- **Privacy:** Do **not** include the raw phone number (`To`), OTP code (`Code`), or any raw/partial national ID, citizenship number, or SSN digits (not even last 4) in the signed payload. Use an opaque per-document `doc_id` (`UUIDv7` for registry lookup/one-time redemption, noting its 48-bit ms timestamp) and, if committing low-entropy fields, a separate **128-bit CSPRNG salt**.
 - **Channel honesty:** Including `channel` (`sms`, `whatsapp`, `viber`, `rcs`) lets relying parties distinguish SIM/SMS from OTT messaging channels.
 
 ### 3. Public Key Discovery (JWKS)

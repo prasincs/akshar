@@ -61,7 +61,7 @@
                 <dt>Mode</dt><dd id="mode-text"></dd>
                 <dt>Expected PDF SHA-256 prefix</dt><dd><code id="hash" dir="ltr"></code></dd>
                 <dt id="schema-dt" hidden>Expected Schema SHA-256 prefix</dt><dd id="schema-dd" hidden><code id="schema-hash" dir="ltr"></code></dd>
-                <dt id="answers-dt" hidden>Expected Answers + Fields SHA-256</dt><dd id="answers-dd" hidden><code id="answers-hash" dir="ltr"></code></dd>
+                <dt id="answers-dt" hidden>Expected Answers + Fields SHA-256 prefix</dt><dd id="answers-dd" hidden><code id="answers-hash" dir="ltr"></code></dd>
                 <dt>Reference</dt><dd><code id="nul" dir="ltr"></code></dd>
             </dl>
             <p id="error-msg" class="result err" hidden></p>
@@ -130,11 +130,9 @@
                 return hex;
             }
 
-            function normNum(v) {
+            function toCp(v) {
                 var n = Number(v);
-                if (!isFinite(n)) return 0;
-                var r = Math.round(n * 100) / 100;
-                return r === 0 ? 0 : r;
+                return isFinite(n) ? Math.round(n * 100) : 0;
             }
 
             function canonicalSchemaJson(raw) {
@@ -142,9 +140,10 @@
                 fields.sort(function (a, b) {
                     var dp = Number(a.page_number || 0) - Number(b.page_number || 0);
                     if (dp !== 0) return dp;
-                    var ia = String(a.id || "");
-                    var ib = String(b.id || "");
-                    return ia < ib ? -1 : (ia > ib ? 1 : 0);
+                    var ia = String(a.id || ""), ib = String(b.id || "");
+                    if (ia !== ib) return ia < ib ? -1 : 1;
+                    var ra = a.rect || {}, rb = b.rect || {};
+                    return (toCp(ra.x) - toCp(rb.x)) || (toCp(ra.y) - toCp(rb.y)) || (toCp(ra.width) - toCp(rb.width)) || (toCp(ra.height) - toCp(rb.height));
                 });
                 return JSON.stringify({
                     schema_version: Number(raw.schema_version || 0),
@@ -156,11 +155,11 @@
                             id: String(f.id || ""),
                             page_number: Number(f.page_number || 0),
                             label: String(f.label || ""),
-                            rect: { x: normNum(r.x), y: normNum(r.y), width: normNum(r.width), height: normNum(r.height) },
+                            rect: { x: toCp(r.x), y: toCp(r.y), width: toCp(r.width), height: toCp(r.height) },
                             field_type: String(f.field_type || "text"),
                             max_length: f.max_length === undefined || f.max_length === null ? null : Number(f.max_length),
                             required: Boolean(f.required),
-                            font_size_pt: normNum(f.font_size_pt === undefined ? 10 : f.font_size_pt),
+                            font_size_cp: toCp(f.font_size_pt === undefined ? 10 : f.font_size_pt),
                             color: String(f.color || "#0033cc").trim().toLowerCase(),
                             align: String(f.align || "left")
                         };
@@ -188,9 +187,7 @@
                     if (eq <= 0) { showError("Malformed token in QR fragment."); return; }
                     var k = parts[i].slice(0, eq);
                     var v = parts[i].slice(eq + 1);
-                    if (k === "m" || k === "i" || k === "d" || k === "s" || k === "a" || k === "n") {
-                        if (k in kv) { showError("Duplicate parameter rejected in QR fragment."); return; }
-                    }
+                    if (k in kv) { showError("Duplicate parameter rejected in QR fragment."); return; }
                     kv[k] = v;
                 }
                 var mode = kv.m;
@@ -205,7 +202,7 @@
                 var answersDigest = kv.a === undefined ? "" : kv.a;
                 if (answersDigest && !/^[0-9a-fA-F]{16,64}$/.test(answersDigest)) { showError("Invalid answers hash in QR link (minimum 16 hex characters required)."); return; }
                 var nul = kv.n === undefined ? "demo" : kv.n;
-                if (!/^[A-Za-z0-9]{1,16}$/.test(nul)) { showError("Invalid reference token in QR fragment."); return; }
+                if (!/^[A-Za-z0-9-]{1,36}$/.test(nul)) { showError("Invalid reference token in QR fragment."); return; }
 
                 expectedPrefix = digest.toLowerCase();
                 expectedSchemaPrefix = schemaDigest.toLowerCase();
@@ -218,7 +215,7 @@
                 document.getElementById("answers-dt").hidden = !answersDigest;
                 document.getElementById("answers-dd").hidden = !answersDigest;
                 document.getElementById("answers-hash").textContent = answersDigest.toLowerCase();
-                shortNote.hidden = expectedPrefix.length >= 32 && (!expectedSchemaPrefix || expectedSchemaPrefix.length >= 32);
+                shortNote.hidden = expectedPrefix.length >= 32 && (!expectedSchemaPrefix || expectedSchemaPrefix.length >= 32) && (!answersDigest || answersDigest.length >= 32);
                 card.setAttribute("data-mode", mode);
                 banner.textContent = mode === "in_lieu"
                     ? "DEMO · In lieu of wet print (NOT AUDITED)"
