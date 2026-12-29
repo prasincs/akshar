@@ -1818,8 +1818,13 @@ pub fn PdfFillPage() -> impl IntoView {
                         .as_deref()
                         .map(|s| format!("&s={s}"))
                         .unwrap_or_default();
+                    let answers_part = zkp
+                        .answers_sha_prefix
+                        .as_deref()
+                        .map(|a| format!("&a={a}"))
+                        .unwrap_or_default();
                     let verifier_href = format!(
-                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}",
+                        "{}/verify.html#zkp=v1&m={}&i={}&d={}&n={}{schema_part}{answers_part}",
                         api::app_base_path(),
                         zkp.mode.as_str(),
                         zkp.issuer,
@@ -1877,6 +1882,14 @@ pub fn PdfFillPage() -> impl IntoView {
                             ))
                         }
                     });
+                    let answers_banner_text = zkp
+                        .answers_sha_prefix
+                        .as_deref()
+                        .map(|a| {
+                            format!(
+                                "Answers commitment prefix: {a}… (requires salted sidecar/OCR verifier — not checked here)"
+                            )
+                        });
                     view! {
                         <div
                             class=if is_in_lieu { "pdf-fill-warning" } else { "pdf-fill-notice" }
@@ -1902,6 +1915,7 @@ pub fn PdfFillPage() -> impl IntoView {
                             <Show when=move || schema_match_text.get().is_some()>
                                 <div>{move || schema_match_text.get().unwrap_or_default()}</div>
                             </Show>
+                            {answers_banner_text.map(|txt| view! { <div>{txt}</div> })}
                             <div>
                                 <a rel="external" href=verifier_href>
                                     "Open lightweight verifier →"
@@ -2835,7 +2849,13 @@ fn ImageFieldControls(
         Ok((bytes, url))
     }) {
         Ok((bytes, url)) => {
-            img_error.set(None);
+            let small_box = field().is_some_and(|f| {
+                f.answer.rect.width.min(f.answer.rect.height) < 84.0
+            });
+            img_error.set(small_box.then(|| {
+                "QR generated, but this box is smaller than 84×84 pt — resize larger for reliable printing & scanning."
+                    .to_owned()
+            }));
             set_image(bytes, url);
         }
         Err(msg) => img_error.set(Some(msg)),
