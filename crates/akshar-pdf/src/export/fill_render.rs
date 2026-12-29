@@ -10,11 +10,13 @@ enum VectorMark {
 }
 
 fn classify_vector_mark(text: &str) -> Option<VectorMark> {
-    let trimmed = text.trim();
+    let trimmed = text.trim_matches([' ', '\t']);
     let mut chars = trimmed.chars();
     let ch = chars.next()?;
-    if chars.next().is_some() {
-        return None;
+    match chars.next() {
+        None => {}
+        Some('\u{FE0E}' | '\u{FE0F}') if chars.next().is_none() => {}
+        _ => return None,
     }
     match ch {
         '\u{2713}' | '\u{2714}' | '\u{2611}' => Some(VectorMark::Check),
@@ -30,6 +32,13 @@ fn draw_vector_mark(
     field: &FillField,
     mark: VectorMark,
 ) -> std::result::Result<(), FillError> {
+    if field.rect.width < 4.0 || field.rect.height < 4.0 {
+        return Err(FillError::field(
+            field,
+            "FIELD_OVERFLOW",
+            "field rectangle is too small to draw a mark (< 4 pt)",
+        ));
+    }
     let box_side = field
         .font_size_pt
         .min(field.rect.width)

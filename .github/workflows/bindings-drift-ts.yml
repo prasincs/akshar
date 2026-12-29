@@ -6,6 +6,7 @@ on:
     paths:
       - "crates/akshar-types/**"
       - "crates/akshar-transcode/**"
+      - "crates/akshar-pdf/**"
       - "crates/akshar-wasm/**"
       - "bindings/ts/**"
       - ".github/workflows/bindings-drift-ts.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "crates/akshar-types/**"
       - "crates/akshar-transcode/**"
+      - "crates/akshar-pdf/**"
       - "crates/akshar-wasm/**"
       - "bindings/ts/**"
       - ".github/workflows/bindings-drift-ts.yml"
