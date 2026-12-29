@@ -7,9 +7,9 @@ use crate::jobs::{
 use crate::local_llama::LocalLlamaManager;
 use akshar_llm::AksharLlmClient;
 use akshar_pdf::{
-    ExportPdfBlock, ExportPdfMode, VISION_OCR_MAX_PNG_BYTES, export_original_ttf_pdf,
-    export_unicode_pdf, extract_document_from_bytes, render_block_crop, render_block_crop_bounded,
-    render_page_png,
+    ExportPdfBlock, ExportPdfMode, FORM_SCHEMA_VERSION, FormSchema, FormSchemaSummary,
+    VISION_OCR_MAX_PNG_BYTES, export_original_ttf_pdf, export_unicode_pdf,
+    extract_document_from_bytes, render_block_crop, render_block_crop_bounded, render_page_png,
 };
 use akshar_transcode::{CompiledSearchQuery, SearchOptions};
 use akshar_types::{
@@ -193,6 +193,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/stats", get(jobs_stats))
         .route("/api/jobs/{id}/complete", post(jobs_complete))
         .route("/api/jobs/{id}/fail", post(jobs_fail))
+        .route("/api/form-schemas", get(list_form_schemas))
+        .route(
+            "/api/form-schemas/{sha256}",
+            get(get_form_schema)
+                .put(put_form_schema)
+                .delete(delete_form_schema),
+        )
         .route("/assets/fonts/{*path}", get(serve_embedded_font))
         .fallback(serve_spa_asset)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REMOTE_PDF_BYTES))
@@ -1511,6 +1518,95 @@ async fn jobs_stats(
     Ok(Json(stats))
 }
 
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn list_form_schemas(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<FormSchemaSummary>>, (StatusCode, String)> {
+    let schemas = state.db.list_form_schemas().map_err(internal_err)?;
+    Ok(Json(schemas))
+}
+
+async fn get_form_schema(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sha256): AxumPath<String>,
+) -> Result<Json<FormSchema>, (StatusCode, String)> {
+    let sha256 = sha256.trim();
+    if !is_valid_sha256_hex(sha256) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid pdf_sha256: expected 64 hexadecimal characters".to_string(),
+        ));
+    }
+    match state.db.get_form_schema(sha256).map_err(internal_err)? {
+        Some(schema) => Ok(Json(schema)),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            format!("No form schema registered for {sha256}"),
+        )),
+    }
+}
+
+async fn put_form_schema(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sha256): AxumPath<String>,
+    Json(schema): Json<FormSchema>,
+) -> Result<Json<FormSchemaSummary>, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let path_sha = sha256.trim();
+    if !is_valid_sha256_hex(path_sha) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid path sha256: expected 64 hexadecimal characters".to_string(),
+        ));
+    }
+    if schema.schema_version != FORM_SCHEMA_VERSION {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unsupported schema_version {} (expected {FORM_SCHEMA_VERSION})",
+                schema.schema_version
+            ),
+        ));
+    }
+    let body_sha = schema.pdf_sha256.trim();
+    if !is_valid_sha256_hex(body_sha) || !body_sha.eq_ignore_ascii_case(path_sha) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Payload pdf_sha256 must be a valid 64-hex digest matching the path parameter"
+                .to_string(),
+        ));
+    }
+    let summary = state.db.upsert_form_schema(&schema).map_err(internal_err)?;
+    Ok(Json(summary))
+}
+
+async fn delete_form_schema(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sha256): AxumPath<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state.require_private_or_admin(&headers)?;
+    let path_sha = sha256.trim();
+    if !is_valid_sha256_hex(path_sha) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid path sha256: expected 64 hexadecimal characters".to_string(),
+        ));
+    }
+    if state.db.delete_form_schema(path_sha).map_err(internal_err)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            format!("No form schema registered for {path_sha}"),
+        ))
+    }
+}
+
 async fn serve_embedded_font(AxumPath(path): AxumPath<String>) -> Response {
     let clean = path.trim_start_matches('/');
     match FontAssets::get(clean) {
@@ -1748,5 +1844,231 @@ mod tests {
         let stats: JobStats = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(stats.done, 1);
         assert_eq!(stats.total, 1);
+    }
+
+    #[tokio::test]
+    async fn form_schemas_routes_enforce_auth_validation_and_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::new(
+                dir.path().to_path_buf(),
+                true,
+                Some("secret-token".to_string()),
+            )
+            .unwrap(),
+        );
+        let app = build_router(state);
+
+        let sha_lower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_upper = sha_lower.to_ascii_uppercase();
+
+        let schema_json = serde_json::json!({
+            "schema_version": FORM_SCHEMA_VERSION,
+            "pdf_sha256": sha_upper,
+            "title": "Sample Permit Form",
+            "page_count": 1,
+            "fields": [{
+                "id": "applicant_name",
+                "page_number": 1,
+                "label": "Applicant Name",
+                "rect": { "x": 40.0, "y": 80.0, "width": 180.0, "height": 20.0 },
+                "field_type": "text",
+                "required": true,
+                "font_size_pt": 10.0,
+                "color": "#0033CC"
+            }]
+        });
+
+        // GET list is public even in --public-corpus mode.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/form-schemas")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let list: Vec<FormSchemaSummary> = serde_json::from_slice(&bytes).unwrap();
+        assert!(list.is_empty());
+
+        // GET unknown returns 404.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // PUT without admin bearer token returns 403.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(schema_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // PUT with invalid path sha256 returns 400.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/form-schemas/not-a-sha")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(schema_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // PUT with wrong schema_version returns 400.
+        let mut bad_ver = schema_json.clone();
+        bad_ver["schema_version"] = serde_json::json!(99);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_ver.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // PUT with mismatched payload sha256 returns 400.
+        let mut mismatched = schema_json.clone();
+        mismatched["pdf_sha256"] =
+            serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(mismatched.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Valid PUT succeeds with case-insensitive sha256 matching.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(schema_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let summary: FormSchemaSummary = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(summary.pdf_sha256, sha_lower);
+        assert_eq!(summary.field_count, 1);
+
+        // Public GET list and GET by uppercase SHA both succeed.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/form-schemas")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let list: Vec<FormSchemaSummary> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].pdf_sha256, sha_lower);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/form-schemas/{sha_upper}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let fetched: FormSchema = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fetched.pdf_sha256, sha_lower);
+        assert_eq!(fetched.title, "Sample Permit Form");
+
+        // DELETE without admin bearer token returns 403.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // DELETE with valid token deletes and second DELETE returns 404.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/form-schemas/{sha_upper}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/form-schemas/{sha_lower}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

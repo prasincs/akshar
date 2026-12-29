@@ -2,6 +2,7 @@ pub mod export;
 pub mod extract;
 pub mod fill;
 pub mod form_fields;
+pub mod form_schema;
 pub mod form_templates;
 pub mod image_intake;
 pub mod kalimati_cmap;
@@ -22,6 +23,9 @@ pub use fill::{
     FilledFieldReport, FilledPdf, fill_pdf, inspect_form_pages,
 };
 pub use form_fields::{FieldSource, FormInspection, PdfFormPage, SuggestedField, inspect_form_fields};
+pub use form_schema::{
+    FORM_SCHEMA_VERSION, FormFieldType, FormSchema, FormSchemaField, FormSchemaSummary,
+};
 pub use form_templates::{
     FillProfile, FormClassification, FormTemplateKind, autofill_fields, classify_form_template,
     pdf_sha256_hex,
