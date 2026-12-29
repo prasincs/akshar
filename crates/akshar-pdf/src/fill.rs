@@ -98,6 +98,11 @@ mod serde_base64_image {
         } else {
             trimmed
         };
+        if payload.len() > super::MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 {
+            return Err(serde::de::Error::custom(
+                "image payload exceeds the 10 MB limit",
+            ));
+        }
         base64::engine::general_purpose::STANDARD
             .decode(payload)
             .map_err(|e| serde::de::Error::custom(format!("invalid base64 image data: {e}")))
@@ -563,11 +568,16 @@ fn prepare_image(img: &FillImage) -> Result<PreparedImage, FillError> {
             "image payload exceeds the 10 MB limit",
         ));
     }
-    let reader = ImageReader::new(Cursor::new(&img.data))
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_000);
+    limits.max_image_height = Some(16_000);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let mut reader = ImageReader::new(Cursor::new(&img.data))
         .with_guessed_format()
         .map_err(|e| {
             FillError::field_id(&img.id, "INVALID_IMAGE", format!("could not read image: {e}"))
         })?;
+    reader.limits(limits);
     match reader.format() {
         Some(ImageFormat::Png | ImageFormat::Jpeg) => {}
         _ => {
@@ -578,21 +588,43 @@ fn prepare_image(img: &FillImage) -> Result<PreparedImage, FillError> {
             ));
         }
     }
-    // Check image dimensions before decoding to guard against decompression bombs.
-    let (pixel_width, pixel_height) = reader.into_dimensions().map_err(|e| {
+    // Single decoder pass with strict limits guards against header & zTXt/iCCP bombs.
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder().map_err(|e| {
         FillError::field_id(
             &img.id,
             "INVALID_IMAGE",
             format!("invalid image header: {e}"),
         )
     })?;
-    if pixel_width == 0 || pixel_height == 0 {
+    let (hdr_w, hdr_h) = decoder.dimensions();
+    if hdr_w == 0 || hdr_h == 0 {
         return Err(FillError::field_id(
             &img.id,
             "INVALID_IMAGE",
             "image dimensions must be positive",
         ));
     }
+    if (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_IMAGE_PIXELS {
+        return Err(FillError::field_id(
+            &img.id,
+            "IMAGE_TOO_LARGE",
+            "image dimensions exceed the 16 megapixel limit",
+        ));
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|e| {
+        FillError::field_id(
+            &img.id,
+            "INVALID_IMAGE",
+            format!("could not decode image: {e}"),
+        )
+    })?;
+    decoded.apply_orientation(orientation);
+    let rgba = decoded.to_rgba8();
+    let (pixel_width, pixel_height) = rgba.dimensions();
     if (pixel_width as u64).saturating_mul(pixel_height as u64) > MAX_IMAGE_PIXELS {
         return Err(FillError::field_id(
             &img.id,
@@ -600,20 +632,6 @@ fn prepare_image(img: &FillImage) -> Result<PreparedImage, FillError> {
             "image dimensions exceed the 16 megapixel limit",
         ));
     }
-    let decoded = ImageReader::new(Cursor::new(&img.data))
-        .with_guessed_format()
-        .map_err(|e| {
-            FillError::field_id(&img.id, "INVALID_IMAGE", format!("could not read image: {e}"))
-        })?
-        .decode()
-        .map_err(|e| {
-            FillError::field_id(
-                &img.id,
-                "INVALID_IMAGE",
-                format!("could not decode image: {e}"),
-            )
-        })?;
-    let rgba = decoded.to_rgba8();
     let mut rgb_bytes = Vec::with_capacity((pixel_width as usize) * (pixel_height as usize) * 3);
     let mut has_alpha = false;
     for px in rgba.pixels() {
@@ -638,6 +656,13 @@ fn prepare_image(img: &FillImage) -> Result<PreparedImage, FillError> {
             }
         }
     };
+    if placed_rect.width < 0.5 || placed_rect.height < 0.5 {
+        return Err(FillError::field_id(
+            &img.id,
+            "FIELD_OVERFLOW",
+            "placed image dimensions are too small (< 0.5 pt)",
+        ));
+    }
     Ok(PreparedImage {
         report: FilledImageReport {
             id: img.id.clone(),
@@ -750,7 +775,15 @@ pub fn fill_pdf(
         parse_color(field)?;
         check_widget_overlap(&doc, page, &field.id, field.rect)?;
     }
+    const MAX_IMAGES_PER_REQUEST: usize = 64;
+    const MAX_TOTAL_IMAGE_PIXELS: u64 = 32_000_000;
+    if request.images.len() > MAX_IMAGES_PER_REQUEST {
+        return Err(FillError::InvalidRequest(
+            "request exceeds maximum of 64 images".to_owned(),
+        ));
+    }
     let mut prepared_images = Vec::new();
+    let mut total_pixels: u64 = 0;
     for img in &request.images {
         if img.id.trim().is_empty() || !ids.insert(img.id.as_str()) {
             return Err(FillError::InvalidRequest(
@@ -763,7 +796,17 @@ pub fn fill_pdf(
         }
         let page = validate_page_and_rect(&pages, &img.id, img.page_number, img.rect)?;
         check_widget_overlap(&doc, page, &img.id, img.rect)?;
-        prepared_images.push(prepare_image(img)?);
+        let prepared = prepare_image(img)?;
+        total_pixels = total_pixels.saturating_add(
+            (prepared.report.pixel_width as u64)
+                .saturating_mul(prepared.report.pixel_height as u64),
+        );
+        if total_pixels > MAX_TOTAL_IMAGE_PIXELS {
+            return Err(FillError::InvalidRequest(
+                "cumulative decoded image pixels exceed 32 megapixel limit".to_owned(),
+            ));
+        }
+        prepared_images.push(prepared);
     }
     if !has_fields && prepared_images.is_empty() {
         return Ok(FilledPdf {
