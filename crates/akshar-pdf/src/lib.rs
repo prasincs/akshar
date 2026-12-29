@@ -62,6 +62,7 @@ pub use zkp_poc::{
 };
 pub use zkp_qr::{
     QrStampMode, QrStampSpec, ZkpQrLink, build_zkp_verification_url,
-    build_zkp_verification_url_with_schema, parse_zkp_verification_hash,
+    build_zkp_verification_url_with_attestation, build_zkp_verification_url_with_schema,
+    parse_zkp_verification_hash,
     render_zkp_qr_stamp_png, sanitize_issuer_label,
 };

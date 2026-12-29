@@ -84,10 +84,11 @@ pub struct ZkpQrLink {
     pub issuer: String,
     pub doc_sha_prefix: String,
     pub schema_sha_prefix: Option<String>,
+    pub answers_sha_prefix: Option<String>,
     pub short_nullifier: String,
 }
 
-/// Parse a `#zkp=v1&m=...&i=...&d=...&n=...(&s=...)` URL hash fragment scanned from a QR stamp.
+/// Parse a `#zkp=v1&m=...&i=...&d=...&n=...(&s=...)(&a=...)` URL hash fragment scanned from a QR stamp.
 ///
 /// Validation is intentionally strict (no silent stripping, no percent-decoding, no duplicate keys):
 /// - Raw fragment length must be `<= 512` bytes.
@@ -97,6 +98,7 @@ pub struct ZkpQrLink {
 /// - `i` must be `1..=24` ASCII chars in `[A-Za-z0-9._-]`.
 /// - `d` must be `16..=64` ASCII hex chars (lowercase normalized).
 /// - `s` (required when `m=schema_attest`) must be `16..=64` ASCII hex chars.
+/// - `a` (optional OCR-verifiable answers + field rects hash) must be `16..=64` ASCII hex chars.
 /// - `n` (optional, defaults to `"demo"` when omitted) must be `1..=16` ASCII alphanumeric chars.
 pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let trimmed = hash.strip_prefix('#').unwrap_or(hash);
@@ -111,6 +113,7 @@ pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
     let mut issuer = None;
     let mut doc_sha_prefix = None;
     let mut schema_sha_prefix = None;
+    let mut answers_sha_prefix = None;
     let mut short_nullifier = None;
     for pair in parts {
         let (k, v) = pair.split_once('=')?;
@@ -159,6 +162,15 @@ pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
                 }
                 schema_sha_prefix = Some(v.to_ascii_lowercase());
             }
+            "a" => {
+                if answers_sha_prefix.is_some()
+                    || !(16..=64).contains(&v.len())
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                answers_sha_prefix = Some(v.to_ascii_lowercase());
+            }
             "n" => {
                 if short_nullifier.is_some()
                     || v.is_empty()
@@ -181,6 +193,7 @@ pub fn parse_zkp_verification_hash(hash: &str) -> Option<ZkpQrLink> {
         issuer: issuer?,
         doc_sha_prefix: doc_sha_prefix?,
         schema_sha_prefix,
+        answers_sha_prefix,
         short_nullifier: short_nullifier.unwrap_or_else(|| "demo".to_owned()),
     })
 }
@@ -241,6 +254,28 @@ pub fn build_zkp_verification_url_with_schema(
     short_nullifier: Option<&str>,
     schema_sha256: Option<&str>,
 ) -> String {
+    build_zkp_verification_url_with_attestation(
+        base_url,
+        mode,
+        issuer,
+        doc_sha256,
+        short_nullifier,
+        schema_sha256,
+        None,
+    )
+}
+
+/// Build a verification URL binding PDF (`d=`), optional [`crate::FormSchema`] (`s=`), and
+/// optional OCR-verifiable field answers digest (`a=`).
+pub fn build_zkp_verification_url_with_attestation(
+    base_url: &str,
+    mode: QrStampMode,
+    issuer: &str,
+    doc_sha256: &str,
+    short_nullifier: Option<&str>,
+    schema_sha256: Option<&str>,
+    answers_sha256: Option<&str>,
+) -> String {
     let target_base = normalize_verifier_base_url(base_url);
     let safe_issuer = sanitize_issuer_label(issuer);
     let sha_short: String = doc_sha256
@@ -259,8 +294,8 @@ pub fn build_zkp_verification_url_with_schema(
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "demo".to_owned());
-    let schema_part = schema_sha256
-        .map(|s| {
+    let fmt_opt_hash = |key: &str, opt: Option<&str>| {
+        opt.map(|s| {
             s.chars()
                 .filter(|c| c.is_ascii_hexdigit())
                 .take(32)
@@ -268,10 +303,13 @@ pub fn build_zkp_verification_url_with_schema(
                 .to_ascii_lowercase()
         })
         .filter(|s| s.len() >= 16)
-        .map(|s| format!("&s={s}"))
-        .unwrap_or_default();
+        .map(|s| format!("&{key}={s}"))
+        .unwrap_or_default()
+    };
+    let schema_part = fmt_opt_hash("s", schema_sha256);
+    let answers_part = fmt_opt_hash("a", answers_sha256);
     format!(
-        "{target_base}#zkp=v1&m={}&i={safe_issuer}&d={sha_short}&n={nul_part}{schema_part}",
+        "{target_base}#zkp=v1&m={}&i={safe_issuer}&d={sha_short}&n={nul_part}{schema_part}{answers_part}",
         mode.as_str()
     )
 }
@@ -681,6 +719,27 @@ mod tests {
         assert_eq!(
             parsed.schema_sha_prefix.as_deref(),
             Some("fedcba9876543210fedcba9876543210")
+        );
+        // Valid answers attestation (d= + s= + a=)
+        let with_answers = build_zkp_verification_url_with_attestation(
+            "https://nextdoorhacker.com/akshar/fill",
+            QrStampMode::SchemaAttestation,
+            "akshar",
+            "0123456789abcdef0123456789abcdef",
+            Some("demo"),
+            Some("fedcba9876543210fedcba9876543210"),
+            Some("aabbccddeeff00112233445566778899"),
+        );
+        let parsed_a = parse_zkp_verification_hash(with_answers.split_once('#').unwrap().1).unwrap();
+        assert_eq!(
+            parsed_a.answers_sha_prefix.as_deref(),
+            Some("aabbccddeeff00112233445566778899")
+        );
+        assert!(
+            parse_zkp_verification_hash(
+                "#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&a=short"
+            )
+            .is_none()
         );
         let oversized = format!("#zkp=v1&m=in_lieu&i=a&d=0123456789abcdef&x={}", "a".repeat(600));
         assert!(parse_zkp_verification_hash(&oversized).is_none());

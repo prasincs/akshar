@@ -206,6 +206,87 @@ impl FormSchema {
         hasher.update(self.canonical_json().as_bytes());
         hex::encode(hasher.finalize())
     }
+
+    /// Deterministic JSON of every non-manual field's geometry + OCR-normalized answer value
+    /// (sorted by `(page_number, id)`).
+    ///
+    /// Manual-only fields (`Signature`, `Thumbprint`, `Photo`) are excluded so embedding the
+    /// QR stamp itself never creates a circular hash dependency. This enables later OCR of
+    /// each `rect` on a printed/scanned page to verify against the attested `a=` digest.
+    pub fn canonical_answers_json(&self, values: &std::collections::BTreeMap<String, String>) -> String {
+        #[derive(Serialize)]
+        struct CanonRect {
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        }
+        #[derive(Serialize)]
+        struct CanonAnswer<'a> {
+            id: &'a str,
+            page_number: usize,
+            label: &'a str,
+            rect: CanonRect,
+            field_type: &'static str,
+            value: String,
+        }
+        #[derive(Serialize)]
+        struct CanonAnswersPayload<'a> {
+            schema_sha256: String,
+            items: Vec<CanonAnswer<'a>>,
+        }
+        fn norm_f32(v: f32) -> f32 {
+            let r = (v * 100.0).round() / 100.0;
+            if r == 0.0 { 0.0 } else { r }
+        }
+        let mut sorted: Vec<&FormSchemaField> = self
+            .fields
+            .iter()
+            .filter(|f| !f.field_type.is_manual_only())
+            .collect();
+        sorted.sort_by(|a, b| a.page_number.cmp(&b.page_number).then_with(|| a.id.cmp(&b.id)));
+        let payload = CanonAnswersPayload {
+            schema_sha256: self.canonical_sha256_hex(),
+            items: sorted
+                .into_iter()
+                .map(|f| CanonAnswer {
+                    id: &f.id,
+                    page_number: f.page_number,
+                    label: &f.label,
+                    rect: CanonRect {
+                        x: norm_f32(f.rect.x),
+                        y: norm_f32(f.rect.y),
+                        width: norm_f32(f.rect.width),
+                        height: norm_f32(f.rect.height),
+                    },
+                    field_type: f.field_type.as_str(),
+                    value: values
+                        .get(&f.id)
+                        .map(|v| normalize_ocr_value(v))
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        };
+        serde_json::to_string(&payload).unwrap_or_default()
+    }
+
+    /// Lowercase hex SHA-256 digest of [`Self::canonical_answers_json`].
+    /// Any edit to a non-manual field's value, label, type, or `rect` changes this digest,
+    /// while replacing/embedding a `Thumbprint`/`Signature`/`Photo` QR stamp leaves it intact.
+    pub fn canonical_answers_sha256_hex(
+        &self,
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.canonical_answers_json(values).as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+/// Collapse runs of ASCII/Unicode whitespace so OCR scans compare cleanly against attested values.
+pub fn normalize_ocr_value(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -219,23 +300,42 @@ mod tests {
                 .to_owned(),
             title: title.to_owned(),
             page_count: 1,
-            fields: vec![FormSchemaField {
-                id: "applicant_name".to_owned(),
-                page_number: 1,
-                label: "Name".to_owned(),
-                rect: FillRect {
-                    x: 10.0,
-                    y: 20.0,
-                    width: 100.0,
-                    height: 16.0,
+            fields: vec![
+                FormSchemaField {
+                    id: "applicant_name".to_owned(),
+                    page_number: 1,
+                    label: "Name".to_owned(),
+                    rect: FillRect {
+                        x: 10.0,
+                        y: 20.0,
+                        width: 100.0,
+                        height: 16.0,
+                    },
+                    field_type: FormFieldType::Text,
+                    max_length,
+                    required: true,
+                    font_size_pt: 10.0,
+                    color: "#0033cc".to_owned(),
+                    align: FillTextAlign::Left,
                 },
-                field_type: FormFieldType::Text,
-                max_length,
-                required: true,
-                font_size_pt: 10.0,
-                color: "#0033cc".to_owned(),
-                align: FillTextAlign::Left,
-            }],
+                FormSchemaField {
+                    id: "thumb_qr".to_owned(),
+                    page_number: 1,
+                    label: "Thumbprint / QR".to_owned(),
+                    rect: FillRect {
+                        x: 400.0,
+                        y: 600.0,
+                        width: 96.0,
+                        height: 96.0,
+                    },
+                    field_type: FormFieldType::Thumbprint,
+                    max_length: None,
+                    required: true,
+                    font_size_pt: 10.0,
+                    color: "#0033cc".to_owned(),
+                    align: FillTextAlign::Center,
+                },
+            ],
         }
     }
 
@@ -246,6 +346,27 @@ mod tests {
         let tampered = sample_schema("", Some(81));
         assert_eq!(a.canonical_sha256_hex(), b.canonical_sha256_hex());
         assert_ne!(a.canonical_sha256_hex(), tampered.canonical_sha256_hex());
+    }
+
+    #[test]
+    fn answers_hash_normalizes_ocr_whitespace_and_skips_manual_stamp_values() {
+        let schema = sample_schema("", Some(80));
+        let mut v1 = std::collections::BTreeMap::new();
+        v1.insert("applicant_name".to_owned(), "Demo  Applicant".to_owned());
+        let mut v2 = std::collections::BTreeMap::new();
+        v2.insert("applicant_name".to_owned(), " Demo Applicant ".to_owned());
+        v2.insert("thumb_qr".to_owned(), "qr-stamp-bytes-ignored".to_owned());
+        let mut v3 = v1.clone();
+        v3.insert("applicant_name".to_owned(), "Tampered Name".to_owned());
+
+        assert_eq!(
+            schema.canonical_answers_sha256_hex(&v1),
+            schema.canonical_answers_sha256_hex(&v2)
+        );
+        assert_ne!(
+            schema.canonical_answers_sha256_hex(&v1),
+            schema.canonical_answers_sha256_hex(&v3)
+        );
     }
 }
 

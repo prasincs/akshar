@@ -61,6 +61,7 @@
                 <dt>Mode</dt><dd id="mode-text"></dd>
                 <dt>Expected PDF SHA-256 prefix</dt><dd><code id="hash" dir="ltr"></code></dd>
                 <dt id="schema-dt" hidden>Expected Schema SHA-256 prefix</dt><dd id="schema-dd" hidden><code id="schema-hash" dir="ltr"></code></dd>
+                <dt id="answers-dt" hidden>Expected Answers + Fields SHA-256</dt><dd id="answers-dd" hidden><code id="answers-hash" dir="ltr"></code></dd>
                 <dt>Reference</dt><dd><code id="nul" dir="ltr"></code></dd>
             </dl>
             <p id="error-msg" class="result err" hidden></p>
@@ -187,7 +188,7 @@
                     if (eq <= 0) { showError("Malformed token in QR fragment."); return; }
                     var k = parts[i].slice(0, eq);
                     var v = parts[i].slice(eq + 1);
-                    if (k === "m" || k === "i" || k === "d" || k === "s" || k === "n") {
+                    if (k === "m" || k === "i" || k === "d" || k === "s" || k === "a" || k === "n") {
                         if (k in kv) { showError("Duplicate parameter rejected in QR fragment."); return; }
                     }
                     kv[k] = v;
@@ -201,6 +202,8 @@
                 var schemaDigest = kv.s === undefined ? "" : kv.s;
                 if (mode === "schema_attest" && !schemaDigest) { showError("Schema attestation mode requires an s= schema hash."); return; }
                 if (schemaDigest && !/^[0-9a-fA-F]{16,64}$/.test(schemaDigest)) { showError("Invalid schema hash in QR link (minimum 16 hex characters required)."); return; }
+                var answersDigest = kv.a === undefined ? "" : kv.a;
+                if (answersDigest && !/^[0-9a-fA-F]{16,64}$/.test(answersDigest)) { showError("Invalid answers hash in QR link (minimum 16 hex characters required)."); return; }
                 var nul = kv.n === undefined ? "demo" : kv.n;
                 if (!/^[A-Za-z0-9]{1,16}$/.test(nul)) { showError("Invalid reference token in QR fragment."); return; }
 
@@ -212,6 +215,9 @@
                 schemaChecker.hidden = !expectedSchemaPrefix;
                 document.getElementById("schema-dt").hidden = !expectedSchemaPrefix;
                 document.getElementById("schema-dd").hidden = !expectedSchemaPrefix;
+                document.getElementById("answers-dt").hidden = !answersDigest;
+                document.getElementById("answers-dd").hidden = !answersDigest;
+                document.getElementById("answers-hash").textContent = answersDigest.toLowerCase();
                 shortNote.hidden = expectedPrefix.length >= 32 && (!expectedSchemaPrefix || expectedSchemaPrefix.length >= 32);
                 card.setAttribute("data-mode", mode);
                 banner.textContent = mode === "in_lieu"
