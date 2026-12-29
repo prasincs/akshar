@@ -150,6 +150,10 @@ impl DraftCoordinator {
             .is_some_and(|&(cur, opted_out)| cur == generation && !opted_out)
     }
 
+    pub fn current_generation(&self, draft_id: &str) -> u64 {
+        self.entries.get(draft_id).map_or(0, |&(cur, _)| cur)
+    }
+
     pub fn can_commit_delete(&self, draft_id: &str, generation: u64) -> bool {
         self.entries
             .get(draft_id)
@@ -172,6 +176,10 @@ pub fn begin_draft_delete(draft_id: &str) -> u64 {
 
 pub fn can_commit_draft_save(draft_id: &str, generation: u64) -> bool {
     DRAFT_COORDINATOR.with(|c| c.borrow().can_commit_save(draft_id, generation))
+}
+
+pub fn draft_generation(draft_id: &str) -> u64 {
+    DRAFT_COORDINATOR.with(|c| c.borrow().current_generation(draft_id))
 }
 
 pub fn can_commit_draft_delete(draft_id: &str, generation: u64) -> bool {
@@ -609,5 +617,24 @@ mod tests {
         let save_gen_2 = coord.begin_save("draft-1");
         assert!(!coord.can_commit_delete("draft-1", del_gen));
         assert!(coord.can_commit_save("draft-1", save_gen_2));
+    }
+
+    #[test]
+    fn resume_generation_detects_opt_out_delete_then_opt_in_while_pending() {
+        let mut coord = DraftCoordinator::default();
+        // 1. Resume starts while draft is untouched (gen = 0).
+        let resume_start_gen = coord.current_generation("draft-2");
+        assert_eq!(resume_start_gen, 0);
+
+        // 2. User disables saving and deletion completes while resume is pending.
+        let del_gen = coord.begin_delete("draft-2");
+        assert!(coord.can_commit_delete("draft-2", del_gen));
+
+        // 3. User re-enables saving before resume completes.
+        let _save_gen = coord.begin_save("draft-2");
+
+        // 4. Resume completes: even though saving is enabled again, generation moved
+        //    so resume must NOT mark the deleted PDF as persisted.
+        assert_ne!(coord.current_generation("draft-2"), resume_start_gen);
     }
 }
