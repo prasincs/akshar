@@ -16,9 +16,9 @@ fn main() {
 
     let samples: &[(&str, &str, KannadaFont)] = &[
         ("Vowel (ಅ)", "C", KannadaFont::Nudi),
-        ("Consonant (ಕ)", "P", KannadaFont::Nudi),
-        ("Arkavattu reorder (ಕರ್ಮ)", "Ph\u{00F0}", KannadaFont::Nudi),
-        ("Kannada digits (೦೧೨೩)", "0123", KannadaFont::Nudi),
+        ("Consonant (ಕ)", "PÀ", KannadaFont::Nudi),
+        ("Arkavattu read first (ಕರ್ಮ)", "PÀªÀÄð", KannadaFont::Nudi),
+        ("Subscript and split sign (ಕನ್ನಡ ರಾಜ್ಯೋತ್ಸವ)", "PÀ£ÀßqÀ gÁeÉÆåÃvÀìªÀ", KannadaFont::Nudi),
         (
             "Native Unicode pass-through",
             "ಕರ್ನಾಟಕ ಸರ್ಕಾರ",
@@ -42,7 +42,7 @@ fn main() {
     }
 
     println!("\n--- Mixed English + Unicode + Legacy Nudi ---");
-    let mixed = "Synthetic Notice No. 2026: ಕರ್ನಾಟಕ Ph\u{00F0}";
+    let mixed = "Synthetic Notice No. 2026: ಕರ್ನಾಟಕ PÀªÀÄð";
     println!("Input : {mixed}");
     println!(
         "Output: {}",
@@ -50,7 +50,7 @@ fn main() {
     );
 
     println!("\n--- Trait-based KannadaCodec ---");
-    let decoded = KannadaCodec.convert(LegacyText::<KannadaScript>::new("Ph\u{00F0}"), KannadaFont::Nudi);
+    let decoded = KannadaCodec.convert(LegacyText::<KannadaScript>::new("PÀªÀÄð"), KannadaFont::Nudi);
     println!("Script mode  : {:?}", KannadaCodec.mode());
     println!("Decoded text : {decoded}");
     assert_eq!(decoded.as_str(), "ಕರ್ಮ");

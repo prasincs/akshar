@@ -17,3 +17,10 @@
 ## 4. `JehadurRE/Bijoy2Unicode` (`crates/akshar-transcode/src/bijoy.rs`)
 - Source: `https://github.com/JehadurRE/Bijoy2Unicode` (Bijoy / SutonnyMJ → Bengali Unicode mapping tables, reph/kar reorder algorithm, detection helpers, and test vectors).
 - Attribution: Copyright (c) 2026 Md. Jehadur Rahman Emran (MIT License; see `LICENSE-MIT`).
+
+## 5. Kannada Legacy Encodings (`crates/akshar-transcode/src/kannada_nudi.tsv`, `crates/akshar-transcode/tests/kannada_oracle/`)
+- Source: `https://github.com/openkannada/legacy-encodings` at `d455604e7ffd730df0a09c3bf48922bdcc18f160`.
+  - `tables/nudi.tsv`: the Nudi / Baraha glyph table, vendored unmodified as `kannada_nudi.tsv`.
+  - `reference/kle.py` and the `nudi` rows of `conformance/edge-cases.tsv`: test-only oracle and test vectors.
+  - `crates/akshar-transcode/src/kannada.rs` implements the reading rules of the specification (`spec/kle.md`, section 5) and follows the structure of the reference reader.
+- Attribution: Copyright 2026 The Open Kannada Authors (`MIT OR Apache-2.0`; see `LICENSE-MIT` and `LICENSE-APACHE`). The specification text is CC BY 4.0 and is not copied here.

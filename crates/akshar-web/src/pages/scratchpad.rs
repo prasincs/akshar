@@ -52,7 +52,7 @@ pub fn ScratchpadPage(toast: RwSignal<Option<String>>) -> impl IntoView {
     let bijoy_input = RwSignal::new(
         "Avgvi †mvbvi evsjv \u{00D1} Kg©KZ©vi ch©šÍ Kvh©µg me©¯Í‡i we¯ÍvwiZ".to_string(),
     );
-    let kannada_input = RwSignal::new("GO No. 2026: ಕರ್ನಾಟಕ Ph\u{00F0}".to_string());
+    let kannada_input = RwSignal::new("GO No. 2026: ಕರ್ನಾಟಕ PÀªÀÄð".to_string());
     let selected_font = RwSignal::new("Preeti".to_string());
     let selected_kannada_font = RwSignal::new("nudi".to_string());
     let preserve_english = RwSignal::new(true);

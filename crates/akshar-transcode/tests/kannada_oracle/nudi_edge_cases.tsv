@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 The Open Kannada Authors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The nudi rows of openkannada/legacy-encodings conformance/edge-cases.tsv
+# at d455604e7ffd730df0a09c3bf48922bdcc18f160.
+# Edge cases: inputs that reach every reading rule of sections 5 and 7.2, chosen by
+# tools/edge_cases.py, with the expected result from kannadi.
+# Columns: id, op, layout, options, codes, expected (JSON), section, rule.
+edge-006	read	nudi		6E 6E 6E B0 F2 F2 B5	{"malformed": [[11, 12]], "text": "ಟಿಟಿಟಿರ್ಲಿòಷ", "unknown": [5]}	5.3	a second arkavattu is rejected
+edge-007	read	nudi	zero_as_anusvara	41 69 C9 C6 41 69 C9 C6 41 69 C9 C6 F2 F2 73 30	{"malformed": [], "text": "ಯೊಯೊರ್ಯೊò0", "unknown": [13, 14]}	5.3	a second arkavattu is rejected
+edge-009	read	nudi	kannada_digits,zero_as_anusvara	C7 EC 6A 68 C4 EB 20 65 73 CC 55	{"malformed": [[0, 1], [1, 3], [8, 11], [11, 12]], "text": "ೂ್ಸಝ್ಷಿ ಜ್ಕಗ", "unknown": [8]}	5.3	a mahaprana stroke on another letter is reported
+edge-010	read	nudi	kannada_digits,zero_as_anusvara	FC C3	{"malformed": [[0, 1]], "text": "ೕ", "unknown": [0]}	5.3	a mahaprana stroke with nothing to turn is left out
+edge-012	read	nudi	zero_as_anusvara	78 52 AB 3A 2F 43 F3 F3 86	{"malformed": [[0, 1], [6, 9]], "text": "ಥಖವಿ:/ಅ಼ó।", "unknown": [7]}	5.3	a second nukta is rejected
+edge-013	read	nudi	zero_as_anusvara	F3 39 30 4B F3 F3 B0 41 69 C9 C6 E2 BB	{"malformed": [[0, 1], [3, 6]], "text": "಼90ಏ಼óಲಿಯ್ಬೊಹಿ", "unknown": [5]}	5.3	a second nukta is rejected
+edge-014	read	nudi	zero_as_anusvara	F3 FA F3 4D B5 49 C6 E8 AF 52	{"malformed": [[0, 1], [1, 3], [3, 4], [5, 6], [6, 9], [9, 10]], "text": "಼್ೞ಼ಒಷೠ್ಲಲಖ", "unknown": []}	5.4	a stray nukta is written
+edge-015	read	nudi	zero_as_anusvara	68 0A 31 F9 09 69 F9 F3	{"malformed": [[3, 5], [7, 9], [9, 10]], "text": "h\n1್ಱ\ti್ಱ಼", "unknown": [0, 5]}	5.4	a stray nukta is written
+edge-022	read	nudi	zero_as_anusvara	78 52 AB 3A 2F 43 F3 F3 86	{"malformed": [[0, 1], [6, 9]], "text": "ಥಖವಿ:/ಅ಼ó।", "unknown": [7]}	5.3	rejected codes are kept
+edge-034	read	nudi	zero_as_anusvara	BE CB F3 61	{"malformed": [], "text": "ಱ಼ೌಚಿ", "unknown": []}	5.5	the nukta follows the first letter
+edge-035	read	nudi	zero_as_anusvara	78 52 AB 3A 2F 43 F3 F3 86	{"malformed": [[0, 1], [6, 9]], "text": "ಥಖವಿ:/ಅ಼ó।", "unknown": [7]}	5.5	the nukta follows the first letter
+edge-037	read	nudi	zero_as_anusvara	A3 CF A9 A9 C3 C3 AA C9 C6	{"malformed": [[0, 3], [5, 8]], "text": "ನ್ಘಬಿಬೀೕಮೊ", "unknown": []}	5.5	the syllable is normalized to NFC
+edge-041	read	nudi	zero_as_anusvara	AA C0 C4 BC B2 41 69 C9 C4 C4	{"malformed": [[1, 2], [4, 7]], "text": "ಮಳಶಿಯೆು", "unknown": []}	5.5	2 vowel signs are malformed
+edge-048	read	nudi	zero_as_anusvara	75 4C C1 31 0A C1 C1 A2 43 57	{"malformed": [[0, 1], [1, 3], [5, 6], [6, 7], [10, 11]], "text": "ಣಐಾ1\nಾಾದಿಅಘ", "unknown": []}	5.5	marks on a vowel letter are malformed
+edge-050	read	nudi	zero_as_anusvara	8C 44 E5 4E	{"malformed": [], "text": ".ಆ್ಯಓ", "unknown": []}	5.5	aa with the subscript ya is well formed
+edge-052	read	nudi	zero_as_anusvara	78 52 AB 3A 2F 43 F3 F3 86	{"malformed": [[0, 1], [6, 9]], "text": "ಥಖವಿ:/ಅ಼ó।", "unknown": [7]}	5.5	a nukta not on a consonant is malformed
+edge-053	read	nudi	zero_as_anusvara	F3 39 30 4B F3 F3 B0 41 69 C9 C6 E2 BB	{"malformed": [[0, 1], [3, 6]], "text": "಼90ಏ಼óಲಿಯ್ಬೊಹಿ", "unknown": [5]}	5.5	a nukta not on a consonant is malformed
+edge-054	read	nudi	zero_as_anusvara	6A F3 D1	{"malformed": [[0, 6]], "text": "ರ಼‍್ಚಿ", "unknown": []}	5.5	a nukta on ra drawn in full is malformed
+edge-055	read	nudi	zero_as_anusvara	75 B6 6A EA F3 6D 39 E6	{"malformed": [[0, 1], [3, 9], [9, 10], [11, 13]], "text": "ಣಷಿರ಼‍್ಶಿಟ9್ರ", "unknown": []}	5.5	a nukta on ra drawn in full is malformed
+edge-056	read	nudi	zero_as_anusvara	78 52 AB 3A 2F 43 F3 F3 86	{"malformed": [[0, 1], [6, 9]], "text": "ಥಖವಿ:/ಅ಼ó।", "unknown": [7]}	5.5	the malformed range includes the rejected codes
+edge-058	read	nudi	zero_as_anusvara	AA C9 C4 55 70 30 70 AE AF	{"malformed": [[2, 3], [9, 10]], "text": "ಮೆಗಠಿಂಠಿಲಲ", "unknown": []}	5.6	zero as anusvara
+edge-059	read	nudi	zero_as_anusvara	67 30 62 E6 31 61 61 61 86	{"malformed": [[0, 1], [2, 5]], "text": "ರಂಛ್ರ1ಚಿಚಿಚಿ।", "unknown": []}	5.6	zero as anusvara
+edge-069	read	nudi	zero_as_anusvara	E9 C9 C3 39 47	{"malformed": [[0, 2], [2, 3], [3, 4]], "text": "್ವೇ9ಉ", "unknown": []}	3.3	only syllables are normalized
+edge-076	read	nudi	zero_as_anusvara	AA C9 C4 55 70 30 70 AE AF	{"malformed": [[2, 3], [9, 10]], "text": "ಮೆಗಠಿಂಠಿಲಲ", "unknown": []}	5.6	a vowel sign counts as a letter character
+edge-087	read	nudi	zero_as_anusvara	67 EF 43	{"malformed": [], "text": "ರ್ಅ", "unknown": []}	5.5	only a consonant letter takes the ZWNJ
