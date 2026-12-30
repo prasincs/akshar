@@ -409,8 +409,12 @@ fn is_unambiguous_gsub_contradiction(recovered: &str, to_unicode: &str) -> bool 
         return true;
     }
     if !recovered.contains(PRE_I_MARK) && !recovered.contains(REPH_MARK) {
+        // Healthy PDF writers (e.g. krilla / HarfBuzz) often attach a leading reph ("र्")
+        // to the host consonant's /ToUnicode entry (e.g. recovered="द" vs mapped="र्दे",
+        // recovered="य" vs mapped="र्या"). Strip a leading reph before comparing consonants.
+        let effective_map = to_unicode.strip_prefix("\u{0930}\u{094D}").unwrap_or(to_unicode);
         let mut rec_cons = recovered.chars().filter(|&c| is_devanagari_consonant(c));
-        let mut map_cons = to_unicode.chars().filter(|&c| is_devanagari_consonant(c));
+        let mut map_cons = effective_map.chars().filter(|&c| is_devanagari_consonant(c));
         let first_rec = rec_cons.next();
         if first_rec.is_some() {
             let mut r = first_rec;
