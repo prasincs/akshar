@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use lopdf::content::Content;
 use lopdf::{Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Dimensions of the displayed page, after crop and rotation, in PDF points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,6 +168,7 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
                 unique.push(candidate);
             }
         }
+        disambiguate_duplicate_labels(&mut unique);
         for (index, field) in unique.iter_mut().enumerate() {
             field.id = format!("page-{}-field-{}", page.page_number, index + 1);
         }
@@ -183,6 +184,141 @@ pub fn inspect_form_fields(source: &[u8]) -> Result<FormInspection> {
     })
 }
 
+const TRAILING_UNIT_WORDS: &[&str] = &["साल", "महिना", "गते", "वडा", "district", "province"];
+
+/// Relative glyph width weight for estimating sub-span positions in PDF text runs.
+/// Weights Devanagari/Preeti label glyphs heavier than narrow dots/spaces so blank
+/// boxes align with the actual leader instead of overlapping the label tail.
+fn char_weight(c: char) -> f32 {
+    if matches!(
+        c,
+        '\u{0901}' | '\u{0902}' | '\u{093C}' | '\u{0941}'..='\u{0948}' | '\u{094D}' | '\u{200C}' | '\u{200D}'
+    ) {
+        0.0
+    } else if c.is_whitespace() || matches!(c, '.' | ',' | ':' | ';' | '!' | '\'' | '"' | '`' | '‘' | '’') {
+        0.35
+    } else if matches!(c, '=' | '-' | '_' | '–' | '—') {
+        0.50
+    } else if c.is_ascii() {
+        0.72
+    } else {
+        1.0
+    }
+}
+
+fn is_trailing_unit_token(token: &str) -> bool {
+    let raw = token.trim();
+    if raw.is_empty() || raw.ends_with([':', 'ः', '?', '？', '-', '–', '—']) {
+        return false;
+    }
+    let stripped = raw.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '_' | '.' | '·' | '…' | ',' | ';' | '(' | ')' | '/')
+    });
+    if stripped.is_empty() {
+        return false;
+    }
+    let lower = stripped.to_lowercase();
+    TRAILING_UNIT_WORDS.iter().any(|&u| lower == u)
+}
+
+fn is_trailing_unit_label(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && is_trailing_unit_token(first)
+}
+
+/// If a label segment starts with a bare trailing-unit word belonging to the *previous*
+/// blank (e.g. `"साल   ठेगाना:"`), drop that leading unit word so it does not leak forward.
+fn strip_leading_unit_word(text: &str) -> &str {
+    let trimmed = text.trim();
+    let mut split = trimmed.splitn(2, char::is_whitespace);
+    let Some(first) = split.next() else {
+        return trimmed;
+    };
+    if is_trailing_unit_token(first)
+        && let Some(rest) = split.next()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn trailing_unit_after_blank(
+    after_in_span: &str,
+    rect: FillRect,
+    all_labels: &[Label],
+) -> Option<String> {
+    let after = after_in_span.trim_start();
+    if !after.is_empty() {
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '_' | '.' | '·' | '…'))
+            .unwrap_or(after.len());
+        let token = &after[..token_end];
+        let rest = after[token_end..].trim_start();
+        let followed_by_colon = rest.starts_with([':', 'ः'])
+            || rest.starts_with(":-")
+            || rest.starts_with(":–")
+            || rest.starts_with("ः-")
+            || rest.starts_with("ः–");
+        if !followed_by_colon && is_trailing_unit_token(token) {
+            return Some(clean_label(
+                token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '/')),
+            ));
+        }
+    }
+    let mid_y = rect.y + rect.height * 0.5;
+    all_labels
+        .iter()
+        .filter(|other| {
+            let o_mid_y = other.rect.y + other.rect.height * 0.5;
+            (o_mid_y - mid_y).abs() <= 10.0
+                && other.rect.x >= rect.x + rect.width - 4.0
+                && other.rect.x <= rect.x + rect.width + 28.0
+                && is_trailing_unit_label(&other.text)
+        })
+        .min_by(|a, b| a.rect.x.total_cmp(&b.rect.x))
+        .map(|other| clean_label(&other.text))
+}
+
+fn disambiguate_duplicate_labels(fields: &mut [SuggestedField]) {
+    let normalize = |label: &str| {
+        label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for field in fields.iter() {
+        *counts.entry(normalize(&field.label)).or_insert(0) += 1;
+    }
+    let mut used: HashSet<String> = fields.iter().map(|f| normalize(&f.label)).collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for field in fields.iter_mut() {
+        let key = normalize(&field.label);
+        if counts.get(&key).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let next = seen.entry(key).or_insert(0);
+        *next += 1;
+        if *next == 1 {
+            continue;
+        }
+        let mut suffix = *next;
+        loop {
+            let candidate = format!("{} ({suffix})", field.label);
+            let norm_cand = normalize(&candidate);
+            if used.insert(norm_cand) {
+                field.label = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+}
+
 fn printed_blanks(
     geom_spans: &[Label],
     label_spans: &[Label],
@@ -192,7 +328,10 @@ fn printed_blanks(
     let mut fields = Vec::new();
     for (idx, label) in geom_spans.iter().enumerate() {
         let chars: Vec<char> = label.text.chars().collect();
+        let total_weight: f32 = chars.iter().copied().map(char_weight).sum();
         let mut index = 0;
+        let mut prev_blank_end = 0usize;
+        let mut is_first_blank = true;
         while index < chars.len() {
             let marker = chars[index];
             if !matches!(marker, '_' | '-' | '.' | '·' | '…') {
@@ -208,8 +347,8 @@ fn printed_blanks(
                     index += 1;
                     end = index;
                 } else if chars[index].is_whitespace() {
-                    // Bridge whitespace inside spaced dotted/dashed leader runs
-                    // (common in Preeti PDFs like `. . . . .` or `........ ........`).
+                    // Bridge whitespace inside spaced dotted/dashed/underscore leader runs
+                    // (common in Preeti PDFs like `. . . . .`, `_ _ _`, or `........ ........`).
                     let mut look = index;
                     while look < chars.len() && chars[look].is_whitespace() {
                         look += 1;
@@ -230,26 +369,12 @@ fn printed_blanks(
             if marker_count < minimum || chars.is_empty() {
                 continue;
             }
-            let prefix: String = chars[..start].iter().collect();
-            // Weight Devanagari/Preeti label glyphs heavier than narrow dots/spaces so the
-            // blank box starts at the actual dot leader instead of overlapping the label tail.
-            let char_weight = |c: char| -> f32 {
-                if matches!(
-                    c,
-                    '\u{0901}' | '\u{0902}' | '\u{093C}' | '\u{0941}'..='\u{0948}' | '\u{094D}' | '\u{200C}' | '\u{200D}'
-                ) {
-                    0.0
-                } else if c.is_whitespace() || matches!(c, '.' | ',' | ':' | ';' | '!' | '\'' | '"' | '`' | '‘' | '’') {
-                    0.35
-                } else if matches!(c, '=' | '-' | '_' | '–' | '—') {
-                    0.50
-                } else if c.is_ascii() {
-                    0.72
-                } else {
-                    1.0
-                }
-            };
-            let total_weight: f32 = chars.iter().copied().map(char_weight).sum();
+            let raw_segment: String = chars[prev_blank_end..start].iter().collect();
+            let after_in_span: String = chars[end..].iter().collect();
+            let was_first_blank = is_first_blank;
+            prev_blank_end = end;
+            is_first_blank = false;
+
             let start_weight: f32 = chars[..start].iter().copied().map(char_weight).sum();
             let end_weight: f32 = chars[..end].iter().copied().map(char_weight).sum();
             let width = if total_weight > 0.0 {
@@ -271,21 +396,59 @@ fn printed_blanks(
                 width,
                 height: (label.rect.height + 3.0).clamp(18.0, 32.0),
             };
-            let clean_prefix = label_spans
-                .get(idx)
-                .map(|s| {
-                    s.text
-                        .split(['_', '.', '·', '…'])
-                        .next()
-                        .unwrap_or("")
-                })
-                .unwrap_or(&prefix);
-            let name = if meaningful_label(clean_prefix) {
-                clean_label(clean_prefix)
-            } else if meaningful_label(&prefix) {
-                clean_label(&prefix)
+            let stripped_segment = strip_leading_unit_word(&raw_segment);
+            let clean_prefix = if was_first_blank {
+                label_spans
+                    .get(idx)
+                    .map(|s| {
+                        s.text
+                            .split(['_', '.', '·', '…'])
+                            .next()
+                            .unwrap_or("")
+                    })
+                    .unwrap_or(stripped_segment)
             } else {
-                nearby_label(rect, labels).unwrap_or_default()
+                stripped_segment
+            };
+            let leading = if !is_trailing_unit_label(clean_prefix) && meaningful_label(clean_prefix)
+            {
+                Some(clean_label(clean_prefix))
+            } else if !is_trailing_unit_label(stripped_segment)
+                && meaningful_label(stripped_segment)
+            {
+                Some(clean_label(stripped_segment))
+            } else {
+                None
+            };
+            let unit = trailing_unit_after_blank(&after_in_span, rect, labels);
+            let leading = leading.or_else(|| {
+                if !was_first_blank || unit.is_none() {
+                    return None;
+                }
+                let mid_y = rect.y + rect.height * 0.5;
+                let has_prev_unit = labels.iter().any(|other| {
+                    let o_mid_y = other.rect.y + other.rect.height * 0.5;
+                    (o_mid_y - mid_y).abs() <= 10.0
+                        && other.rect.x + other.rect.width <= rect.x + 2.0
+                        && rect.x - (other.rect.x + other.rect.width) <= 60.0
+                        && is_trailing_unit_label(&other.text)
+                });
+                if has_prev_unit {
+                    return None;
+                }
+                nearby_label(rect, labels)
+            });
+            let name = match (leading, unit) {
+                (Some(lead), Some(u)) => {
+                    if lead.to_lowercase().contains(&u.to_lowercase()) {
+                        lead
+                    } else {
+                        format!("{lead} ({u})")
+                    }
+                }
+                (None, Some(u)) => u,
+                (Some(lead), None) => lead,
+                (None, None) => nearby_label(rect, labels).unwrap_or_default(),
             };
             if !meaningful_label(&name) || manual_only(&name) || label_below_blank(rect, labels) {
                 continue;
@@ -302,8 +465,87 @@ fn printed_blanks(
     fields
 }
 
+/// Detect explicit mid-line `:-`, `:–`, `ः-`, or `ः–` followed by a blank whitespace gap
+/// and another label/unit inside a single PDF text span.
+fn midline_colon_dash_blanks(
+    span: &Label,
+    all_labels: &[Label],
+    page: &PdfFormPage,
+) -> Vec<SuggestedField> {
+    if span.rect.height > 28.0 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = span.text.chars().collect();
+    let total_weight: f32 = chars.iter().copied().map(char_weight).sum();
+    if total_weight <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < chars.len() {
+        let is_colon_dash = matches!(chars[i], ':' | 'ः') && matches!(chars[i + 1], '-' | '–');
+        if !is_colon_dash {
+            i += 1;
+            continue;
+        }
+        let colon_pos = i;
+        let gap_start = i + 2;
+        let mut gap_end = gap_start;
+        let mut has_tab = false;
+        while gap_end < chars.len() && chars[gap_end].is_whitespace() {
+            if chars[gap_end] == '\t' {
+                has_tab = true;
+            }
+            gap_end += 1;
+        }
+        let ws_count = gap_end - gap_start;
+        // Skip trailing `:-` (handled by `colon_trailing_blanks`), tight inline tokens,
+        // and leader runs like `:- ......` (handled by `printed_blanks`).
+        let is_leader_next = gap_end < chars.len()
+            && matches!(chars[gap_end], '.' | '_' | '·' | '…' | '-' | '–' | '—');
+        if gap_end >= chars.len() || (!has_tab && ws_count < 2) || is_leader_next {
+            i = gap_start;
+            continue;
+        }
+        let raw_label: String = chars[seg_start..colon_pos].iter().collect();
+        let trimmed_label = raw_label
+            .rsplit("...")
+            .next()
+            .and_then(|s| s.rsplit(". . .").next())
+            .and_then(|s| s.rsplit("___").next())
+            .unwrap_or(&raw_label);
+        let name = clean_label(strip_leading_unit_word(trimmed_label));
+        seg_start = gap_end;
+        i = gap_end;
+        if !meaningful_label(&name) || manual_only(&name) || name.contains(['।', '॥']) {
+            continue;
+        }
+        let x_start_w: f32 = chars[..gap_start].iter().copied().map(char_weight).sum();
+        let x_end_w: f32 = chars[..gap_end].iter().copied().map(char_weight).sum();
+        let x = span.rect.x + span.rect.width * x_start_w / total_weight + 2.0;
+        let x_end = span.rect.x + span.rect.width * x_end_w / total_weight - 4.0;
+        let width = x_end - x;
+        if width < 30.0 {
+            continue;
+        }
+        let rect = FillRect {
+            x,
+            y: (span.rect.y - 2.0).max(0.0),
+            width,
+            height: (span.rect.height + 2.0).clamp(16.0, 22.0),
+        };
+        if label_below_blank(rect, all_labels) {
+            continue;
+        }
+        out.push(suggestion(page, rect, name, FieldSource::RuledLine, 0.65));
+    }
+    out
+}
+
 /// Detect form labels ending in `:`, `:-`, `:–`, or `ः` (including when the trailing
-/// `–`/`-` sits in the immediately adjacent span) that have clear empty space to the right.
+/// `–`/`-` sits in the immediately adjacent span) that have clear empty space to the right,
+/// as well as explicit mid-line `:-` / `:–` / `ः-` / `ः–` blank gaps inside a single span.
 fn colon_trailing_blanks(
     spans: &[Label],
     all_labels: &[Label],
@@ -312,15 +554,17 @@ fn colon_trailing_blanks(
     let mut out = Vec::new();
     let right_margin = (page.width_pt - 40.0).max(200.0);
     for span in spans {
+        out.extend(midline_colon_dash_blanks(span, all_labels, page));
         let text = span.text.trim();
-        // If a grouped line contains a dotted/underscore leader earlier on the line
-        // (e.g. "बाबुको नामः–........ ना.प्र.प. जारी मिति :–"), inspect only the trailing
-        // label segment after the last leader run.
+        // If a grouped line contains a dotted/underscore leader or an earlier `:-` blank gap
+        // (e.g. "बाबुको नामः–........ ना.प्र.प. जारी मिति :–" or "नाम :-     थर :-"),
+        // inspect only the trailing label segment after the last leader/gap.
         let trailing_text = text
             .rsplit("...")
             .next()
             .and_then(|s| s.rsplit(". . .").next())
             .and_then(|s| s.rsplit("___").next())
+            .and_then(|s| s.rsplit("  ").next())
             .unwrap_or(text)
             .trim();
         let has_inline_dash = trailing_text.ends_with(":-")
@@ -1267,6 +1511,25 @@ fn nearby_label(rect: FillRect, labels: &[Label]) -> Option<String> {
             if !meaningful_label(&label.text) {
                 return None;
             }
+            // Do not shift a bare trailing unit word (e.g. `साल`, `महिना`, `गते`) that
+            // belongs to a preceding blank onto the next blank to its right.
+            if is_trailing_unit_label(&label.text) {
+                let l_mid_y = label.rect.y + label.rect.height * 0.5;
+                let follows_blank = labels.iter().any(|other| {
+                    let o_mid_y = other.rect.y + other.rect.height * 0.5;
+                    let is_leader = other
+                        .text
+                        .chars()
+                        .any(|c| matches!(c, '_' | '.' | '·' | '…'));
+                    is_leader
+                        && (o_mid_y - l_mid_y).abs() <= 10.0
+                        && other.rect.x + other.rect.width <= label.rect.x + 6.0
+                        && label.rect.x - (other.rect.x + other.rect.width) <= 28.0
+                });
+                if follows_blank {
+                    return None;
+                }
+            }
             let right = label.rect.x + label.rect.width;
             let bottom = label.rect.y + label.rect.height;
             let row_distance = ((label.rect.y + label.rect.height * 0.5) - (rect.y + 10.0)).abs();
@@ -1895,5 +2158,177 @@ mod tests {
             "expected trailing label 'ना.प्र.नं', got {:?}",
             trailing[0].label
         );
+    }
+
+    #[test]
+    fn detects_midline_colon_dash_blanks_without_false_positives_on_prose() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let span = |x: f32, y: f32, w: f32, h: f32, text: &str| Label {
+            rect: FillRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            text: text.to_owned(),
+        };
+        let spans = vec![
+            // Two mid-line blanks plus a trailing blank in one span
+            span(
+                40.0,
+                120.0,
+                460.0,
+                14.0,
+                "नाम :-                थर :-                उमेर :-",
+            ),
+            // Prose with danda and tight inline :- must not produce false blanks
+            span(
+                40.0,
+                160.0,
+                460.0,
+                14.0,
+                "यो नियम:-१ अनुसार लागू हुनेछ।",
+            ),
+            // Leader after :- is handled by printed_blanks, not midline_colon_dash_blanks
+            span(
+                40.0,
+                200.0,
+                360.0,
+                14.0,
+                "जिल्ला :- ........ ठेगानाः–",
+            ),
+        ];
+        let found = colon_trailing_blanks(&spans, &spans, &page);
+        let labels: Vec<&str> = found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, vec!["नाम", "थर", "उमेर", "ठेगाना"], "{found:#?}");
+        assert!(found[0].rect.x < found[1].rect.x);
+        assert!(found[1].rect.x < found[2].rect.x);
+    }
+
+    #[test]
+    fn avoids_shifting_nepali_trailing_unit_labels_across_blanks() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let span = |x: f32, y: f32, w: f32, h: f32, text: &str| Label {
+            rect: FillRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            text: text.to_owned(),
+        };
+
+        // Single-span date pattern
+        let single = vec![span(
+            40.0,
+            100.0,
+            460.0,
+            14.0,
+            "जन्म मिति: .......... साल .......... महिना .......... गते",
+        )];
+        let single_found = printed_blanks(&single, &single, &single, &page);
+        let single_labels: Vec<&str> = single_found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            single_labels,
+            vec!["जन्म मिति (साल)", "महिना", "गते"],
+            "{single_found:#?}"
+        );
+
+        // Separate-span date pattern
+        let separate = vec![
+            span(40.0, 140.0, 60.0, 14.0, "जन्म मिति:"),
+            span(108.0, 140.0, 65.0, 14.0, ".........."),
+            span(180.0, 140.0, 26.0, 14.0, "साल"),
+            span(212.0, 140.0, 65.0, 14.0, ".........."),
+            span(282.0, 140.0, 36.0, 14.0, "महिना"),
+            span(324.0, 140.0, 65.0, 14.0, ".........."),
+            span(395.0, 140.0, 26.0, 14.0, "गते"),
+        ];
+        let sep_found = printed_blanks(&separate, &separate, &separate, &page);
+        let sep_labels: Vec<&str> = sep_found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            sep_labels,
+            vec!["जन्म मिति (साल)", "महिना", "गते"],
+            "{sep_found:#?}"
+        );
+
+        // Latin trailing units (District / Province)
+        let latin = vec![span(
+            40.0,
+            180.0,
+            400.0,
+            14.0,
+            "............ District ............ Province",
+        )];
+        let latin_found = printed_blanks(&latin, &latin, &latin, &page);
+        let latin_labels: Vec<&str> = latin_found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(latin_labels, vec!["District", "Province"], "{latin_found:#?}");
+    }
+
+    #[test]
+    fn disambiguates_duplicate_labels_on_the_same_page() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let rect = |y: f32| FillRect {
+            x: 100.0,
+            y,
+            width: 120.0,
+            height: 18.0,
+        };
+        let mut fields = vec![
+            suggestion(&page, rect(100.0), "थर".into(), FieldSource::PrintedBlank, 0.72),
+            suggestion(&page, rect(130.0), "मिति".into(), FieldSource::PrintedBlank, 0.72),
+            suggestion(&page, rect(160.0), "थर".into(), FieldSource::PrintedBlank, 0.72),
+            suggestion(&page, rect(190.0), "थर (2)".into(), FieldSource::PrintedBlank, 0.72),
+            suggestion(&page, rect(220.0), "थर".into(), FieldSource::PrintedBlank, 0.72),
+            suggestion(&page, rect(250.0), "नाम".into(), FieldSource::PrintedBlank, 0.72),
+        ];
+        disambiguate_duplicate_labels(&mut fields);
+        let labels: Vec<&str> = fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["थर", "मिति", "थर (3)", "थर (2)", "थर (4)", "नाम"],
+            "{fields:#?}"
+        );
+    }
+
+    #[test]
+    fn recognizes_pure_and_spaced_underscore_runs_as_blanks() {
+        let page = PdfFormPage {
+            page_number: 1,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let span = |x: f32, y: f32, w: f32, h: f32, text: &str| Label {
+            rect: FillRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            text: text.to_owned(),
+        };
+        let spans = vec![
+            span(40.0, 100.0, 60.0, 14.0, "Name:"),
+            span(110.0, 100.0, 80.0, 14.0, "_ _ _ _ _"),
+            span(40.0, 140.0, 320.0, 14.0, "First: _______   Last: _ _ _ _"),
+        ];
+        let found = printed_blanks(&spans, &spans, &spans, &page);
+        let labels: Vec<&str> = found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, vec!["Name", "First", "Last"], "{found:#?}");
+        assert!(found[0].rect.width >= 30.0);
+        assert!(found[1].rect.width >= 30.0);
+        assert!(found[2].rect.width >= 30.0);
     }
 }
