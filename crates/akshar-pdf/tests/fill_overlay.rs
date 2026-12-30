@@ -1103,3 +1103,26 @@ fn kannada_form_fill_renders_ink_without_missing_glyph() {
         pixmap.height(),
     );
 }
+
+#[test]
+fn missing_glyph_error_names_unsupported_character_and_codepoint() {
+    let source = fixture(0, false, 1);
+    let err = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![FillField {
+                text: "Option ☐".into(),
+                ..answer()
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "MISSING_GLYPH");
+    let msg = err.to_string();
+    assert!(
+        msg.contains('☐') && msg.contains("U+2610"),
+        "expected MISSING_GLYPH error to name '☐' and U+2610, got: {msg}"
+    );
+}

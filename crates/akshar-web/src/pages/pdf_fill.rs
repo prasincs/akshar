@@ -454,7 +454,12 @@ pub fn PdfFillPage() -> impl IntoView {
     let selected = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(1usize);
     let default_font_size = RwSignal::new(10.0f32);
-    let toolbar_open = RwSignal::new(true);
+    let toolbar_open = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .is_none_or(|width| width > 900.0),
+    );
     let save_enabled = RwSignal::new(
         query.get_untracked().get("save").as_deref() == Some("1")
             || query.get_untracked().get("saved").is_some(),
@@ -622,10 +627,13 @@ pub fn PdfFillPage() -> impl IntoView {
                                 .collect(),
                         );
                     }
+                    let has_fields = fields.with_untracked(|all| !all.is_empty());
                     notice.set(Some(if applied_schema {
                         "Applied shared form schema (SHA-256 verified).".into()
-                    } else {
+                    } else if has_fields {
                         "Review the suggested fields, or use Add text to place your own.".into()
+                    } else {
+                        "No fields were detected automatically. Use Add text to place fields manually.".into()
                     }));
                 }
                 Err(message) => error.set(Some(message)),
@@ -1443,6 +1451,76 @@ pub fn PdfFillPage() -> impl IntoView {
             }
             let mut updated = Vec::new();
             let mut missing = Vec::new();
+            let mut validation_error: Option<String> = None;
+            for item in items {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                    validation_error =
+                        Some("Every item in 'fields' must have a string 'id'.".to_string());
+                    break;
+                };
+                if let Some(v) = item.get("text")
+                    && !v.is_string()
+                {
+                    validation_error =
+                        Some(format!("Field '{id}': 'text' must be a string."));
+                    break;
+                }
+                if let Some(v) = item.get("font_size_pt")
+                    && v.as_f64().is_none_or(|n| !n.is_finite())
+                {
+                    validation_error = Some(format!(
+                        "Field '{id}': 'font_size_pt' must be a finite number."
+                    ));
+                    break;
+                }
+                if let Some(v) = item.get("color") {
+                    let ok = v.as_str().is_some_and(|raw| {
+                        let c = raw.trim();
+                        c.len() == 7
+                            && c.starts_with('#')
+                            && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    if !ok {
+                        validation_error = Some(format!(
+                            "Field '{id}': 'color' must be a #RRGGBB hex string."
+                        ));
+                        break;
+                    }
+                }
+                if let Some(v) = item.get("align")
+                    && v.as_str()
+                        .and_then(FillTextAlign::from_label)
+                        .is_none()
+                {
+                    validation_error = Some(format!(
+                        "Field '{id}': 'align' must be one of 'left', 'center', or 'right'."
+                    ));
+                    break;
+                }
+                if let Some(v) = item.get("rect") {
+                    let Some(rect_obj) = v.as_object() else {
+                        validation_error =
+                            Some(format!("Field '{id}': 'rect' must be an object."));
+                        break;
+                    };
+                    for key in ["x", "y", "width", "height"] {
+                        if let Some(coord) = rect_obj.get(key)
+                            && coord.as_f64().is_none_or(|n| !n.is_finite())
+                        {
+                            validation_error = Some(format!(
+                                "Field '{id}': 'rect.{key}' must be a finite number."
+                            ));
+                            break;
+                        }
+                    }
+                    if validation_error.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = validation_error {
+                return Err(err);
+            }
             fields.update(|all| {
                 for item in items {
                     let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
@@ -1461,13 +1539,7 @@ pub fn PdfFillPage() -> impl IntoView {
                         field.answer.font_size_pt = (sz as f32).clamp(4.0, 144.0);
                     }
                     if let Some(color) = item.get("color").and_then(|v| v.as_str()) {
-                        let c = color.trim();
-                        if c.len() == 7
-                            && c.starts_with('#')
-                            && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            field.answer.color = c.to_ascii_uppercase();
-                        }
+                        field.answer.color = color.trim().to_ascii_uppercase();
                     }
                     if let Some(align_str) = item.get("align").and_then(|v| v.as_str())
                         && let Some(align) = FillTextAlign::from_label(align_str)
@@ -1529,7 +1601,9 @@ pub fn PdfFillPage() -> impl IntoView {
                 "label": { "type": "string" },
                 "text": { "type": "string" },
                 "font_size_pt": { "type": "number", "minimum": 4, "maximum": 144 },
-                "color": { "type": "string" }
+                "color": { "type": "string" },
+                "align": { "type": "string", "enum": ["left", "center", "right"] },
+                "field_type": { "type": "string", "enum": ["text", "textarea", "date", "checkbox", "signature", "thumbprint", "photo"] }
             }
         }),
         move |args| {
@@ -1604,6 +1678,29 @@ pub fn PdfFillPage() -> impl IntoView {
                 })
                 .map(|c| c.to_ascii_uppercase())
                 .unwrap_or_else(|| "#0033CC".into());
+            let align = match args.get("align") {
+                None => FillTextAlign::default(),
+                Some(v) => v
+                    .as_str()
+                    .and_then(FillTextAlign::from_label)
+                    .ok_or_else(|| {
+                        "Invalid 'align' (expected 'left', 'center', or 'right').".to_string()
+                    })?,
+            };
+            let field_type = match args.get("field_type") {
+                None => FormFieldType::Text,
+                Some(v) => {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| "Invalid 'field_type' (expected a string).".to_string())?;
+                    serde_json::from_value::<FormFieldType>(Value::String(
+                        raw.trim().to_ascii_lowercase(),
+                    ))
+                    .map_err(|_| {
+                        format!("Invalid 'field_type': '{raw}' (expected text, textarea, date, checkbox, signature, thumbprint, or photo).")
+                    })?
+                }
+            };
 
             fields.update(|all| {
                 all.push(EditorField {
@@ -1614,11 +1711,11 @@ pub fn PdfFillPage() -> impl IntoView {
                         text: text.clone(),
                         font_size_pt,
                         color: color.clone(),
-                        align: Default::default(),
+                        align,
                     },
                     label: label.clone(),
                     suggested: false,
-                    field_type: FormFieldType::Text,
+                    field_type,
                     max_length: None,
                     required: false,
                     image_data: None,
@@ -1638,6 +1735,8 @@ pub fn PdfFillPage() -> impl IntoView {
                     "text": text,
                     "font_size_pt": font_size_pt,
                     "color": color,
+                    "align": align.as_str(),
+                    "field_type": field_type,
                     "rect": {
                         "x": clamped.x,
                         "y": clamped.y,
@@ -1703,7 +1802,7 @@ pub fn PdfFillPage() -> impl IntoView {
 
     let mcp_import_schema_owner = webmcp::register_sync_tool_owned(
         "akshar_fill_import_schema",
-        "Import a FormSchema JSON definition into the loaded PDF. Rejects SHA-256 mismatches unless force=true.",
+        "Replace all fields in the loaded PDF with a FormSchema JSON definition (discards existing typed answers). Rejects SHA-256 mismatches unless force=true.",
         json!({
             "type": "object",
             "required": ["schema"],
@@ -1731,12 +1830,18 @@ pub fn PdfFillPage() -> impl IntoView {
             if !force && !schema.matches_pdf_sha256(&sha) {
                 return Err("Schema pdf_sha256 does not match the loaded PDF.".into());
             }
+            let replaced = fields.with_untracked(|all| all.len());
             let page_snapshot = pages.get_untracked();
             let applied = schema_to_editor_fields(schema, &page_snapshot);
             let count = applied.len();
             next_id.set_value(next_manual_id_after(&applied));
             fields.set(applied);
-            Ok(json!({ "ok": true, "applied_fields": count, "pdf_sha256": sha }))
+            Ok(json!({
+                "ok": true,
+                "applied_fields": count,
+                "replaced_fields": replaced,
+                "pdf_sha256": sha,
+            }))
         },
     );
 
