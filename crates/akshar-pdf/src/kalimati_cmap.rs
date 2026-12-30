@@ -126,7 +126,9 @@ impl Type0CmapRepair {
     /// When `>= 2` Devanagari `direct_cmap` entries (or `>= 3` ASCII digits on a non-Devanagari
     /// Type0 font) directly contradict `/ToUnicode`, prefer the embedded TTF table first.
     pub fn detect_poisoned_to_unicode(&mut self, to_unicode_map: &HashMap<u16, String>) {
-        if to_unicode_map.is_empty() || self.direct_cmap.is_empty() {
+        if to_unicode_map.is_empty()
+            || (self.direct_cmap.is_empty() && self.gid_to_unicode.is_empty())
+        {
             return;
         }
         let mut dev_contradictions = 0usize;
@@ -139,24 +141,29 @@ impl Type0CmapRepair {
             let Some(gid) = self.cid_to_gid.map(cid) else {
                 continue;
             };
-            let Some(&ttf_ch) = self.direct_cmap.get(&gid) else {
-                continue;
-            };
-
-            if is_devanagari(ttf_ch) {
-                let mut iter = mapped
-                    .chars()
-                    .filter(|&c| !matches!(c, '\u{200C}' | '\u{200D}'));
-                let agrees = matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
-                if !agrees {
-                    dev_contradictions += 1;
+            if let Some(&ttf_ch) = self.direct_cmap.get(&gid) {
+                if is_devanagari(ttf_ch) {
+                    let mut iter = mapped
+                        .chars()
+                        .filter(|&c| !matches!(c, '\u{200C}' | '\u{200D}'));
+                    let agrees =
+                        matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
+                    if !agrees {
+                        dev_contradictions += 1;
+                    }
+                } else if !self.is_devanagari_font && ttf_ch.is_ascii_digit() {
+                    let mut iter = mapped.chars();
+                    let agrees =
+                        matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
+                    if !agrees {
+                        ascii_digit_contradictions += 1;
+                    }
                 }
-            } else if !self.is_devanagari_font && ttf_ch.is_ascii_digit() {
-                let mut iter = mapped.chars();
-                let agrees = matches!((iter.next(), iter.next()), (Some(c), None) if c == ttf_ch);
-                if !agrees {
-                    ascii_digit_contradictions += 1;
-                }
+            } else if self.is_devanagari_font
+                && let Some(recovered) = self.gid_to_unicode.get(&gid)
+                && is_unambiguous_gsub_contradiction(recovered, mapped)
+            {
+                dev_contradictions += 1;
             }
         }
 
@@ -376,27 +383,85 @@ fn is_healthy_to_unicode_value(val: &str) -> bool {
 /// matra-combined visual repha ligatures (`"र्"`, `"ेर्"`, `"र्े"`, etc.) with `REPH_MARK`
 /// so logical reordering places `र्` before the host consonant cluster without affecting
 /// multi-CID logical sequences like `हेर्नु` or `कार्की`.
+/// Returns `true` when a GSUB/post-recovered glyph unambiguously contradicts a
+/// `/ToUnicode` CMap entry (e.g., `iMatra.wide` mapped to `"न"` or `"र"`,
+/// `reph` / `eMatra_reph` mapped to `"ा"`, or half-consonant `न्` / conjunct `न्म`
+/// mapped to `"ध"` / `"धम"`).
+fn is_unambiguous_gsub_contradiction(recovered: &str, to_unicode: &str) -> bool {
+    if recovered.is_empty() {
+        return false;
+    }
+    let rec_has_dev = contains_devanagari(recovered)
+        || recovered.contains(PRE_I_MARK)
+        || recovered.contains(REPH_MARK);
+    if !rec_has_dev {
+        return false;
+    }
+    if to_unicode.trim().is_empty() {
+        return true;
+    }
+    if recovered.contains(PRE_I_MARK) && !to_unicode.contains('\u{093F}') {
+        return true;
+    }
+    if recovered.contains(REPH_MARK)
+        && (!to_unicode.contains('\u{0930}') || !to_unicode.contains('\u{094D}'))
+    {
+        return true;
+    }
+    if !recovered.contains(PRE_I_MARK) && !recovered.contains(REPH_MARK) {
+        let mut rec_cons = recovered.chars().filter(|&c| is_devanagari_consonant(c));
+        let mut map_cons = to_unicode.chars().filter(|&c| is_devanagari_consonant(c));
+        let first_rec = rec_cons.next();
+        if first_rec.is_some() {
+            let mut r = first_rec;
+            let mut m = map_cons.next();
+            while r.is_some() || m.is_some() {
+                if r != m {
+                    return true;
+                }
+                r = rec_cons.next();
+                m = map_cons.next();
+            }
+        }
+    }
+    false
+}
+
 fn push_normalized_cmap_glyph(out: &mut String, val: &str) {
     // Single CID mapping directly to repha ("र्")
     if val == "\u{0930}\u{094D}" {
         out.push(REPH_MARK);
         return;
     }
-    // Single CID mapping to `<matra/bindu>+र्` (e.g. Kalimati `eMatra_reph` -> "ेर्")
+    // Single CID mapping to `<matra/bindu>+र्` (e.g. Kalimati `eMatra_reph` -> "ेर्",
+    // or `iMatra_reph` -> "िर्")
     if let Some(prefix) = val.strip_suffix("\u{0930}\u{094D}")
         && !prefix.is_empty()
         && prefix.chars().all(is_devanagari_post_sign)
     {
-        out.push_str(prefix);
+        for ch in prefix.chars() {
+            if ch == '\u{093F}' {
+                out.push(PRE_I_MARK);
+            } else {
+                out.push(ch);
+            }
+        }
         out.push(REPH_MARK);
         return;
     }
-    // Single CID mapping to `र्+<matra/bindu>` (e.g. broken CMap `eMatra_reph` -> "र्े")
+    // Single CID mapping to `र्+<matra/bindu>` (e.g. broken CMap `eMatra_reph` -> "र्े",
+    // or `iMatra_reph` -> "र्ि")
     if let Some(suffix) = val.strip_prefix("\u{0930}\u{094D}")
         && !suffix.is_empty()
         && suffix.chars().all(is_devanagari_post_sign)
     {
-        out.push_str(suffix);
+        for ch in suffix.chars() {
+            if ch == '\u{093F}' {
+                out.push(PRE_I_MARK);
+            } else {
+                out.push(ch);
+            }
+        }
         out.push(REPH_MARK);
         return;
     }
@@ -1787,4 +1852,122 @@ fn extract_descendant_fontfile2(doc: &Document, cid_dict: &Dictionary) -> Option
         .decompressed_content()
         .unwrap_or_else(|_| stream.content.clone());
     if bytes.len() >= 64 { Some(bytes) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_repair(
+        direct_cmap: HashMap<u16, char>,
+        gid_to_unicode: HashMap<u16, String>,
+    ) -> Type0CmapRepair {
+        Type0CmapRepair {
+            is_devanagari_font: true,
+            has_to_unicode: true,
+            prefer_ttf_over_to_unicode: false,
+            ascii_digits_are_devanagari: false,
+            cid_to_gid: CidToGidMap::Identity,
+            direct_cmap,
+            gid_to_unicode,
+        }
+    }
+
+    #[test]
+    fn detect_poisoned_catches_gsub_only_contradictions() {
+        // Simulate a Kalimati subset where direct `cmap` glyphs are healthy,
+        // while GSUB/post glyphs (`reph`, `na.half`, `iMatra.wide`, `na_virama_ma`)
+        // are poisoned in `/ToUnicode` (producing "धमा", "जधम नमनत", "नागररक").
+        let gid_to_unicode = HashMap::from([
+            (10, "ध".to_string()),
+            (11, "म".to_string()),
+            (12, "ज".to_string()),
+            (13, "त".to_string()),
+            (14, "न".to_string()),
+            (15, "ा".to_string()),
+            (16, "ग".to_string()),
+            (17, "र".to_string()),
+            (18, "क".to_string()),
+            (20, REPH_MARK.to_string()),       // GSUB reph
+            (21, "न्".to_string()),             // GSUB na.half
+            (22, PRE_I_MARK.to_string()),      // GSUB iMatra.wide
+            (23, "न्म".to_string()),            // GSUB na_virama_ma
+        ]);
+        let poisoned_to_unicode = HashMap::from([
+            (10, "ध".to_string()),
+            (11, "म".to_string()),
+            (12, "ज".to_string()),
+            (13, "त".to_string()),
+            (14, "न".to_string()),
+            (15, "ा".to_string()),
+            (16, "ग".to_string()),
+            (17, "र".to_string()),
+            (18, "क".to_string()),
+            (20, "ा".to_string()), // reph poisoned as aa-matra -> "धमा"
+            (21, "ध".to_string()), // na.half poisoned as dha -> "जधम"
+            (22, "न".to_string()), // iMatra poisoned as na -> "नमनत"
+        ]);
+
+        let mut repair = synthetic_repair(HashMap::new(), gid_to_unicode);
+        repair.detect_poisoned_to_unicode(&poisoned_to_unicode);
+        assert!(
+            repair.prefer_ttf_over_to_unicode,
+            "poisoned GSUB-only /ToUnicode entries must trigger TTF recovery"
+        );
+
+        // Decode `[ध, म, reph]` -> "धर्म"
+        let dharma_bytes = [0, 10, 0, 11, 0, 20];
+        let dharma_run = repair.decode_cid_bytes(&dharma_bytes, &poisoned_to_unicode);
+        assert_eq!(finalize_decoded_cid_text(&dharma_run.text, true), "धर्म");
+
+        // Decode `[ज, na_virama_ma, ' ', iMatra, म, iMatra, त]` -> "जन्म मिति"
+        let janma_bytes = [0, 12, 0, 23, 0, 22, 0, 11, 0, 22, 0, 13];
+        let janma_run = repair.decode_cid_bytes(&janma_bytes, &poisoned_to_unicode);
+        assert_eq!(finalize_decoded_cid_text(&janma_run.text, true), "जन्ममिति");
+
+        // Decode `[न, ा, ग, iMatra, र, क]` -> "नागरिक"
+        let nagarik_bytes = [0, 14, 0, 15, 0, 16, 0, 22, 0, 17, 0, 18];
+        let nagarik_run = repair.decode_cid_bytes(&nagarik_bytes, &poisoned_to_unicode);
+        assert_eq!(finalize_decoded_cid_text(&nagarik_run.text, true), "नागरिक");
+    }
+
+    #[test]
+    fn detect_poisoned_ignores_healthy_gsub_variants() {
+        let gid_to_unicode = HashMap::from([
+            (20, REPH_MARK.to_string()),
+            (21, "न्".to_string()),
+            (22, PRE_I_MARK.to_string()),
+            (23, "क्त".to_string()),
+            (24, "\u{094D}\u{0930}".to_string()), // rakar
+            (25, String::new()),                  // NullMark
+        ]);
+        let healthy_to_unicode = HashMap::from([
+            (20, "र्".to_string()),
+            (21, "न्\u{200D}".to_string()),
+            (22, "ि".to_string()),
+            (23, "क्\u{200D}त".to_string()),
+            (24, "्र".to_string()),
+            (25, " ".to_string()),
+        ]);
+
+        let mut repair = synthetic_repair(HashMap::new(), gid_to_unicode);
+        repair.detect_poisoned_to_unicode(&healthy_to_unicode);
+        assert!(
+            !repair.prefer_ttf_over_to_unicode,
+            "healthy GSUB /ToUnicode variants must not trigger poisoned-CMap override"
+        );
+    }
+
+    #[test]
+    fn push_normalized_cmap_glyph_preserves_pre_i_with_reph() {
+        let mut out = String::new();
+        push_normalized_cmap_glyph(&mut out, "िर्");
+        out.push('म');
+        assert_eq!(finalize_decoded_cid_text(&out, true), "र्मि");
+
+        let mut out_rev = String::new();
+        push_normalized_cmap_glyph(&mut out_rev, "र्ि");
+        out_rev.push('म');
+        assert_eq!(finalize_decoded_cid_text(&out_rev, true), "र्मि");
+    }
 }
