@@ -112,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 font_size_pt: 16.0,
                 color: "#111827".into(),
                 align: FillTextAlign::Left,
+                comb_cells: None,
             },
             FillField {
                 id: "applicant_name".into(),
@@ -126,6 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 font_size_pt: 13.0,
                 color: "#1D4ED8".into(),
                 align: FillTextAlign::Left,
+                comb_cells: None,
             },
         ],
         ..Default::default()

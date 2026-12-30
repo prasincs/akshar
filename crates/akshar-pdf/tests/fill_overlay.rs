@@ -92,6 +92,7 @@ fn answer() -> FillField {
         font_size_pt: 12.,
         color: "#0033CC".into(),
         align: FillTextAlign::Left,
+        comb_cells: None,
     }
 }
 
@@ -1024,6 +1025,7 @@ fn kannada_form_fill_renders_ink_without_missing_glyph() {
         font_size_pt: 14.,
         color: "#111111".into(),
         align: FillTextAlign::Left,
+        comb_cells: None,
     };
 
     // Without Kannada font bytes, fill_pdf must return MISSING_GLYPH mentioning Kannada.
@@ -1102,6 +1104,151 @@ fn kannada_form_fill_renders_ink_without_missing_glyph() {
         pixmap.width(),
         pixmap.height(),
     );
+}
+
+#[test]
+fn comb_box_renders_distinct_ink_in_each_cell() {
+    let source = fixture(0, false, 1);
+    let rect = FillRect {
+        x: 80.0,
+        y: 120.0,
+        width: 120.0,
+        height: 22.0,
+    };
+    let field = FillField {
+        id: "kyc_year_month".into(),
+        page_number: 1,
+        rect,
+        text: "208201".into(),
+        font_size_pt: 12.0,
+        color: "#0033CC".into(),
+        align: FillTextAlign::Left,
+        comb_cells: Some(6),
+    };
+    let filled = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![field],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .expect("comb-box fill should succeed");
+    assert_eq!(filled.report.filled_fields.len(), 1);
+    assert_only_answer_pixels_changed(&source, &filled.pdf_bytes, rect);
+
+    let before = image::load_from_memory(&render_page_png(&source, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let after = image::load_from_memory(&render_page_png(&filled.pdf_bytes, 1, 72.).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let cell_w = rect.width / 6.0;
+    for cell_idx in 0..6 {
+        let x0 = (rect.x + cell_idx as f32 * cell_w).floor() as u32;
+        let x1 = (rect.x + (cell_idx + 1) as f32 * cell_w).ceil() as u32;
+        let y0 = rect.y.floor() as u32;
+        let y1 = (rect.y + rect.height).ceil() as u32;
+        let mut cell_ink = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if after.get_pixel(x, y) != before.get_pixel(x, y) {
+                    cell_ink += 1;
+                }
+            }
+        }
+        assert!(
+            cell_ink >= 5,
+            "expected distinct ink inside comb cell {cell_idx} (x={x0}..{x1}), got {cell_ink} pixels"
+        );
+    }
+
+    // Verify JSON backwards-compatibility (default comb_cells is None).
+    let parsed: FillField = serde_json::from_str(
+        r##"{"id":"plain","page_number":1,"rect":{"x":10,"y":10,"width":50,"height":20},"text":"abc"}"##,
+    )
+    .unwrap();
+    assert_eq!(parsed.comb_cells, None);
+}
+
+#[test]
+fn comb_box_rejects_overflow_newlines_and_invalid_cell_counts() {
+    let source = fixture(0, false, 1);
+    let base_rect = FillRect {
+        x: 80.0,
+        y: 120.0,
+        width: 120.0,
+        height: 22.0,
+    };
+
+    // 7 characters in 6 cells => FIELD_OVERFLOW.
+    let overflow = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![FillField {
+                id: "kyc_overflow".into(),
+                page_number: 1,
+                rect: base_rect,
+                text: "1234567".into(),
+                font_size_pt: 12.0,
+                color: "#0033CC".into(),
+                align: FillTextAlign::Left,
+                comb_cells: Some(6),
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(overflow.code(), "FIELD_OVERFLOW", "{overflow}");
+
+    // Newline inside comb box => UNSUPPORTED_TEXT.
+    let newline = fill_pdf(
+        &source,
+        &FillRequest {
+            fields: vec![FillField {
+                id: "kyc_newline".into(),
+                page_number: 1,
+                rect: base_rect,
+                text: "12\n34".into(),
+                font_size_pt: 12.0,
+                color: "#0033CC".into(),
+                align: FillTextAlign::Left,
+                comb_cells: Some(6),
+            }],
+            ..Default::default()
+        },
+        &fonts(),
+    )
+    .unwrap_err();
+    assert_eq!(newline.code(), "UNSUPPORTED_TEXT", "{newline}");
+
+    // Invalid comb_cells counts (1 and 200) => INVALID_REQUEST.
+    for invalid_n in [1, 200] {
+        let err = fill_pdf(
+            &source,
+            &FillRequest {
+                fields: vec![FillField {
+                    id: "kyc_bad_count".into(),
+                    page_number: 1,
+                    rect: base_rect,
+                    text: "1".into(),
+                    font_size_pt: 12.0,
+                    color: "#0033CC".into(),
+                    align: FillTextAlign::Left,
+                    comb_cells: Some(invalid_n),
+                }],
+                ..Default::default()
+            },
+            &fonts(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            "INVALID_REQUEST",
+            "comb_cells={invalid_n} should fail with INVALID_REQUEST, got {err}"
+        );
+    }
 }
 
 #[test]
