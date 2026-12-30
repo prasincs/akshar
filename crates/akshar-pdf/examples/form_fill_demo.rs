@@ -96,6 +96,7 @@ fn main() -> Result<()> {
             font_size_pt,
             color: "#0033CC".into(),
             align: Default::default(),
+            comb_cells: None,
         });
     }
     let request = FillRequest {

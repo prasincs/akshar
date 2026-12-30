@@ -204,6 +204,95 @@ pub(crate) fn render_fill_overlay(
             .filter(|f| f.page_number == index + 1 && !f.text.is_empty())
         {
             let size = field.font_size_pt;
+            if let Some(comb_cells) = field.comb_cells {
+                if field.text.contains('\n') || field.text.contains('\r') {
+                    return Err(FillError::field(
+                        field,
+                        "UNSUPPORTED_TEXT",
+                        "comb-box answers cannot contain line breaks",
+                    ));
+                }
+                let chars: Vec<char> = field.text.chars().collect();
+                if chars.len() > comb_cells {
+                    return Err(FillError::field(
+                        field,
+                        "FIELD_OVERFLOW",
+                        format!(
+                            "comb box has {comb_cells} cells, but answer has {} characters",
+                            chars.len()
+                        ),
+                    ));
+                }
+                let cell_w = field.rect.width / comb_cells as f32;
+                let mut prepared_cells = Vec::with_capacity(chars.len());
+                let mut ink_ascent = 0.0_f32;
+                let mut ink_descent = 0.0_f32;
+                let mut buf = [0u8; 4];
+                for (cell_index, ch) in chars.into_iter().enumerate() {
+                    if ch == ' ' {
+                        continue;
+                    }
+                    let ch_str = ch.encode_utf8(&mut buf);
+                    let line = prepare_line(&fonts, field, ch_str)?;
+                    if line.width > cell_w + 0.01 {
+                        return Err(FillError::field(
+                            field,
+                            "FIELD_OVERFLOW",
+                            format!(
+                                "character {} needs {:.1} points of width; comb cell provides {cell_w:.1}",
+                                cell_index + 1,
+                                line.width
+                            ),
+                        ));
+                    }
+                    ink_ascent = ink_ascent.max(line.ascent);
+                    ink_descent = ink_descent.max(line.descent);
+                    prepared_cells.push((cell_index, line));
+                }
+                if !prepared_cells.is_empty() {
+                    let ink_height = ink_ascent + ink_descent;
+                    if ink_height > field.rect.height + 0.01 {
+                        return Err(FillError::field(
+                            field,
+                            "FIELD_OVERFLOW",
+                            format!(
+                                "text needs {ink_height:.1} points of height; the field provides {:.1}",
+                                field.rect.height
+                            ),
+                        ));
+                    }
+                    let baseline_y =
+                        field.rect.y + ink_ascent + (field.rect.height - ink_height).max(0.0) * 0.5;
+                    let [r, g, b] = parse_color(field)?;
+                    surface.set_fill(Some(Fill {
+                        paint: rgb::Color::new(r, g, b).into(),
+                        opacity: NormalizedF32::ONE,
+                        rule: Default::default(),
+                    }));
+                    for (cell_index, line) in prepared_cells {
+                        let cell_x = field.rect.x + cell_index as f32 * cell_w;
+                        let command = DrawCommand {
+                            x: cell_x + line.left_inset + (cell_w - line.width) * 0.5,
+                            y: baseline_y,
+                            size,
+                            italic: false,
+                            underline: false,
+                            width_pt: line.measured.width_pt,
+                            segments: line.measured.segments,
+                        };
+                        draw_styled_line(&mut surface, &command, &fonts);
+                    }
+                }
+                reports.push(FilledFieldReport {
+                    id: field.id.clone(),
+                    page_number: field.page_number,
+                    rect: field.rect,
+                    font_size_pt: size,
+                    color: field.color.to_ascii_uppercase(),
+                    align: field.align,
+                });
+                continue;
+            }
             if let Some(mark) = classify_vector_mark(&field.text) {
                 draw_vector_mark(&mut surface, field, mark)?;
                 reports.push(FilledFieldReport {

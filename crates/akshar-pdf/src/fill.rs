@@ -161,6 +161,10 @@ pub struct FillField {
     pub color: String,
     #[serde(default)]
     pub align: FillTextAlign,
+    /// Optional number of equal-width comb cells (`2..=128`) for fixed-box ID / KYC rows.
+    /// When set, each Unicode scalar character is centered inside its own cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comb_cells: Option<usize>,
 }
 
 fn default_font_size() -> f32 {
@@ -769,6 +773,14 @@ pub fn fill_pdf_with_scripts(
             return Err(FillError::InvalidRequest(
                 "field IDs must be nonempty and unique".to_owned(),
             ));
+        }
+        if let Some(n) = field.comb_cells
+            && !(2..=128).contains(&n)
+        {
+            return Err(FillError::InvalidRequest(format!(
+                "field '{}' comb_cells must be between 2 and 128",
+                field.id
+            )));
         }
         if field.text.is_empty() {
             skipped.push(field.id.clone());
