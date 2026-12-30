@@ -771,11 +771,15 @@ pub fn extract_document_from_bytes(
     })
 }
 
-/// Count `(healthy_non_ws_chars, fffd_chars, devanagari_chars)` across span texts.
+/// Count `(healthy_non_ws_chars, fffd_chars, indic_unicode_chars)` across span texts.
+///
+/// Counts Devanagari (`U+0900..=U+097F`, plus internal `PRE_I_MARK`/`REPH_MARK`) and Kannada
+/// (`U+0C80..=U+0CFF`) so healthy Type0/CID Unicode PDFs stay on the exact `lopdf` path instead
+/// of falling back to `pdf-extract`'s space-splitting `SpanCollectorDev`.
 fn spans_text_quality<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize, usize) {
     let mut healthy = 0usize;
     let mut fffd = 0usize;
-    let mut devanagari = 0usize;
+    let mut indic_unicode = 0usize;
     for t in texts {
         for ch in t.chars() {
             if ch.is_whitespace() {
@@ -785,13 +789,17 @@ fn spans_text_quality<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize
                 fffd += 1;
             } else {
                 healthy += 1;
-                if ('\u{0900}'..='\u{097F}').contains(&ch) || ch == PRE_I_MARK || ch == REPH_MARK {
-                    devanagari += 1;
+                if ('\u{0900}'..='\u{097F}').contains(&ch)
+                    || ('\u{0C80}'..='\u{0CFF}').contains(&ch)
+                    || ch == PRE_I_MARK
+                    || ch == REPH_MARK
+                {
+                    indic_unicode += 1;
                 }
             }
         }
     }
-    (healthy, fffd, devanagari)
+    (healthy, fffd, indic_unicode)
 }
 
 /// Deduplicate overprint faux-bold duplicate draws (`|dx| < 1.5pt` AND `|dy| < 1.5pt` with

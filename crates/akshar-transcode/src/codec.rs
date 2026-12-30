@@ -18,10 +18,12 @@ use std::marker::PhantomData;
 use akshar_types::{ConfidenceReport, LegacyFont};
 
 use crate::{
-    GrammarMode, GrammarReport, check_nepali_grammar, contains_devanagari,
-    convert_bijoy_mixed, convert_bijoy_to_unicode, has_bengali_unicode, lint_unicode_confidence,
-    looks_like_bijoy, looks_like_legacy_preeti, romanized_to_devanagari, scan_bijoy_unmapped,
-    transcode, transcode_mixed, unicode_to_preeti,
+    GrammarMode, GrammarReport, KannadaFont, check_nepali_grammar, contains_devanagari,
+    convert_bijoy_mixed, convert_bijoy_to_unicode, convert_kannada_mixed,
+    convert_kannada_to_unicode, has_bengali_unicode, has_kannada_unicode, lint_unicode_confidence,
+    looks_like_bijoy, looks_like_kannada_legacy, looks_like_legacy_preeti,
+    romanized_to_devanagari, scan_bijoy_unmapped, scan_kannada_unmapped, transcode,
+    transcode_mixed, unicode_to_preeti,
 };
 
 mod sealed {
@@ -34,6 +36,7 @@ pub enum ScriptMode {
     #[default]
     Nepali,
     Bangla,
+    Kannada,
 }
 
 impl ScriptMode {
@@ -41,6 +44,7 @@ impl ScriptMode {
         match self {
             Self::Nepali => "nepali",
             Self::Bangla => "bangla",
+            Self::Kannada => "kannada",
         }
     }
 
@@ -48,6 +52,7 @@ impl ScriptMode {
         match self {
             Self::Nepali => "Nepali (Devanagari / Preeti)",
             Self::Bangla => "Bangla (Bengali / Bijoy)",
+            Self::Kannada => "Kannada (Nudi / Baraha)",
         }
     }
 
@@ -72,6 +77,14 @@ impl ScriptMode {
             || s.eq_ignore_ascii_case("sutonnyomj")
         {
             Some(Self::Bangla)
+        } else if s.eq_ignore_ascii_case("kannada")
+            || s.eq_ignore_ascii_case("kn")
+            || s.eq_ignore_ascii_case("kn-in")
+            || s.eq_ignore_ascii_case("nudi")
+            || s.eq_ignore_ascii_case("baraha")
+            || s.eq_ignore_ascii_case("kuvempu")
+        {
+            Some(Self::Kannada)
         } else {
             None
         }
@@ -99,6 +112,15 @@ pub struct BanglaScript;
 impl sealed::Sealed for BanglaScript {}
 impl ScriptTag for BanglaScript {
     const MODE: ScriptMode = ScriptMode::Bangla;
+}
+
+/// Compile-time marker for Kannada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KannadaScript;
+
+impl sealed::Sealed for KannadaScript {}
+impl ScriptTag for KannadaScript {
+    const MODE: ScriptMode = ScriptMode::Kannada;
 }
 
 /// Zero-cost borrowed wrapper marking text as unconverted legacy encoding bytes
@@ -318,6 +340,7 @@ pub fn should_convert_as(mode: ScriptMode, text: &str, font_hint: Option<bool>) 
     match mode {
         ScriptMode::Nepali => should_convert(&NepaliCodec, text, font_hint),
         ScriptMode::Bangla => should_convert(&BanglaCodec, text, font_hint),
+        ScriptMode::Kannada => should_convert(&KannadaCodec, text, font_hint),
     }
 }
 
@@ -500,6 +523,45 @@ impl ScriptCodec for BanglaCodec {
     }
 }
 
+/// Zero-sized codec instance for Kannada legacy fonts (`Nudi`, `Baraha`, `Kuvempu`, `Unicode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KannadaCodec;
+
+impl ScriptCodec for KannadaCodec {
+    type Script = KannadaScript;
+    type Font = KannadaFont;
+    type IssueReport = BTreeMap<char, usize>;
+
+    #[inline]
+    fn contains_unicode(&self, text: &str) -> bool {
+        has_kannada_unicode(text)
+    }
+
+    #[inline]
+    fn looks_like_legacy(&self, text: &str) -> bool {
+        looks_like_kannada_legacy(text)
+    }
+
+    #[inline]
+    fn convert(
+        &self,
+        text: LegacyText<'_, Self::Script>,
+        font: Self::Font,
+    ) -> UnicodeText<Self::Script> {
+        UnicodeText::from_decoded(convert_kannada_to_unicode(text.as_str(), font))
+    }
+
+    #[inline]
+    fn convert_mixed(&self, text: &str, font: Self::Font) -> UnicodeText<Self::Script> {
+        UnicodeText::from_decoded(convert_kannada_mixed(text, font))
+    }
+
+    #[inline]
+    fn scan_issues(&self, unicode: &UnicodeText<Self::Script>) -> Self::IssueReport {
+        scan_kannada_unmapped(unicode.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +628,13 @@ mod tests {
         assert_eq!(BanglaFont::from_label("very-long-invalid-font-name"), None);
         assert_eq!(ScriptMode::from_label("bn-BD"), Some(ScriptMode::Bangla));
         assert_eq!(ScriptMode::from_label("ne-NP"), Some(ScriptMode::Nepali));
+        assert_eq!(ScriptMode::from_label("kn-IN"), Some(ScriptMode::Kannada));
+        // Kannada codec check
+        let kn_out = KannadaCodec.convert(LegacyText::new("Ph\u{00F0}"), KannadaFont::Nudi);
+        assert_eq!(kn_out.as_str(), "ಕರ್ಮ");
+        assert!(KannadaCodec.scan_issues(&kn_out).is_clean());
+        assert!(UnicodeText::try_from_str(&KannadaCodec, "Ph\u{00F0}").is_err());
+        assert!(UnicodeText::try_from_str(&KannadaCodec, "ಕರ್ಮ").is_ok());
         // try_from_str rejects raw Bijoy bytes
         assert!(UnicodeText::try_from_str(&BanglaCodec, "Avgvi †mvbvi evsjv").is_err());
         assert!(UnicodeText::try_from_str(&BanglaCodec, "আমার বাংলা").is_ok());
@@ -587,6 +656,22 @@ mod tests {
             let font = [BanglaFont::Bijoy, BanglaFont::SutonnyMj, BanglaFont::SutonnyOmj][font_idx];
             assert_basic_laws(&BanglaCodec, font, &s, hint);
             prop_assert_eq!(BanglaCodec.mode(), ScriptMode::Bangla);
+        }
+
+        #[test]
+        fn prop_kannada_codec_laws(
+            s in "\\PC{0,100}",
+            hint in any::<Option<bool>>(),
+            font_idx in 0usize..4
+        ) {
+            let font = [
+                KannadaFont::Nudi,
+                KannadaFont::Baraha,
+                KannadaFont::Kuvempu,
+                KannadaFont::Unicode,
+            ][font_idx];
+            assert_basic_laws(&KannadaCodec, font, &s, hint);
+            prop_assert_eq!(KannadaCodec.mode(), ScriptMode::Kannada);
         }
 
         #[test]

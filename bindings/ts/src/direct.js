@@ -123,10 +123,46 @@ export function scanBijoyUnmapped(text) {
 }
 
 /**
- * Decide whether `text` should be transcoded for the given `script` mode (`"nepali"` | `"bangla"`).
+ * Convert legacy Kannada text (`Nudi`, `Baraha`, `Kuvempu`, or `Unicode` pass-through).
+ * @param {string} text
+ * @param {import("./direct.d.ts").KannadaFont | string} [font]
+ */
+export function convertKannada(text, font) {
+  return wasm.convertKannada(text, font);
+}
+
+/**
+ * Convert mixed legacy Kannada + English / already-Unicode Kannada text.
+ * @param {string} text
+ * @param {import("./direct.d.ts").KannadaFont | string} [font]
+ */
+export function convertKannadaMixed(text, font) {
+  return wasm.convertKannadaMixed(text, font);
+}
+
+/** @param {string} text */
+export function looksLikeKannadaLegacy(text) {
+  return wasm.looksLikeKannadaLegacy(text);
+}
+
+/** @param {string} text */
+export function hasKannadaUnicode(text) {
+  return wasm.hasKannadaUnicode(text);
+}
+
+/**
+ * @param {string} text
+ * @returns {Record<string, number>}
+ */
+export function scanKannadaUnmapped(text) {
+  return JSON.parse(wasm.scanKannadaUnmappedJson(text));
+}
+
+/**
+ * Decide whether `text` should be transcoded for the given `script` mode (`"nepali"` | `"bangla"` | `"kannada"`).
  * When `fontHint` is omitted/null, detection checks script-specific legacy markers.
  * @param {string} text
- * @param {"nepali" | "bangla"} [script="nepali"]
+ * @param {"nepali" | "bangla" | "kannada"} [script="nepali"]
  * @param {boolean | null | undefined} [fontHint]
  * @returns {boolean}
  */

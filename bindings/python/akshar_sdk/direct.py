@@ -115,7 +115,34 @@ def scan_bijoy_unmapped(text: str) -> dict[str, int]:
     return cast(dict[str, int], json.loads(raw))
 
 
-ScriptMode = Literal["nepali", "bangla"]
+KannadaFont = Literal["nudi", "baraha", "kuvempu", "unicode"]
+
+
+def convert_kannada(text: str, font: KannadaFont | str | None = None) -> str:
+    """Convert legacy Kannada (Nudi / Baraha / Kuvempu) text to Unicode Kannada."""
+    return cast(str, _load_native().convert_kannada(text, font))
+
+
+def convert_kannada_mixed(text: str, font: KannadaFont | str | None = None) -> str:
+    """Convert legacy Kannada text while skipping plain English or Unicode Kannada."""
+    return cast(str, _load_native().convert_kannada_mixed(text, font))
+
+
+def looks_like_kannada_legacy(text: str) -> bool:
+    return cast(bool, _load_native().looks_like_kannada_legacy(text))
+
+
+def has_kannada_unicode(text: str) -> bool:
+    return cast(bool, _load_native().has_kannada_unicode(text))
+
+
+def scan_kannada_unmapped(text: str) -> dict[str, int]:
+    """Return counts of suspicious unmapped Kannada legacy bytes remaining after conversion."""
+    raw = cast(str, _load_native().scan_kannada_unmapped_json(text))
+    return cast(dict[str, int], json.loads(raw))
+
+
+ScriptMode = Literal["nepali", "bangla", "kannada"]
 
 
 def should_convert(
@@ -123,9 +150,10 @@ def should_convert(
 ) -> bool:
     """Decide whether `text` should be transcoded for the given `script` mode.
 
-    Supported `script` values include `"nepali"` (default) and `"bangla"` (aliases:
-    `"ne"`, `"preeti"`, `"bn"`, `"bengali"`, `"bijoy"`). When `font_hint` is `None`,
-    heuristic detection checks script-specific legacy byte markers.
+    Supported `script` values include `"nepali"` (default), `"bangla"`, and `"kannada"`
+    (aliases: `"ne"`, `"preeti"`, `"bn"`, `"bengali"`, `"bijoy"`, `"kn"`, `"nudi"`,
+    `"baraha"`, `"kuvempu"`). When `font_hint` is `None`, heuristic detection checks
+    script-specific legacy byte markers.
     """
     return cast(
         bool, _load_native().should_convert(text, script, font_hint)

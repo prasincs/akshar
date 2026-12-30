@@ -120,17 +120,32 @@ fn prepare_line(
     for segment in &measured.segments {
         let face = match segment.segment {
             ShapedSegment::Devanagari { .. } => &fonts.dev_reg_face,
+            ShapedSegment::Kannada { .. } => match fonts.kannada_slot(false) {
+                Some((_, kface)) => kface,
+                None => {
+                    return Err(FillError::field(
+                        field,
+                        "MISSING_GLYPH",
+                        "Kannada fonts are not supplied for PDF export (provide ExtraScriptFonts::kannada_regular to render Kannada text)",
+                    ));
+                }
+            },
             _ => &fonts.lat_reg_face,
         };
         let scale = field.font_size_pt / face.units_per_em() as f32;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(segment.segment.text());
+        buffer.guess_segment_properties();
         let shaped = rustybuzz::shape(face, &[], buffer);
         let mut cursor = segment_x;
         for (glyph, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
             if glyph.glyph_id == 0 {
                 let message = if akshar_transcode::has_bengali_unicode(line) {
                     "Bangla/Bengali glyphs are not yet bundled for PDF export (only Devanagari and Latin fonts are embedded)"
+                } else if akshar_transcode::has_kannada_unicode(line)
+                    && fonts.kannada_slot(false).is_none()
+                {
+                    "Kannada fonts are not supplied for PDF export (provide ExtraScriptFonts::kannada_regular to render Kannada text)"
                 } else {
                     "an answer character is not supported by the bundled fonts"
                 };
@@ -166,9 +181,10 @@ pub(crate) fn render_fill_overlay(
     page_sizes: &[(f32, f32)],
     fields: &[FillField],
     embedded: &EmbeddedFontBytes,
+    extra_scripts: &ExtraScriptFonts,
 ) -> std::result::Result<(Vec<u8>, Vec<FilledFieldReport>), FillError> {
-    let fonts =
-        FontSet::from_embedded(embedded, None).map_err(|e| FillError::Render(e.to_string()))?;
+    let fonts = FontSet::from_embedded(embedded, None, extra_scripts)
+        .map_err(|e| FillError::Render(e.to_string()))?;
     let mut document = Document::new();
     let mut reports = Vec::new();
     for (index, &(width, height)) in page_sizes.iter().enumerate() {
@@ -199,16 +215,18 @@ pub(crate) fn render_fill_overlay(
                 .map(|line| prepare_line(&fonts, field, line))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut uses_dev = false;
+            let mut uses_kn = false;
             let mut uses_lat = false;
             for line in &lines {
                 for seg in &line.measured.segments {
                     match seg.segment {
                         ShapedSegment::Devanagari { .. } => uses_dev = true,
+                        ShapedSegment::Kannada { .. } => uses_kn = true,
                         _ => uses_lat = true,
                     }
                 }
             }
-            if !uses_dev && !uses_lat {
+            if !uses_dev && !uses_kn && !uses_lat {
                 uses_lat = true;
             }
             let mut font_ascent = 0.0_f32;
@@ -223,6 +241,14 @@ pub(crate) fn render_fill_overlay(
                     -f32::from(fonts.dev_reg_face.descender())
                         / fonts.dev_reg_face.units_per_em() as f32
                         * size,
+                );
+            }
+            if uses_kn && let Some((_, kface)) = fonts.kannada_slot(false) {
+                font_ascent = font_ascent.max(
+                    f32::from(kface.ascender()) / kface.units_per_em() as f32 * size,
+                );
+                font_descent = font_descent.max(
+                    -f32::from(kface.descender()) / kface.units_per_em() as f32 * size,
                 );
             }
             if uses_lat {

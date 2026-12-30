@@ -10,16 +10,21 @@ use akshar_pdf::{
     fill_pdf as rs_fill_pdf, inspect_form_fields as rs_inspect_form_fields,
 };
 use akshar_transcode::{
-    GrammarMode, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
+    GrammarMode, KannadaFont, ScriptMode, check_nepali_grammar as rs_check_nepali_grammar,
     convert_bijoy_mixed as rs_convert_bijoy_mixed,
     convert_bijoy_to_unicode as rs_convert_bijoy_to_unicode,
+    convert_kannada_mixed as rs_convert_kannada_mixed,
+    convert_kannada_to_unicode as rs_convert_kannada_to_unicode,
     has_bengali_unicode as rs_has_bengali_unicode,
+    has_kannada_unicode as rs_has_kannada_unicode,
     lint_unicode_confidence as rs_lint_unicode_confidence,
-    looks_like_bijoy as rs_looks_like_bijoy, resolve_font as rs_resolve_font,
+    looks_like_bijoy as rs_looks_like_bijoy,
+    looks_like_kannada_legacy as rs_looks_like_kannada_legacy, resolve_font as rs_resolve_font,
     romanized_to_devanagari as rs_romanized_to_devanagari,
-    scan_bijoy_unmapped as rs_scan_bijoy_unmapped, should_convert_as as rs_should_convert_as,
-    transcode as rs_transcode,
-    transcode_mixed as rs_transcode_mixed, unicode_to_preeti as rs_unicode_to_preeti,
+    scan_bijoy_unmapped as rs_scan_bijoy_unmapped,
+    scan_kannada_unmapped as rs_scan_kannada_unmapped, should_convert_as as rs_should_convert_as,
+    transcode as rs_transcode, transcode_mixed as rs_transcode_mixed,
+    unicode_to_preeti as rs_unicode_to_preeti,
 };
 use akshar_types::{BUILD_VERSION, LegacyFont, extract_bs_dates as rs_extract_bs_dates};
 use std::sync::Arc;
@@ -143,6 +148,49 @@ pub fn has_bengali_unicode(text: &str) -> bool {
 #[wasm_bindgen(js_name = scanBijoyUnmappedJson)]
 pub fn scan_bijoy_unmapped_json(text: &str) -> Result<String, JsValue> {
     let map: std::collections::BTreeMap<String, usize> = rs_scan_bijoy_unmapped(text)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    serde_json::to_string(&map).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn parse_kannada_font(font: Option<&str>) -> Result<KannadaFont, JsValue> {
+    match font.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(KannadaFont::Nudi),
+        Some(label) => KannadaFont::from_label(label)
+            .ok_or_else(|| JsValue::from_str(&format!("Unknown Kannada font: {label}"))),
+    }
+}
+
+#[wasm_bindgen(js_name = convertKannada)]
+pub fn convert_kannada(text: &str, font: Option<String>) -> Result<String, JsValue> {
+    Ok(rs_convert_kannada_to_unicode(
+        text,
+        parse_kannada_font(font.as_deref())?,
+    ))
+}
+
+#[wasm_bindgen(js_name = convertKannadaMixed)]
+pub fn convert_kannada_mixed(text: &str, font: Option<String>) -> Result<String, JsValue> {
+    Ok(rs_convert_kannada_mixed(
+        text,
+        parse_kannada_font(font.as_deref())?,
+    ))
+}
+
+#[wasm_bindgen(js_name = looksLikeKannadaLegacy)]
+pub fn looks_like_kannada_legacy(text: &str) -> bool {
+    rs_looks_like_kannada_legacy(text)
+}
+
+#[wasm_bindgen(js_name = hasKannadaUnicode)]
+pub fn has_kannada_unicode(text: &str) -> bool {
+    rs_has_kannada_unicode(text)
+}
+
+#[wasm_bindgen(js_name = scanKannadaUnmappedJson)]
+pub fn scan_kannada_unmapped_json(text: &str) -> Result<String, JsValue> {
+    let map: std::collections::BTreeMap<String, usize> = rs_scan_kannada_unmapped(text)
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();

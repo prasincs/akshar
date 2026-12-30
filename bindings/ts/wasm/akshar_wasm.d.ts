@@ -13,6 +13,10 @@ export function convertBijoy(text: string): string;
 
 export function convertBijoyMixed(text: string): string;
 
+export function convertKannada(text: string, font?: string | null): string;
+
+export function convertKannadaMixed(text: string, font?: string | null): string;
+
 export function detectFontJson(text: string, font_name?: string | null): string;
 
 export function extractBsDatesJson(text: string): string;
@@ -21,15 +25,21 @@ export function fillPdf(pdf_bytes: Uint8Array | number[], request_json: string, 
 
 export function hasBengaliUnicode(text: string): boolean;
 
+export function hasKannadaUnicode(text: string): boolean;
+
 export function inspectFormFieldsJson(pdf_bytes: Uint8Array | number[]): string;
 
 export function lintUnicodeConfidenceJson(text: string): string;
 
 export function looksLikeBijoy(text: string): boolean;
 
+export function looksLikeKannadaLegacy(text: string): boolean;
+
 export function romanizedToDevanagari(text: string): string;
 
 export function scanBijoyUnmappedJson(text: string): string;
+
+export function scanKannadaUnmappedJson(text: string): string;
 
 export function shouldConvert(text: string, script?: string | null, font_hint?: boolean | null): boolean;
 
@@ -51,15 +61,20 @@ export interface InitOutput {
     readonly classifyFormTemplateJson: (a: number, b: number) => [number, number, number, number];
     readonly convertBijoy: (a: number, b: number) => [number, number];
     readonly convertBijoyMixed: (a: number, b: number) => [number, number];
+    readonly convertKannada: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly convertKannadaMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly detectFontJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly extractBsDatesJson: (a: number, b: number) => [number, number, number, number];
     readonly fillPdf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly hasBengaliUnicode: (a: number, b: number) => number;
+    readonly hasKannadaUnicode: (a: number, b: number) => number;
     readonly inspectFormFieldsJson: (a: number, b: number) => [number, number, number, number];
     readonly lintUnicodeConfidenceJson: (a: number, b: number) => [number, number, number, number];
     readonly looksLikeBijoy: (a: number, b: number) => number;
+    readonly looksLikeKannadaLegacy: (a: number, b: number) => number;
     readonly romanizedToDevanagari: (a: number, b: number) => [number, number];
     readonly scanBijoyUnmappedJson: (a: number, b: number) => [number, number, number, number];
+    readonly scanKannadaUnmappedJson: (a: number, b: number) => [number, number, number, number];
     readonly shouldConvert: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly transcode: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly transcodeMixed: (a: number, b: number, c: number, d: number) => [number, number, number, number];

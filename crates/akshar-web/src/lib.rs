@@ -97,6 +97,9 @@ fn script_mode_from_locale(win: &web_sys::Window) -> Option<akshar_transcode::Sc
             if lower.starts_with("bn") {
                 return Some(akshar_transcode::ScriptMode::Bangla);
             }
+            if lower.starts_with("kn") {
+                return Some(akshar_transcode::ScriptMode::Kannada);
+            }
             if lower.starts_with("ne") {
                 return Some(akshar_transcode::ScriptMode::Nepali);
             }
@@ -106,6 +109,9 @@ fn script_mode_from_locale(win: &web_sys::Window) -> Option<akshar_transcode::Sc
         let lower = lang.trim().to_ascii_lowercase();
         if lower.starts_with("bn") {
             return Some(akshar_transcode::ScriptMode::Bangla);
+        }
+        if lower.starts_with("kn") {
+            return Some(akshar_transcode::ScriptMode::Kannada);
         }
         if lower.starts_with("ne") {
             return Some(akshar_transcode::ScriptMode::Nepali);
@@ -149,7 +155,7 @@ fn resolve_script_mode() -> (akshar_transcode::ScriptMode, ScriptModeSource) {
         {
             return (mode, ScriptModeSource::Storage);
         }
-        // 3. Browser locale auto-detection (`bn*` -> Bangla, `ne*` -> Nepali)
+        // 3. Browser locale auto-detection (`bn*` -> Bangla, `kn*` -> Kannada, `ne*` -> Nepali)
         if let Some(mode) = script_mode_from_locale(&win) {
             return (mode, ScriptModeSource::Locale);
         }
@@ -175,9 +181,16 @@ fn update_url_script_mode(win: &web_sys::Window, mode: akshar_transcode::ScriptM
         })
         .collect();
     let param_owned;
-    if mode == akshar_transcode::ScriptMode::Bangla {
-        param_owned = "script=bangla".to_string();
-        kept.push(&param_owned);
+    match mode {
+        akshar_transcode::ScriptMode::Bangla => {
+            param_owned = "script=bangla".to_string();
+            kept.push(&param_owned);
+        }
+        akshar_transcode::ScriptMode::Kannada => {
+            param_owned = "script=kannada".to_string();
+            kept.push(&param_owned);
+        }
+        akshar_transcode::ScriptMode::Nepali => {}
     }
     let next_url = if kept.is_empty() {
         format!("{pathname}{hash}")
@@ -311,10 +324,10 @@ pub fn App() -> impl IntoView {
     );
     webmcp::register_sync_tool(
         "akshar_set_script_mode",
-        "Switch the global script mode between 'nepali' (Devanagari / Preeti) and 'bangla' (Bengali / Bijoy).",
+        "Switch the global script mode between 'nepali' (Devanagari / Preeti), 'bangla' (Bengali / Bijoy), and 'kannada' (Kannada / Nudi).",
         json!({
             "type": "object",
-            "properties": { "mode": { "type": "string", "enum": ["nepali", "bangla"] } },
+            "properties": { "mode": { "type": "string", "enum": ["nepali", "bangla", "kannada"] } },
             "required": ["mode"]
         }),
         move |args| {
@@ -798,7 +811,7 @@ pub fn App() -> impl IntoView {
                     data-testid="global-script-mode"
                     class="select topbar-select"
                     aria-label="Script mode"
-                    title="Switch between Nepali (Devanagari / Preeti) and Bangla (Bengali / Bijoy)"
+                    title="Switch between Nepali (Devanagari / Preeti), Bangla (Bengali / Bijoy), and Kannada (Nudi / Baraha)"
                     prop:value=move || script_mode.get().as_str()
                     on:change=move |ev| {
                         if let Some(m) = akshar_transcode::ScriptMode::from_label(&api::event_target_value(&ev)) {
@@ -808,6 +821,7 @@ pub fn App() -> impl IntoView {
                 >
                     <option value="nepali">"Nepali"</option>
                     <option value="bangla">"Bangla (Bijoy)"</option>
+                    <option value="kannada">"Kannada (Nudi)"</option>
                 </select>
 
                 <span
