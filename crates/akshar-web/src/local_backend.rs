@@ -1847,6 +1847,7 @@ pub async fn export_document(doc_id: &str, format: &str) -> Result<String, Strin
                     .iter()
                     .flat_map(|b| [Some(b.nepali.as_str()), b.english.as_deref()])
                     .flatten(),
+                true,
             )
             .await?;
             let pdf_bytes = export_unicode_pdf_with_scripts(

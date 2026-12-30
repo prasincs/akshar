@@ -1042,7 +1042,7 @@ pub fn PdfFillPage() -> impl IntoView {
         let texts: Vec<String> =
             fields.with(|all| all.iter().map(|f| f.answer.text.clone()).collect());
         if script_fonts::missing_for(texts.iter().map(String::as_str)) {
-            let _ = script_fonts::load_in_background(texts);
+            script_fonts::prefetch(texts);
         }
     });
 
