@@ -9,11 +9,12 @@ use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
 use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
+use crate::script_fonts;
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
     FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink,
-    build_zkp_verification_url_with_schema, fill_pdf, inspect_form_fields,
+    build_zkp_verification_url_with_schema, fill_pdf_with_scripts, inspect_form_fields,
     parse_zkp_verification_hash, render_page_png,
     render_zkp_qr_stamp_png,
 };
@@ -847,6 +848,7 @@ pub fn PdfFillPage() -> impl IntoView {
     let drag_cancel = window_event_listener(ev::pointercancel, cancel_placement);
 
     // Generate the exact PDF used by preview, download and print. No screenshot export.
+    let export_retry = StoredValue::new(None::<Callback<&'static str>>);
     let export = Callback::new(move |action: &'static str| {
         error.set(None);
         notice.set(None);
@@ -880,6 +882,21 @@ pub fn PdfFillPage() -> impl IntoView {
             }),
             ..Default::default()
         };
+        // Script fonts beyond Devanagari/Latin are fetched on first use, then the export reruns.
+        if script_fonts::missing_for(request.fields.iter().map(|f| f.text.as_str())) {
+            let texts: Vec<String> = request.fields.iter().map(|f| f.text.clone()).collect();
+            spawn_local(async move {
+                match script_fonts::ensure_for(texts.iter().map(String::as_str)).await {
+                    Ok(_) => {
+                        if let Some(retry) = export_retry.get_value() {
+                            retry.run(action);
+                        }
+                    }
+                    Err(message) => error.set(Some(message)),
+                }
+            });
+            return;
+        }
         let print_window = if action == "print" {
             match web_sys::window().and_then(|w| {
                 w.open_with_url_and_target("about:blank", "_blank")
@@ -901,7 +918,8 @@ pub fn PdfFillPage() -> impl IntoView {
         } else {
             None
         };
-        let result = fill_pdf(&bytes, &request, &font_bundle);
+        let result =
+            fill_pdf_with_scripts(&bytes, &request, &font_bundle, &script_fonts::loaded());
         match result {
             Ok(filled) => {
                 if action == "preview" {
@@ -970,6 +988,8 @@ pub fn PdfFillPage() -> impl IntoView {
             }
         }
     });
+
+    export_retry.set_value(Some(export));
 
     let change_page = Callback::new(move |page_number: usize| {
         placement.set(SelectionDrag::Idle);

@@ -1422,11 +1422,8 @@ mod tests {
 
     #[test]
     fn spike_krilla_rustybuzz_kannada_shaping() {
-        let ttc_path = PathBuf::from("/System/Library/Fonts/NotoSansKannada.ttc");
-        if !ttc_path.exists() {
-            return;
-        }
-        let bytes = Arc::new(std::fs::read(&ttc_path).expect("read NotoSansKannada.ttc"));
+        let bytes =
+            Arc::new(include_bytes!("../../../assets/fonts/NotoSansKannada-Regular.ttf").to_vec());
         let face = rustybuzz::Face::from_slice(&bytes, 0).expect("parse Kannada face 0");
         let sample = "ಕರ್ನಾಟಕ ಸರ್ಕಾರ ಕರ್ಮ ರಾಷ್ಟ್ರ ಕನ್ನಡ";
 
@@ -1438,7 +1435,7 @@ mod tests {
         let infos = shaped.glyph_infos();
         assert!(!infos.is_empty(), "rustybuzz emitted zero glyphs");
         let missing = infos.iter().filter(|g| g.glyph_id == 0).count();
-        assert_eq!(missing, 0, "expected 0 missing glyphs in NotoSansKannada.ttc");
+        assert_eq!(missing, 0, "expected 0 missing glyphs in NotoSansKannada-Regular.ttf");
         let total_adv: i32 = shaped.glyph_positions().iter().map(|p| p.x_advance).sum();
         assert!(total_adv > 0, "expected positive shaped advance width");
 

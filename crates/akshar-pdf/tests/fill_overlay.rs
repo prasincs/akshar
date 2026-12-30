@@ -1000,11 +1000,8 @@ fn image_only_fill_request_and_validation_errors() {
 
 #[test]
 fn kannada_form_fill_renders_ink_without_missing_glyph() {
-    let ttc_path = std::path::PathBuf::from("/System/Library/Fonts/NotoSansKannada.ttc");
-    if !ttc_path.exists() {
-        return;
-    }
-    let kannada_bytes = Arc::new(std::fs::read(&ttc_path).expect("read NotoSansKannada.ttc"));
+    let kannada_bytes =
+        Arc::new(include_bytes!("../../../assets/fonts/NotoSansKannada-Regular.ttf").to_vec());
     let extra_scripts = ExtraScriptFonts {
         kannada_regular: Some(kannada_bytes),
         kannada_bold: None,
@@ -1042,7 +1039,7 @@ fn kannada_form_fill_renders_ink_without_missing_glyph() {
         "expected error mentioning Kannada, got: {err}"
     );
 
-    // With ExtraScriptFonts containing NotoSansKannada.ttc, fill succeeds cleanly.
+    // With the bundled Noto Sans Kannada in ExtraScriptFonts, fill succeeds cleanly.
     let result = fill_pdf_with_scripts(
         &source,
         &FillRequest {

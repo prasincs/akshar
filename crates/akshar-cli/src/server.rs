@@ -1,4 +1,4 @@
-use crate::assets::{FontAssets, WebAssets, embedded_font_bytes};
+use crate::assets::{FontAssets, WebAssets, embedded_extra_script_fonts, embedded_font_bytes};
 use crate::db::Database;
 use crate::jobs::{
     DEFAULT_BACKOFF_SECS, DEFAULT_LEASE_SECS, EnqueueJobRequest, JobError, JobQueue, JobStats,
@@ -8,7 +8,7 @@ use crate::local_llama::LocalLlamaManager;
 use akshar_llm::AksharLlmClient;
 use akshar_pdf::{
     ExportPdfBlock, ExportPdfMode, FORM_SCHEMA_VERSION, FormSchema, FormSchemaSummary,
-    VISION_OCR_MAX_PNG_BYTES, export_original_ttf_pdf, export_unicode_pdf,
+    VISION_OCR_MAX_PNG_BYTES, export_original_ttf_pdf, export_unicode_pdf_with_scripts,
     extract_document_from_bytes, render_block_crop, render_block_crop_bounded, render_page_png,
 };
 use akshar_transcode::{CompiledSearchQuery, SearchOptions};
@@ -1161,8 +1161,9 @@ async fn export_document(
                 .collect();
             let title = detail.document.filename.clone();
             let fonts = embedded_font_bytes().map_err(internal_err)?;
+            let extra = embedded_extra_script_fonts().map_err(internal_err)?;
             let pdf_bytes = tokio::task::spawn_blocking(move || {
-                export_unicode_pdf(&title, &blocks, mode, &fonts)
+                export_unicode_pdf_with_scripts(&title, &blocks, mode, &fonts, &extra)
             })
             .await
             .map_err(internal_err)?

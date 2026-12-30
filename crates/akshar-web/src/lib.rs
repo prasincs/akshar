@@ -20,6 +20,7 @@ pub mod issue_report;
 pub mod local_backend;
 pub mod pages;
 pub mod saved_forms;
+pub mod script_fonts;
 pub mod share_state;
 pub mod vim;
 pub mod webmcp;
