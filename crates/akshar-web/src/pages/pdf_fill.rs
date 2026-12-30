@@ -14,9 +14,8 @@ use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
     FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink,
-    build_zkp_verification_url_with_schema, fill_pdf_with_scripts, inspect_form_fields,
-    parse_zkp_verification_hash, render_page_png,
-    render_zkp_qr_stamp_png,
+    build_zkp_verification_url_with_schema, extract_document_from_bytes, fill_pdf_with_scripts,
+    inspect_form_fields, parse_zkp_verification_hash, render_page_png, render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
 use leptos::ev;
@@ -209,26 +208,75 @@ fn decode_data_url_base64(data_url: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[derive(Clone)]
+struct DeletedFieldEntry {
+    field: EditorField,
+    index: usize,
+}
+
+fn clear_last_deleted(last_deleted: RwSignal<Option<DeletedFieldEntry>>) {
+    if let Some(prev) = last_deleted.get_untracked()
+        && let Some(url) = prev.field.image_preview_url.as_deref()
+    {
+        let _ = web_sys::Url::revoke_object_url(url);
+    }
+    last_deleted.set(None);
+}
+
 fn remove_field_by_id(
     fields: RwSignal<Vec<EditorField>>,
     selected: RwSignal<Option<String>>,
+    last_deleted: RwSignal<Option<DeletedFieldEntry>>,
     id: &str,
-) {
+) -> Option<EditorField> {
+    let mut removed_entry = None;
     fields.update(|all| {
-        all.retain(|f| {
-            if f.answer.id == id {
-                if let Some(url) = f.image_preview_url.as_deref() {
-                    let _ = web_sys::Url::revoke_object_url(url);
-                }
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(index) = all.iter().position(|f| f.answer.id == id) {
+            let field = all.remove(index);
+            removed_entry = Some(DeletedFieldEntry { field, index });
+        }
     });
-    if selected.get_untracked().as_deref() == Some(id) {
-        selected.set(None);
+    if let Some(entry) = removed_entry {
+        let field = entry.field.clone();
+        if let Some(prev) = last_deleted.get_untracked()
+            && let Some(url) = prev.field.image_preview_url.as_deref()
+        {
+            let _ = web_sys::Url::revoke_object_url(url);
+        }
+        last_deleted.set(Some(entry));
+        if selected.get_untracked().as_deref() == Some(id) {
+            selected.set(None);
+        }
+        Some(field)
+    } else {
+        None
     }
+}
+
+fn restore_last_deleted(
+    fields: RwSignal<Vec<EditorField>>,
+    selected: RwSignal<Option<String>>,
+    last_deleted: RwSignal<Option<DeletedFieldEntry>>,
+) -> Option<EditorField> {
+    let entry = last_deleted.get_untracked()?;
+    let already_exists =
+        fields.with_untracked(|all| all.iter().any(|f| f.answer.id == entry.field.answer.id));
+    if already_exists {
+        clear_last_deleted(last_deleted);
+        return None;
+    }
+    let restored = entry.field.clone();
+    fields.update(|all| {
+        let insert_at = entry.index.min(all.len());
+        all.insert(insert_at, entry.field);
+    });
+    last_deleted.set(None);
+    selected.set(Some(restored.answer.id.clone()));
+    Some(restored)
+}
+
+fn round_pt(value: f32) -> f32 {
+    (value * 100.0).round() / 100.0
 }
 
 fn editor_fields_to_schema(
@@ -453,9 +501,15 @@ pub fn PdfFillPage() -> impl IntoView {
     let fields = RwSignal::new(Vec::<EditorField>::new());
     let pages = RwSignal::new(Vec::<PdfFormPage>::new());
     let selected = RwSignal::new(Option::<String>::None);
+    let last_deleted = RwSignal::new(Option::<DeletedFieldEntry>::None);
     let current_page = RwSignal::new(1usize);
     let default_font_size = RwSignal::new(10.0f32);
-    let toolbar_open = RwSignal::new(true);
+    let toolbar_open = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .is_none_or(|width| width > 900.0),
+    );
     let save_enabled = RwSignal::new(
         query.get_untracked().get("save").as_deref() == Some("1")
             || query.get_untracked().get("saved").is_some(),
@@ -567,6 +621,7 @@ pub fn PdfFillPage() -> impl IntoView {
                     filename.set(file.name());
                     current_page.set(1);
                     selected.set(None);
+                    clear_last_deleted(last_deleted);
                     previewing.set(false);
                     adding.set(false);
                     drag.set(None);
@@ -623,10 +678,13 @@ pub fn PdfFillPage() -> impl IntoView {
                                 .collect(),
                         );
                     }
+                    let has_fields = fields.with_untracked(|all| !all.is_empty());
                     notice.set(Some(if applied_schema {
                         "Applied shared form schema (SHA-256 verified).".into()
-                    } else {
+                    } else if has_fields {
                         "Review the suggested fields, or use Add text to place your own.".into()
+                    } else {
+                        "No fields were detected automatically. Use Add text to place fields manually.".into()
                     }));
                 }
                 Err(message) => error.set(Some(message)),
@@ -848,7 +906,6 @@ pub fn PdfFillPage() -> impl IntoView {
     let drag_cancel = window_event_listener(ev::pointercancel, cancel_placement);
 
     // Generate the exact PDF used by preview, download and print. No screenshot export.
-    let export_retry = StoredValue::new(None::<Callback<&'static str>>);
     let export = Callback::new(move |action: &'static str| {
         error.set(None);
         notice.set(None);
@@ -882,19 +939,10 @@ pub fn PdfFillPage() -> impl IntoView {
             }),
             ..Default::default()
         };
-        // Script fonts beyond Devanagari/Latin are fetched on first use, then the export reruns.
+        // Normally already fetched by the effect below; export stays synchronous either way.
         if script_fonts::missing_for(request.fields.iter().map(|f| f.text.as_str())) {
-            let texts: Vec<String> = request.fields.iter().map(|f| f.text.clone()).collect();
-            spawn_local(async move {
-                match script_fonts::ensure_for(texts.iter().map(String::as_str)).await {
-                    Ok(_) => {
-                        if let Some(retry) = export_retry.get_value() {
-                            retry.run(action);
-                        }
-                    }
-                    Err(message) => error.set(Some(message)),
-                }
-            });
+            let texts = request.fields.iter().map(|f| f.text.clone()).collect();
+            error.set(Some(script_fonts::load_in_background(texts)));
             return;
         }
         let print_window = if action == "print" {
@@ -989,7 +1037,14 @@ pub fn PdfFillPage() -> impl IntoView {
         }
     });
 
-    export_retry.set_value(Some(export));
+    // Fetch script fonts beyond Devanagari/Latin as soon as an answer needs them.
+    Effect::new(move |_| {
+        let texts: Vec<String> =
+            fields.with(|all| all.iter().map(|f| f.answer.text.clone()).collect());
+        if script_fonts::missing_for(texts.iter().map(String::as_str)) {
+            let _ = script_fonts::load_in_background(texts);
+        }
+    });
 
     let change_page = Callback::new(move |page_number: usize| {
         placement.set(SelectionDrag::Idle);
@@ -1161,7 +1216,7 @@ pub fn PdfFillPage() -> impl IntoView {
         }
         if let Some(id) = selected.get_untracked() {
             ev.prevent_default();
-            remove_field_by_id(fields, selected, &id);
+            remove_field_by_id(fields, selected, last_deleted, &id);
         }
     });
     on_cleanup(move || key_delete_listener.remove());
@@ -1202,6 +1257,7 @@ pub fn PdfFillPage() -> impl IntoView {
         pages.set(Vec::new());
         fields.set(Vec::new());
         selected.set(None);
+        clear_last_deleted(last_deleted);
         pending_saved_id.set_value(Some(saved_id.clone()));
         save_enabled.set(true);
         save_status.set(SaveStatus::Off);
@@ -1254,6 +1310,7 @@ pub fn PdfFillPage() -> impl IntoView {
                     filename.set(record.meta.filename);
                     current_page.set(1);
                     selected.set(None);
+                    clear_last_deleted(last_deleted);
                     previewing.set(false);
                     document_revision.set(sequence);
                     warnings.set(inspection.warnings);
@@ -1463,6 +1520,76 @@ pub fn PdfFillPage() -> impl IntoView {
             }
             let mut updated = Vec::new();
             let mut missing = Vec::new();
+            let mut validation_error: Option<String> = None;
+            for item in items {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                    validation_error =
+                        Some("Every item in 'fields' must have a string 'id'.".to_string());
+                    break;
+                };
+                if let Some(v) = item.get("text")
+                    && !v.is_string()
+                {
+                    validation_error =
+                        Some(format!("Field '{id}': 'text' must be a string."));
+                    break;
+                }
+                if let Some(v) = item.get("font_size_pt")
+                    && v.as_f64().is_none_or(|n| !n.is_finite())
+                {
+                    validation_error = Some(format!(
+                        "Field '{id}': 'font_size_pt' must be a finite number."
+                    ));
+                    break;
+                }
+                if let Some(v) = item.get("color") {
+                    let ok = v.as_str().is_some_and(|raw| {
+                        let c = raw.trim();
+                        c.len() == 7
+                            && c.starts_with('#')
+                            && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    if !ok {
+                        validation_error = Some(format!(
+                            "Field '{id}': 'color' must be a #RRGGBB hex string."
+                        ));
+                        break;
+                    }
+                }
+                if let Some(v) = item.get("align")
+                    && v.as_str()
+                        .and_then(FillTextAlign::from_label)
+                        .is_none()
+                {
+                    validation_error = Some(format!(
+                        "Field '{id}': 'align' must be one of 'left', 'center', or 'right'."
+                    ));
+                    break;
+                }
+                if let Some(v) = item.get("rect") {
+                    let Some(rect_obj) = v.as_object() else {
+                        validation_error =
+                            Some(format!("Field '{id}': 'rect' must be an object."));
+                        break;
+                    };
+                    for key in ["x", "y", "width", "height"] {
+                        if let Some(coord) = rect_obj.get(key)
+                            && coord.as_f64().is_none_or(|n| !n.is_finite())
+                        {
+                            validation_error = Some(format!(
+                                "Field '{id}': 'rect.{key}' must be a finite number."
+                            ));
+                            break;
+                        }
+                    }
+                    if validation_error.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = validation_error {
+                return Err(err);
+            }
             fields.update(|all| {
                 for item in items {
                     let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
@@ -1481,13 +1608,7 @@ pub fn PdfFillPage() -> impl IntoView {
                         field.answer.font_size_pt = (sz as f32).clamp(4.0, 144.0);
                     }
                     if let Some(color) = item.get("color").and_then(|v| v.as_str()) {
-                        let c = color.trim();
-                        if c.len() == 7
-                            && c.starts_with('#')
-                            && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            field.answer.color = c.to_ascii_uppercase();
-                        }
+                        field.answer.color = color.trim().to_ascii_uppercase();
                     }
                     if let Some(align_str) = item.get("align").and_then(|v| v.as_str())
                         && let Some(align) = FillTextAlign::from_label(align_str)
@@ -1549,7 +1670,9 @@ pub fn PdfFillPage() -> impl IntoView {
                 "label": { "type": "string" },
                 "text": { "type": "string" },
                 "font_size_pt": { "type": "number", "minimum": 4, "maximum": 144 },
-                "color": { "type": "string" }
+                "color": { "type": "string" },
+                "align": { "type": "string", "enum": ["left", "center", "right"] },
+                "field_type": { "type": "string", "enum": ["text", "textarea", "date", "checkbox", "signature", "thumbprint", "photo"] }
             }
         }),
         move |args| {
@@ -1624,6 +1747,29 @@ pub fn PdfFillPage() -> impl IntoView {
                 })
                 .map(|c| c.to_ascii_uppercase())
                 .unwrap_or_else(|| "#0033CC".into());
+            let align = match args.get("align") {
+                None => FillTextAlign::default(),
+                Some(v) => v
+                    .as_str()
+                    .and_then(FillTextAlign::from_label)
+                    .ok_or_else(|| {
+                        "Invalid 'align' (expected 'left', 'center', or 'right').".to_string()
+                    })?,
+            };
+            let field_type = match args.get("field_type") {
+                None => FormFieldType::Text,
+                Some(v) => {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| "Invalid 'field_type' (expected a string).".to_string())?;
+                    serde_json::from_value::<FormFieldType>(Value::String(
+                        raw.trim().to_ascii_lowercase(),
+                    ))
+                    .map_err(|_| {
+                        format!("Invalid 'field_type': '{raw}' (expected text, textarea, date, checkbox, signature, thumbprint, or photo).")
+                    })?
+                }
+            };
 
             fields.update(|all| {
                 all.push(EditorField {
@@ -1634,11 +1780,11 @@ pub fn PdfFillPage() -> impl IntoView {
                         text: text.clone(),
                         font_size_pt,
                         color: color.clone(),
-                        align: Default::default(),
+                        align,
                     },
                     label: label.clone(),
                     suggested: false,
-                    field_type: FormFieldType::Text,
+                    field_type,
                     max_length: None,
                     required: false,
                     image_data: None,
@@ -1658,6 +1804,8 @@ pub fn PdfFillPage() -> impl IntoView {
                     "text": text,
                     "font_size_pt": font_size_pt,
                     "color": color,
+                    "align": align.as_str(),
+                    "field_type": field_type,
                     "rect": {
                         "x": clamped.x,
                         "y": clamped.y,
@@ -1669,35 +1817,230 @@ pub fn PdfFillPage() -> impl IntoView {
         },
     );
 
-    let mcp_preview_owner = webmcp::register_sync_tool_owned(
-        "akshar_fill_preview",
-        "Render the filled PDF preview and run the fit check. Inspect last_error via akshar_fill_list_fields if any field overflows.",
-        json!({ "type": "object", "properties": {} }),
-        move |_| {
+    let mcp_delete_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_delete_field",
+        "Delete a PDF form field by id and store it in the single-level undo slot so it can be restored with akshar_fill_undo_delete.",
+        json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "string", "description": "Field id to delete." }
+            }
+        }),
+        move |args| {
             if pages.with_untracked(|p| p.is_empty()) {
                 return Err("No PDF is currently loaded in /fill.".into());
             }
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing required non-empty string 'id'.".to_string())?;
+            let Some(removed) = remove_field_by_id(fields, selected, last_deleted, id) else {
+                return Err(format!("Field '{id}' was not found."));
+            };
+            Ok(json!({
+                "ok": true,
+                "deleted": {
+                    "id": removed.answer.id,
+                    "label": removed.label,
+                    "page_number": removed.answer.page_number,
+                },
+                "can_undo": true,
+            }))
+        },
+    );
+
+    let mcp_undo_delete_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_undo_delete",
+        "Restore the most recently deleted PDF form field from the single-level undo slot.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            let Some(restored) = restore_last_deleted(fields, selected, last_deleted) else {
+                return Err("No deleted field available to undo.".into());
+            };
+            if current_page.get_untracked() != restored.answer.page_number {
+                render_original.run(restored.answer.page_number);
+            }
+            Ok(json!({
+                "ok": true,
+                "restored": {
+                    "id": restored.answer.id,
+                    "label": restored.label,
+                    "page_number": restored.answer.page_number,
+                    "rect": {
+                        "x": restored.answer.rect.x,
+                        "y": restored.answer.rect.y,
+                        "width": restored.answer.rect.width,
+                        "height": restored.answer.rect.height,
+                    },
+                },
+            }))
+        },
+    );
+
+    let mcp_set_page_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_set_page",
+        "Switch the active PDF page (1..=page_count) and render the original page preview.",
+        json!({
+            "type": "object",
+            "required": ["page_number"],
+            "properties": {
+                "page_number": { "type": "integer", "minimum": 1, "description": "1-based page number to display." }
+            }
+        }),
+        move |args| {
+            let page_count = pages.with_untracked(|p| p.len());
+            if page_count == 0 {
+                return Err("No PDF is currently loaded in /fill.".into());
+            }
+            let page_number = args
+                .get("page_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .ok_or_else(|| "Missing required integer 'page_number'.".to_string())?;
+            if page_number < 1 || page_number > page_count {
+                return Err(format!(
+                    "page_number {page_number} is out of bounds (expected 1..={page_count})."
+                ));
+            }
+            placement.set(SelectionDrag::Idle);
+            drag.set(None);
+            adding.set(false);
+            render_original.run(page_number);
+            let last_error = error.get_untracked();
+            Ok(json!({
+                "ok": last_error.is_none(),
+                "current_page": current_page.get_untracked(),
+                "page_count": page_count,
+                "last_error": last_error,
+            }))
+        },
+    );
+
+    let mcp_inspect_page_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_inspect_page",
+        "Inspect text/label spans and page dimensions (width_pt, height_pt) with top-left PDF point bboxes from the loaded PDF bytes via akshar_pdf::extract_document_from_bytes.",
+        json!({
+            "type": "object",
+            "properties": {
+                "page_number": { "type": "integer", "minimum": 1, "description": "1-based page number to inspect (defaults to current_page)." }
+            }
+        }),
+        move |args| {
+            let Some(bytes) = source.get_value() else {
+                return Err("No PDF is currently loaded in /fill.".into());
+            };
+            let page_count = pages.with_untracked(|p| p.len());
+            if page_count == 0 {
+                return Err("No PDF is currently loaded in /fill.".into());
+            }
+            let page_number = args
+                .get("page_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or_else(|| current_page.get_untracked());
+            if page_number < 1 || page_number > page_count {
+                return Err(format!(
+                    "page_number {page_number} is out of bounds (expected 1..={page_count})."
+                ));
+            }
+            let extracted = extract_document_from_bytes(&bytes, None)
+                .map_err(|e| format!("Failed to inspect PDF text spans: {e}"))?;
+            let Some(page) = extracted
+                .pages
+                .iter()
+                .find(|p| p.page_number == page_number)
+            else {
+                return Err(format!("Page {page_number} not found in extracted PDF."));
+            };
+            let spans: Vec<Value> = page
+                .blocks
+                .iter()
+                .filter_map(|block| {
+                    let text = block.transcoded_text.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let b = block.bbox;
+                    Some(json!({
+                        "text": text,
+                        "x": round_pt(b.x0 * page.width_pt),
+                        "y": round_pt(b.y0 * page.height_pt),
+                        "width": round_pt((b.x1 - b.x0) * page.width_pt),
+                        "height": round_pt((b.y1 - b.y0) * page.height_pt),
+                    }))
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "page_number": page.page_number,
+                "page_count": extracted.page_count,
+                "width_pt": round_pt(page.width_pt),
+                "height_pt": round_pt(page.height_pt),
+                "extraction_mode": page.extraction_mode,
+                "span_count": spans.len(),
+                "spans": spans,
+            }))
+        },
+    );
+
+    let mcp_preview_owner = webmcp::register_sync_tool_owned(
+        "akshar_fill_preview",
+        "Render the filled PDF preview and run the fit check synchronously. Returns { ok, status, last_error }.",
+        json!({ "type": "object", "properties": {} }),
+        move |_| {
+            if pages.with_untracked(|p| p.is_empty()) {
+                return Ok(json!({
+                    "ok": false,
+                    "status": "no_pdf_loaded",
+                    "last_error": "No PDF is currently loaded in /fill.",
+                }));
+            }
             if busy.get_untracked() {
-                return Err("PDF fill editor is currently busy.".into());
+                return Ok(json!({
+                    "ok": false,
+                    "status": "busy",
+                    "last_error": "PDF fill editor is currently busy.",
+                }));
             }
             export.run("preview");
-            Ok(json!({ "ok": true, "status": "preview_triggered" }))
+            let last_error = error.get_untracked();
+            Ok(json!({
+                "ok": last_error.is_none(),
+                "status": if last_error.is_none() { "preview_rendered" } else { "error" },
+                "last_error": last_error,
+            }))
         },
     );
 
     let mcp_download_owner = webmcp::register_sync_tool_owned(
         "akshar_fill_download",
-        "Export and trigger download of the filled PDF locally (zero server upload).",
+        "Export and trigger download of the filled PDF locally (zero server upload). Returns { ok, status, last_error }.",
         json!({ "type": "object", "properties": {} }),
         move |_| {
             if pages.with_untracked(|p| p.is_empty()) {
-                return Err("No PDF is currently loaded in /fill.".into());
+                return Ok(json!({
+                    "ok": false,
+                    "status": "no_pdf_loaded",
+                    "last_error": "No PDF is currently loaded in /fill.",
+                }));
             }
             if busy.get_untracked() {
-                return Err("PDF fill editor is currently busy.".into());
+                return Ok(json!({
+                    "ok": false,
+                    "status": "busy",
+                    "last_error": "PDF fill editor is currently busy.",
+                }));
             }
             export.run("download");
-            Ok(json!({ "ok": true, "status": "download_triggered" }))
+            let last_error = error.get_untracked();
+            Ok(json!({
+                "ok": last_error.is_none(),
+                "status": if last_error.is_none() { "download_triggered" } else { "error" },
+                "last_error": last_error,
+            }))
         },
     );
 
@@ -1723,7 +2066,7 @@ pub fn PdfFillPage() -> impl IntoView {
 
     let mcp_import_schema_owner = webmcp::register_sync_tool_owned(
         "akshar_fill_import_schema",
-        "Import a FormSchema JSON definition into the loaded PDF. Rejects SHA-256 mismatches unless force=true.",
+        "Replace all fields in the loaded PDF with a FormSchema JSON definition (discards existing typed answers). Rejects SHA-256 mismatches unless force=true.",
         json!({
             "type": "object",
             "required": ["schema"],
@@ -1751,12 +2094,19 @@ pub fn PdfFillPage() -> impl IntoView {
             if !force && !schema.matches_pdf_sha256(&sha) {
                 return Err("Schema pdf_sha256 does not match the loaded PDF.".into());
             }
+            let replaced = fields.with_untracked(|all| all.len());
             let page_snapshot = pages.get_untracked();
             let applied = schema_to_editor_fields(schema, &page_snapshot);
             let count = applied.len();
             next_id.set_value(next_manual_id_after(&applied));
+            clear_last_deleted(last_deleted);
             fields.set(applied);
-            Ok(json!({ "ok": true, "applied_fields": count, "pdf_sha256": sha }))
+            Ok(json!({
+                "ok": true,
+                "applied_fields": count,
+                "replaced_fields": replaced,
+                "pdf_sha256": sha,
+            }))
         },
     );
 
@@ -1764,6 +2114,10 @@ pub fn PdfFillPage() -> impl IntoView {
         webmcp::unregister_tool_owned("akshar_fill_list_fields", mcp_list_owner);
         webmcp::unregister_tool_owned("akshar_fill_set_fields", mcp_set_owner);
         webmcp::unregister_tool_owned("akshar_fill_add_field", mcp_add_owner);
+        webmcp::unregister_tool_owned("akshar_fill_delete_field", mcp_delete_owner);
+        webmcp::unregister_tool_owned("akshar_fill_undo_delete", mcp_undo_delete_owner);
+        webmcp::unregister_tool_owned("akshar_fill_set_page", mcp_set_page_owner);
+        webmcp::unregister_tool_owned("akshar_fill_inspect_page", mcp_inspect_page_owner);
         webmcp::unregister_tool_owned("akshar_fill_preview", mcp_preview_owner);
         webmcp::unregister_tool_owned("akshar_fill_download", mcp_download_owner);
         webmcp::unregister_tool_owned("akshar_fill_export_schema", mcp_export_schema_owner);
@@ -1771,6 +2125,7 @@ pub fn PdfFillPage() -> impl IntoView {
         drag_move.remove();
         drag_up.remove();
         drag_cancel.remove();
+        clear_last_deleted(last_deleted);
         let url = preview_url.get_untracked();
         if !url.is_empty() {
             let _ = web_sys::Url::revoke_object_url(&url);
@@ -2004,6 +2359,35 @@ pub fn PdfFillPage() -> impl IntoView {
                 <p class="pdf-fill-error" role="alert" data-testid="pdf-fill-error">{move || error.get().unwrap_or_default()}</p>
             </Show>
             <Show when=move || notice.get().is_some()><p class="pdf-fill-notice" role="status">{move || notice.get().unwrap_or_default()}</p></Show>
+            <Show when=move || last_deleted.get().is_some() && !previewing.get()>
+                <p class="pdf-fill-notice" role="status" data-testid="pdf-fill-undo-bar">
+                    <span>
+                        {move || {
+                            last_deleted
+                                .get()
+                                .map(|entry| format!("Deleted \"{}\". ", entry.field.label))
+                                .unwrap_or_default()
+                        }}
+                    </span>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        data-testid="pdf-fill-undo-delete"
+                        on:click=move |_| {
+                            if let Some(restored) =
+                                restore_last_deleted(fields, selected, last_deleted)
+                            {
+                                if current_page.get_untracked() != restored.answer.page_number {
+                                    render_original.run(restored.answer.page_number);
+                                }
+                                notice.set(Some(format!("Restored \"{}\".", restored.label)));
+                            }
+                        }
+                    >
+                        "Undo delete"
+                    </button>
+                </p>
+            </Show>
             <For each=move || warnings.get() key=|warning| warning.clone() children=|warning| view! { <p class="pdf-fill-warning">{warning}</p> } />
             <Show when=move || !pages.get().is_empty()>
                 <div
@@ -2286,7 +2670,7 @@ pub fn PdfFillPage() -> impl IntoView {
                             </Show>
                             <Show when=move || !previewing.get()>
                                 <For each=move || fields.with(|all| all.iter().filter(|f| f.answer.page_number == current_page.get()).map(|f| (document_revision.get(), f.answer.id.clone())).collect::<Vec<_>>())
-                                    key=|key| key.clone() children=move |(_, id)| view! { <FieldOverlay id=id fields=fields pages=pages selected=selected placing=adding begin_drag=begin_drag /> } />
+                                    key=|key| key.clone() children=move |(_, id)| view! { <FieldOverlay id=id fields=fields pages=pages selected=selected last_deleted=last_deleted placing=adding begin_drag=begin_drag /> } />
                             </Show>
                         </div>
                     </div>
@@ -2296,11 +2680,11 @@ pub fn PdfFillPage() -> impl IntoView {
                         <div class="pdf-fill-field-list">
                             <For each=move || fields.with(|all| all.iter().map(|f| (document_revision.get(), f.answer.id.clone())).collect::<Vec<_>>())
                                 key=|key| key.clone() children=move |(_, id)| view! {
-                                    <FieldChoice id=id fields=fields selected=selected current_page=current_page previewing=previewing render_original=render_original />
+                                    <FieldChoice id=id fields=fields selected=selected last_deleted=last_deleted current_page=current_page previewing=previewing render_original=render_original />
                                 } />
                         </div>
                         <Show when=move || fields.with(|f| f.is_empty())><p>"No fields found. Use Add text to place one anywhere on the page."</p></Show>
-                        <FieldInspector fields=fields pages=pages selected=selected previewing=previewing form_id=form_id exported_urls=exported_urls />
+                        <FieldInspector fields=fields pages=pages selected=selected last_deleted=last_deleted previewing=previewing form_id=form_id exported_urls=exported_urls />
                         <p class="pdf-fill-help">"Empty fields stay blank. Use line breaks for multiple lines. Preview checks the fit and shows the PDF that will be downloaded or printed."</p>
                     </aside>
                 </div>
@@ -2397,6 +2781,7 @@ pub fn PdfFillPage() -> impl IntoView {
                                     }
                                     let applied = schema_to_editor_fields(schema, &pages.get_untracked());
                                     next_id.set_value(next_manual_id_after(&applied));
+                                    clear_last_deleted(last_deleted);
                                     fields.set(applied);
                                     error.set(None);
                                     notice.set(Some("Imported form-map.json (SHA-256 verified).".into()));
@@ -2458,6 +2843,7 @@ fn FieldChoice(
     id: String,
     fields: RwSignal<Vec<EditorField>>,
     selected: RwSignal<Option<String>>,
+    last_deleted: RwSignal<Option<DeletedFieldEntry>>,
     current_page: RwSignal<usize>,
     previewing: RwSignal<bool>,
     render_original: Callback<usize>,
@@ -2488,7 +2874,9 @@ fn FieldChoice(
                 disabled=move || previewing.get()
                 aria-label="Delete field"
                 title="Delete field"
-                on:click=move |_| remove_field_by_id(fields, selected, &id.get_value())
+                on:click=move |_| {
+                    remove_field_by_id(fields, selected, last_deleted, &id.get_value());
+                }
             >
                 "×"
             </button>
@@ -2502,6 +2890,7 @@ fn FieldOverlay(
     fields: RwSignal<Vec<EditorField>>,
     pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
+    last_deleted: RwSignal<Option<DeletedFieldEntry>>,
     placing: RwSignal<bool>,
     begin_drag: Callback<(String, web_sys::PointerEvent, bool)>,
 ) -> impl IntoView {
@@ -2572,7 +2961,7 @@ fn FieldOverlay(
                     on:pointerdown=move |ev| ev.stop_propagation()
                     on:click=move |ev| {
                         ev.stop_propagation();
-                        remove_field_by_id(fields, selected, &id.get_value());
+                        remove_field_by_id(fields, selected, last_deleted, &id.get_value());
                     }>"×"</button>
                 <button class="pdf-fill-resize" aria-label="Resize field; size can also be changed in field settings" title="Drag to resize" tabindex="-1"
                     on:pointerdown=move |ev| begin_drag.run((id.get_value(),ev,true)) on:click=move |ev| ev.stop_propagation()>"↘"</button>
@@ -2586,6 +2975,7 @@ fn FieldInspector(
     fields: RwSignal<Vec<EditorField>>,
     pages: RwSignal<Vec<PdfFormPage>>,
     selected: RwSignal<Option<String>>,
+    last_deleted: RwSignal<Option<DeletedFieldEntry>>,
     previewing: RwSignal<bool>,
     form_id: RwSignal<Option<String>>,
     exported_urls: StoredValue<Vec<String>>,
@@ -2735,7 +3125,7 @@ fn FieldInspector(
                 </details>
                 <button class="btn" data-testid="pdf-fill-delete" on:click=move |_| {
                     if let Some(id) = selected.get_untracked() {
-                        remove_field_by_id(fields, selected, &id);
+                        remove_field_by_id(fields, selected, last_deleted, &id);
                     }
                 }>"Remove field"</button>
             </fieldset>

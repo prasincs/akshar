@@ -101,16 +101,9 @@ pub fn init_bridge() {
     // callTool(name, argsJsonOrObj): Promise<unknown>
     let call_fn = Closure::<dyn Fn(String, JsValue) -> Promise>::new(
         |name: String, args_js: JsValue| {
-            let args_val = if args_js.is_undefined() || args_js.is_null() {
-                Value::Object(serde_json::Map::new())
-            } else if let Some(s) = args_js.as_string() {
-                serde_json::from_str(&s).unwrap_or(Value::Null)
-            } else {
-                js_sys::JSON::stringify(&args_js)
-                    .ok()
-                    .and_then(|s| s.as_string())
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(Value::Null)
+            let args_val = match parse_tool_args(&args_js) {
+                Ok(val) => val,
+                Err(msg) => return Promise::reject(&JsValue::from_str(&msg)),
             };
 
             let maybe_handler =
@@ -124,15 +117,36 @@ pub fn init_bridge() {
     let _ = Reflect::set(&obj, &"callTool".into(), call_fn.as_ref());
     call_fn.forget();
 
-    // hasNavigatorModelContext(): boolean
-    let has_mc = has_navigator_model_context(&win);
-    let _ = Reflect::set(&obj, &"navigatorModelContext".into(), &JsValue::from_bool(has_mc));
+    // hasNavigatorModelContext(): boolean (true when either document or navigator exposes it)
+    let has_nav = has_navigator_model_context(&win);
+    let has_doc = has_document_model_context(&win);
+    let _ = Reflect::set(
+        &obj,
+        &"navigatorModelContext".into(),
+        &JsValue::from_bool(has_nav),
+    );
+    let _ = Reflect::set(
+        &obj,
+        &"documentModelContext".into(),
+        &JsValue::from_bool(has_doc),
+    );
 
-    // getDiagnostics(): { navigatorModelContext, tools: [{ name, nativeState, error }] }
+    // getDiagnostics(): { navigatorModelContext, documentModelContext, modelContextSource, tools: [...] }
     let diag_fn = Closure::<dyn Fn() -> JsValue>::new(|| {
-        let has_mc_now = web_sys::window()
-            .map(|w| has_navigator_model_context(&w))
-            .unwrap_or(false);
+        let (has_nav_now, has_doc_now, source_now) = web_sys::window()
+            .map(|w| {
+                let nav = has_navigator_model_context(&w);
+                let doc = has_document_model_context(&w);
+                let src = if doc {
+                    "document"
+                } else if nav {
+                    "navigator"
+                } else {
+                    "none"
+                };
+                (nav, doc, src)
+            })
+            .unwrap_or((false, false, "none"));
         let tools: Vec<Value> = REGISTRY.with(|reg| {
             reg.borrow()
                 .values()
@@ -148,7 +162,9 @@ pub fn init_bridge() {
         let registered = tools.iter().filter(|t| t["nativeState"] == "registered").count();
         let failed = tools.iter().filter(|t| t["nativeState"] == "failed").count();
         let payload = serde_json::json!({
-            "navigatorModelContext": has_mc_now,
+            "navigatorModelContext": has_nav_now,
+            "documentModelContext": has_doc_now,
+            "modelContextSource": source_now,
             "totalTools": tools.len(),
             "nativeRegisteredCount": registered,
             "nativeFailedCount": failed,
@@ -163,11 +179,52 @@ pub fn init_bridge() {
     BRIDGE_INSTALLED.with(|b| *b.borrow_mut() = true);
 }
 
+fn parse_tool_args(args_js: &JsValue) -> Result<Value, String> {
+    if args_js.is_undefined() || args_js.is_null() {
+        Ok(Value::Object(serde_json::Map::new()))
+    } else if let Some(s) = args_js.as_string() {
+        serde_json::from_str(&s).map_err(|e| format!("Invalid JSON arguments string: {e}"))
+    } else {
+        let json_str = js_sys::JSON::stringify(args_js)
+            .ok()
+            .and_then(|s| s.as_string())
+            .ok_or_else(|| "Unable to serialize tool arguments as JSON.".to_string())?;
+        serde_json::from_str(&json_str).map_err(|e| format!("Invalid JSON arguments: {e}"))
+    }
+}
+
 fn has_navigator_model_context(win: &web_sys::Window) -> bool {
     let nav = win.navigator();
     Reflect::get(&nav, &"modelContext".into())
         .map(|v| !v.is_undefined() && !v.is_null())
         .unwrap_or(false)
+}
+
+fn has_document_model_context(win: &web_sys::Window) -> bool {
+    let Some(doc) = win.document() else {
+        return false;
+    };
+    Reflect::get(&doc, &"modelContext".into())
+        .map(|v| !v.is_undefined() && !v.is_null())
+        .unwrap_or(false)
+}
+
+/// Prefer `document.modelContext` (Chrome 159+), falling back to `navigator.modelContext`.
+fn get_model_context(win: &web_sys::Window) -> Option<(&'static str, JsValue)> {
+    if let Some(doc) = win.document()
+        && let Ok(mc) = Reflect::get(&doc, &"modelContext".into())
+        && !mc.is_undefined()
+        && !mc.is_null()
+    {
+        return Some(("document.modelContext", mc));
+    }
+    if let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
+        && !mc.is_undefined()
+        && !mc.is_null()
+    {
+        return Some(("navigator.modelContext", mc));
+    }
+    None
 }
 
 /// Register a synchronous tool into `window.__aksharWebMcp` AND (when supported by Chrome)
@@ -197,10 +254,9 @@ where
 
     // Unregister any existing native registration with the same name first to avoid
     // InvalidStateError and dropping a live Closure during component remounts.
+    // Chrome 159's document.modelContext may not expose unregisterTool, so guard it.
     if let Some(win) = web_sys::window()
-        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-        && !mc.is_undefined()
-        && !mc.is_null()
+        && let Some((_, mc)) = get_model_context(&win)
         && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
         && let Ok(func) = unreg_fn.dyn_into::<Function>()
         && REGISTRY.with(|reg| reg.borrow().contains_key(name))
@@ -208,14 +264,12 @@ where
         let _ = func.call1(&mc, &JsValue::from_str(name));
     }
 
-    // Also register with native WebMCP `navigator.modelContext` if available in the browser
+    // Also register with native WebMCP (document.modelContext or navigator.modelContext)
     let mut mc_exec = None;
     let mut native_state = NativeRegistrationState::Unsupported;
     let mut pending_promise: Option<Promise> = None;
     if let Some(win) = web_sys::window()
-        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-        && !mc.is_undefined()
-        && !mc.is_null()
+        && let Some((mc_source, mc)) = get_model_context(&win)
         && let Ok(reg_fn) = Reflect::get(&mc, &"registerTool".into())
     {
         match reg_fn.dyn_into::<Function>() {
@@ -232,18 +286,10 @@ where
                 }
                 let h_clone = async_handler.clone();
                 let exec = Closure::<dyn Fn(JsValue) -> Promise>::new(move |args_js: JsValue| {
-                    let args_val = if args_js.is_undefined() || args_js.is_null() {
-                        Value::Object(serde_json::Map::new())
-                    } else if let Some(s) = args_js.as_string() {
-                        serde_json::from_str(&s).unwrap_or(Value::Null)
-                    } else {
-                        js_sys::JSON::stringify(&args_js)
-                            .ok()
-                            .and_then(|s| s.as_string())
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or(Value::Null)
-                    };
-                    h_clone(args_val)
+                    match parse_tool_args(&args_js) {
+                        Ok(args_val) => h_clone(args_val),
+                        Err(msg) => Promise::reject(&JsValue::from_str(&msg)),
+                    }
                 });
                 let _ = Reflect::set(&tool_obj, &"execute".into(), exec.as_ref());
                 match func.call1(&mc, &tool_obj) {
@@ -267,9 +313,9 @@ where
                 }
             }
             Err(_) => {
-                native_state = NativeRegistrationState::Failed(
-                    "navigator.modelContext.registerTool is not callable".to_string(),
-                );
+                native_state = NativeRegistrationState::Failed(format!(
+                    "{mc_source}.registerTool is not callable"
+                ));
             }
         }
     }
@@ -340,9 +386,7 @@ pub fn unregister_tool_owned(name: &str, owner: u64) {
         return;
     }
     if let Some(win) = web_sys::window()
-        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-        && !mc.is_undefined()
-        && !mc.is_null()
+        && let Some((_, mc)) = get_model_context(&win)
         && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
         && let Ok(func) = unreg_fn.dyn_into::<Function>()
     {
@@ -356,9 +400,7 @@ pub fn unregister_tool(name: &str) {
         return;
     }
     if let Some(win) = web_sys::window()
-        && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-        && !mc.is_undefined()
-        && !mc.is_null()
+        && let Some((_, mc)) = get_model_context(&win)
         && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
         && let Ok(func) = unreg_fn.dyn_into::<Function>()
     {

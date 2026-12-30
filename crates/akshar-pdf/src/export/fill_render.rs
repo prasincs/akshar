@@ -140,14 +140,21 @@ fn prepare_line(
         let mut cursor = segment_x;
         for (glyph, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
             if glyph.glyph_id == 0 {
+                let seg_text = segment.segment.text();
+                let bad_char = seg_text[glyph.cluster as usize..].chars().next();
                 let message = if akshar_transcode::has_bengali_unicode(line) {
-                    "Bangla/Bengali glyphs are not yet bundled for PDF export (only Devanagari and Latin fonts are embedded)"
+                    "Bangla/Bengali glyphs are not yet bundled for PDF export (only Devanagari and Latin fonts are embedded)".to_owned()
                 } else if akshar_transcode::has_kannada_unicode(line)
                     && fonts.kannada_slot(false).is_none()
                 {
-                    "Kannada fonts are not supplied for PDF export (provide ExtraScriptFonts::kannada_regular to render Kannada text)"
+                    "Kannada fonts are not supplied for PDF export (provide ExtraScriptFonts::kannada_regular to render Kannada text)".to_owned()
+                } else if let Some(ch) = bad_char {
+                    format!(
+                        "character '{}' (U+{:04X}) is not supported by the bundled fonts",
+                        ch, ch as u32
+                    )
                 } else {
-                    "an answer character is not supported by the bundled fonts"
+                    "an answer character is not supported by the bundled fonts".to_owned()
                 };
                 return Err(FillError::field(field, "MISSING_GLYPH", message));
             }
@@ -277,13 +284,8 @@ pub(crate) fn render_fill_overlay(
             // falsely rejected by worst-case font-wide OS/2 ascender+descender metrics.
             let (required_height, baseline_ascent) = if lines.len() == 1 {
                 let ink_height = ink_ascent + ink_descent;
-                let fitted_ascent = if ascent + descent <= field.rect.height + 0.01 {
-                    ascent
-                } else {
-                    let extra = (field.rect.height - ink_height).max(0.0);
-                    ink_ascent + extra * 0.5
-                };
-                (ink_height, fitted_ascent)
+                let extra = (field.rect.height - ink_height).max(0.0);
+                (ink_height, ink_ascent + extra * 0.5)
             } else {
                 (
                     ascent + descent + line_height * (lines.len().saturating_sub(1) as f32),
@@ -320,10 +322,11 @@ pub(crate) fn render_fill_overlay(
                     ));
                 }
                 let extra_x = (field.rect.width - line.width).max(0.0);
+                let pad_x = extra_x.min(2.0);
                 let align_offset = match field.align {
-                    FillTextAlign::Left => 0.0,
+                    FillTextAlign::Left => pad_x,
                     FillTextAlign::Center => extra_x * 0.5,
-                    FillTextAlign::Right => extra_x,
+                    FillTextAlign::Right => (extra_x - pad_x).max(0.0),
                 };
                 let command = DrawCommand {
                     x: field.rect.x + line.left_inset + align_offset,

@@ -1,18 +1,22 @@
 //! Lazily fetched fonts for scripts beyond the always-loaded Devanagari and Latin pair.
 //!
-//! Kannada fonts are only downloaded once a PDF export actually contains Kannada text, so
-//! Nepali-only sessions never pay for them.
+//! Kannada fonts are only downloaded once an answer or export actually contains Kannada text,
+//! so Nepali-only sessions never pay for them.
 
 use akshar_pdf::ExtraScriptFonts;
 use gloo_net::http::Request;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use crate::api;
 
 thread_local! {
     static CACHE: RefCell<ExtraScriptFonts> = RefCell::new(ExtraScriptFonts::default());
+    static LOADING: Cell<bool> = const { Cell::new(false) };
+    static LAST_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+
+const STILL_LOADING: &str = "Kannada fonts are still loading. Please try again in a moment.";
 
 /// True when any of `texts` contains Kannada Unicode (`U+0C80..=U+0CFF`).
 pub fn needs_kannada<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
@@ -44,6 +48,25 @@ pub async fn ensure_for<'a>(
         });
     }
     Ok(loaded())
+}
+
+/// Start fetching the fonts `texts` need in the background, at most one fetch at a time.
+///
+/// Callers that must stay synchronous (the `/fill` export and its WebMCP tools) use this with
+/// [`missing_for`]: it returns the message to show until the fonts are in [`loaded`], which is
+/// the previous attempt's failure when there was one.
+pub fn load_in_background(texts: Vec<String>) -> String {
+    let message = LAST_FAILURE
+        .with(|failure| failure.borrow().clone())
+        .unwrap_or_else(|| STILL_LOADING.into());
+    if !LOADING.with(|loading| loading.replace(true)) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = ensure_for(texts.iter().map(String::as_str)).await;
+            LAST_FAILURE.with(|failure| *failure.borrow_mut() = result.err());
+            LOADING.with(|loading| loading.set(false));
+        });
+    }
+    message
 }
 
 async fn fetch(name: &str) -> Result<Arc<Vec<u8>>, String> {
