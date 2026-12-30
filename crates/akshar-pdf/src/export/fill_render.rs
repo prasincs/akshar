@@ -277,13 +277,8 @@ pub(crate) fn render_fill_overlay(
             // falsely rejected by worst-case font-wide OS/2 ascender+descender metrics.
             let (required_height, baseline_ascent) = if lines.len() == 1 {
                 let ink_height = ink_ascent + ink_descent;
-                let fitted_ascent = if ascent + descent <= field.rect.height + 0.01 {
-                    ascent
-                } else {
-                    let extra = (field.rect.height - ink_height).max(0.0);
-                    ink_ascent + extra * 0.5
-                };
-                (ink_height, fitted_ascent)
+                let extra = (field.rect.height - ink_height).max(0.0);
+                (ink_height, ink_ascent + extra * 0.5)
             } else {
                 (
                     ascent + descent + line_height * (lines.len().saturating_sub(1) as f32),
@@ -320,10 +315,11 @@ pub(crate) fn render_fill_overlay(
                     ));
                 }
                 let extra_x = (field.rect.width - line.width).max(0.0);
+                let pad_x = extra_x.min(2.0);
                 let align_offset = match field.align {
-                    FillTextAlign::Left => 0.0,
+                    FillTextAlign::Left => pad_x,
                     FillTextAlign::Center => extra_x * 0.5,
-                    FillTextAlign::Right => extra_x,
+                    FillTextAlign::Right => (extra_x - pad_x).max(0.0),
                 };
                 let command = DrawCommand {
                     x: field.rect.x + line.left_inset + align_offset,

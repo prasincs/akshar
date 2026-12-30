@@ -379,7 +379,12 @@ fn colon_trailing_blanks(
             }
         }
         let width = (max_x - x).min(right_margin - x);
-        if width < 60.0 {
+        let min_width = if has_inline_dash || has_adjacent_dash {
+            36.0
+        } else {
+            60.0
+        };
+        if width < min_width {
             continue;
         }
         let rect = FillRect {
