@@ -1,13 +1,8 @@
 //! Generated fixtures only: no user documents, identifiers, or addresses.
 use akshar_pdf::{
-<<<<<<< HEAD
-    EmbeddedFontBytes, FillField, FillImage, FillImageFit, FillRect, FillRequest, FillTextAlign,
-    extract_document_from_bytes, fill_pdf, inspect_form_pages, render_page_png,
-=======
-    EmbeddedFontBytes, ExtraScriptFonts, FillField, FillRect, FillRequest,
-    extract_document_from_bytes, fill_pdf, fill_pdf_with_scripts, inspect_form_pages,
-    render_page_png,
->>>>>>> 0d7d8c3 (feat(kannada): add South Indian Indic-2 spec, KannadaCodec, PDF export/forms routing, bindings, and Scratchpad UI)
+    EmbeddedFontBytes, ExtraScriptFonts, FillField, FillImage, FillImageFit, FillRect, FillRequest,
+    FillTextAlign, extract_document_from_bytes, fill_pdf, fill_pdf_with_scripts,
+    inspect_form_pages, render_page_png,
 };
 use lopdf::{Document, Object, Stream, dictionary};
 use std::sync::Arc;
@@ -469,7 +464,6 @@ fn compact_14pt_single_line_field_accepts_12pt_nepali_and_latin() {
     }
 }
 
-<<<<<<< HEAD
 fn blue_ink_centroid_x(source: &[u8], output: &[u8], rect: FillRect) -> (f32, usize) {
     let before = image::load_from_memory(&render_page_png(source, 1, 72.).unwrap())
         .unwrap()
