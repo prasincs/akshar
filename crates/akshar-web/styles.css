@@ -18,6 +18,10 @@
 .pdf-fill-drop input { max-width: 100%; }
 .pdf-fill-drop span { color: var(--ink-muted); font-size: .85rem; overflow-wrap: anywhere; }
 .pdf-fill-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; padding: .45rem .6rem; border: 1px solid var(--border); border-radius: 10px; background: var(--surface, #fff); }
+.pdf-fill-toolbar-toggle { font-weight: 600; white-space: nowrap; }
+.pdf-fill-toolbar.collapsed .pdf-fill-tool-strip,
+.pdf-fill-toolbar.collapsed .pdf-fill-default-size { display: none; }
+.pdf-fill-toolbar.collapsed .pdf-fill-pagination { border-left: 0; padding-left: 0; }
 .pdf-fill-tool-strip { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg-soft, #f8fafc); }
 .pdf-fill-tool-btn { appearance: none; border: 0; border-right: 1px solid var(--border); background: transparent; color: inherit; padding: .42rem .72rem; font-size: .84rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .pdf-fill-tool-btn:last-child { border-right: 0; }
@@ -48,9 +52,16 @@
 .pdf-fill-sig-pad { width: 100%; height: 110px; border: 1px solid var(--border); border-radius: 6px; background: #ffffff; touch-action: none; cursor: crosshair; display: block; margin: .4rem 0; }
 .pdf-fill-field textarea::placeholder { color: #5f6f8d; opacity: .8; }
 .pdf-fill-field.selected textarea, .pdf-fill-field textarea:focus { border: 1px solid #2457bf; outline: 2px solid #2457bf44; background: #f8fbff80; }
-.pdf-fill-move, .pdf-fill-resize { position: absolute; display: grid; place-items: center; width: 23px; height: 23px; padding: 0; border: 1px solid white; border-radius: 4px; background: #2457bf; color: white; line-height: 1; font-size: 16px; touch-action: none; user-select: none; }
+.pdf-fill-move, .pdf-fill-resize, .pdf-fill-delete { position: absolute; display: grid; place-items: center; width: 23px; height: 23px; padding: 0; border: 1px solid white; border-radius: 4px; background: #2457bf; color: white; line-height: 1; font-size: 16px; touch-action: none; user-select: none; }
 .pdf-fill-move { top: -24px; left: -1px; cursor: move; }
+.pdf-fill-delete { top: -24px; right: -1px; background: #b91c1c; cursor: pointer; font-weight: 700; }
+.pdf-fill-delete:hover { background: #991b1b; }
 .pdf-fill-resize { bottom: -13px; right: -13px; cursor: nwse-resize; }
+.pdf-fill-field-row { display: flex; align-items: stretch; gap: .25rem; }
+.pdf-fill-field-row .pdf-fill-field-choice { flex: 1 1 auto; min-width: 0; }
+.pdf-fill-list-delete { flex: 0 0 32px; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: #b91c1c; font-size: 1.05rem; font-weight: 700; line-height: 1; cursor: pointer; padding: 0; }
+.pdf-fill-list-delete:hover:not(:disabled) { background: #fef2f2; border-color: #fca5a5; }
+.pdf-fill-list-delete:disabled { opacity: .45; cursor: not-allowed; }
 .pdf-fill-sidebar { border: 1px solid var(--border); border-radius: 10px; padding: 1rem; min-width: 0; }
 .pdf-fill-sidebar h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
 .pdf-fill-sidebar p { font-size: .82rem; color: var(--ink-muted); margin: .5rem 0 .8rem; }
@@ -89,21 +100,29 @@
   .pdf-fill-inspector { margin-top: 0; }
   .pdf-fill-canvas-scroll { padding: 1rem; }
 }
+@media (max-width: 720px) {
+  .pdf-fill-toolbar { margin: .5rem 0; padding: .35rem .45rem; gap: .35rem; }
+  .pdf-fill-tool-strip { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .pdf-fill-tool-btn { min-height: 36px; padding: .35rem .55rem; font-size: .78rem; }
+}
 @media (max-width: 520px) {
   .pdf-fill-heading { display: block; }
   .pdf-fill-private { display: inline-block; margin-top: .75rem; }
-  .pdf-fill-pagination { order: 1; width: 100%; justify-content: center; margin-top: .25rem; border-left: 0; padding-left: 0; }
+  .pdf-fill-pagination { order: 0; width: auto; justify-content: flex-start; margin-top: 0; border-left: 0; padding-left: 0; }
   .pdf-fill-tool-strip { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
-  .pdf-fill-tool-btn { min-height: 40px; padding: .4rem .25rem; font-size: .78rem; text-align: center; }
-  .pdf-fill-format-strip, .pdf-fill-action-strip { width: 100%; justify-content: space-between; }
-  .pdf-fill-toolbar .btn { min-height: 40px; }
+  .pdf-fill-tool-btn { min-height: 38px; padding: .35rem .2rem; font-size: .76rem; text-align: center; }
+  .pdf-fill-format-strip, .pdf-fill-action-strip { width: auto; justify-content: flex-start; }
+  .pdf-fill-toolbar:not(.collapsed) .pdf-fill-format-strip,
+  .pdf-fill-toolbar:not(.collapsed) .pdf-fill-action-strip { width: 100%; justify-content: space-between; }
+  .pdf-fill-toolbar .btn { min-height: 36px; }
   .pdf-fill-default-size { width: 100%; justify-content: flex-start; }
-  .pdf-fill-default-size .input { font-size: 16px; width: 5.2rem; }
+  .pdf-fill-default-size .input { font-size: 16px; width: 4.8rem; }
   .pdf-fill-page { min-width: 0; }
-  .pdf-fill-move, .pdf-fill-resize { width: 34px; height: 34px; font-size: 18px; }
-  .pdf-fill-move { top: -35px; }
+  .pdf-fill-move, .pdf-fill-resize, .pdf-fill-delete { width: 34px; height: 34px; font-size: 18px; }
+  .pdf-fill-move, .pdf-fill-delete { top: -35px; }
   .pdf-fill-resize { bottom: -17px; right: -17px; }
   .pdf-fill-field-choice { min-height: 44px; }
+  .pdf-fill-list-delete { flex-basis: 40px; min-height: 44px; }
   .pdf-fill-sidebar { display: block; }
   .pdf-fill-inspector { margin-top: 1rem; }
   .pdf-fill-inspector .input, .pdf-fill-inspector .select, .pdf-fill-inspector textarea { font-size: 16px; }
