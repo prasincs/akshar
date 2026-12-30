@@ -1138,6 +1138,7 @@ pub fn PdfFillPage() -> impl IntoView {
         save_status.set(SaveStatus::Off);
         busy.set(true);
         error.set(None);
+        let resume_start_gen = saved_forms::draft_generation(&saved_id);
         spawn_local(async move {
             let loaded = async {
                 let bytes = saved_forms::load_pdf_bytes(&saved_id)
@@ -1219,10 +1220,15 @@ pub fn PdfFillPage() -> impl IntoView {
                             })
                             .collect(),
                     );
-                    // Preserve explicit opt-out if the user unchecked saving while this load was pending.
+                    // Preserve explicit opt-out and detect any intervening delete->opt-in
+                    // while resume was pending (so we never mark deleted PDF bytes persisted).
                     if save_enabled.try_get_untracked() == Some(true) {
-                        pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
-                        save_status.set(SaveStatus::Saved);
+                        if saved_forms::draft_generation(&record.meta.id) == resume_start_gen {
+                            pdf_persisted_for_draft.set_value(Some(record.meta.id.clone()));
+                            save_status.set(SaveStatus::Saved);
+                        } else {
+                            pdf_persisted_for_draft.set_value(None);
+                        }
                         notice.set(Some("Resumed saved form from browser storage.".into()));
                     } else {
                         pdf_persisted_for_draft.set_value(None);
