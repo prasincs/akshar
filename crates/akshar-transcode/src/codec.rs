@@ -630,10 +630,10 @@ mod tests {
         assert_eq!(ScriptMode::from_label("ne-NP"), Some(ScriptMode::Nepali));
         assert_eq!(ScriptMode::from_label("kn-IN"), Some(ScriptMode::Kannada));
         // Kannada codec check
-        let kn_out = KannadaCodec.convert(LegacyText::new("Ph\u{00F0}"), KannadaFont::Nudi);
+        let kn_out = KannadaCodec.convert(LegacyText::new("PÀªÀÄð"), KannadaFont::Nudi);
         assert_eq!(kn_out.as_str(), "ಕರ್ಮ");
         assert!(KannadaCodec.scan_issues(&kn_out).is_clean());
-        assert!(UnicodeText::try_from_str(&KannadaCodec, "Ph\u{00F0}").is_err());
+        assert!(UnicodeText::try_from_str(&KannadaCodec, "PÀªÀÄð").is_err());
         assert!(UnicodeText::try_from_str(&KannadaCodec, "ಕರ್ಮ").is_ok());
         // try_from_str rejects raw Bijoy bytes
         assert!(UnicodeText::try_from_str(&BanglaCodec, "Avgvi †mvbvi evsjv").is_err());
