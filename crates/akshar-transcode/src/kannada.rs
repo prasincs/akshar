@@ -637,6 +637,8 @@ impl<'a> Reader<'a> {
                     self.write(entry.value);
                 }
                 Kind::Aspirate => {
+                    // With no letter to turn the stroke is reported but, unlike every other
+                    // unplaced code, written nowhere (sections 5.3 and 6).
                     if !self.syllable.as_mut().is_some_and(Syllable::aspirate) {
                         self.unknown.extend(i..i + n);
                     }
@@ -727,7 +729,9 @@ pub fn looks_like_kannada_legacy(text: &str) -> bool {
 /// `KannadaFont::Unicode` passes through unchanged.
 ///
 /// Codes the layout cannot place are kept as their Windows-1252 characters, so
-/// [`scan_unmapped`] finds them in the output.
+/// [`scan_unmapped`] finds them in the output. The one exception, required by the
+/// specification (sections 5.3 and 6), is a mahaprana stroke with no letter to turn: it draws
+/// only a stray tick beside the letter, so it is left out of the text.
 pub fn convert_kannada_to_unicode(src: &str, font: KannadaFont) -> String {
     if src.is_empty() || font == KannadaFont::Unicode {
         return src.to_owned();
@@ -883,6 +887,14 @@ mod tests {
             ("ರ್ಕð", &[3][..])
         );
         assert_eq!(scan_unmapped(&reading.text).get(&'ð'), Some(&1));
+        // A mahaprana stroke with no letter to turn is the one unplaced code left out of the text.
+        for (hex, text, unknown) in [("73", "", 0), ("50 C0 73", "ಕ", 2)] {
+            let reading = read_nudi(&codes(hex), ReadOptions::default());
+            assert_eq!(
+                (reading.text.as_str(), &reading.unknown[..]),
+                (text, &[unknown][..])
+            );
+        }
         // A consonant shape with no head stroke is a malformed syllable.
         assert_eq!(read_nudi("P", ReadOptions::default()).malformed, [(0, 1)]);
     }
