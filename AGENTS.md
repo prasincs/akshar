@@ -121,6 +121,7 @@ These rules apply equally to human contributors and automated coding agents:
 | `xtask` | Pure-Rust build runner (`build-release`, `build-web`, `build-web-release`, `build-static --public-url ...`). |
 | `tests/e2e_chrome_webmcp.py` | PEP 723 `uv` Chrome CDP + WebMCP end-to-end browser verification harness. |
 | `.githooks/` | Repo-tracked `pre-commit`, `pre-push`, and `privacy_check.py` guardrails (preferring `uv`). |
+| `docs/agents/pr-steward.md` | Agent-neutral runbook for watching or fixing up an open PR (CI, conflicts, review comments, what never to push or post). |
 | `.github/workflows/` | CI pipelines: `privacy-guard.yml` (privacy scan + PR signed-commit enforcement) and `pages.yml` (static Wasm deploy to `https://nextdoorhacker.com/akshar/`). |
 
 ---
@@ -155,3 +156,4 @@ uv run --script tests/e2e_chrome_webmcp.py --app-url http://127.0.0.1:8794
 - **Stay in scope:** Edit only the files relevant to your task; never touch unrelated formatting, lockfiles, or workflows without explicit instruction.
 - **No fabricated verification:** Only report commands you actually executed and observed succeeding.
 - **Respect privacy and signing rules:** Never introduce private paths/fixtures, never bypass `.githooks/`, and never commit or push unless explicitly instructed by the human owner.
+- **Looking after an open PR:** Follow [`docs/agents/pr-steward.md`](docs/agents/pr-steward.md). Never put a link to your agent session or transcript in a commit, PR, comment, or file.
