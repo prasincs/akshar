@@ -369,5 +369,5 @@ Before opening a Pull Request, read **[`AGENTS.md`](AGENTS.md)** — the authori
 ## Licensing & Third-Party Attributions
 
 - **Code:** Dual-licensed under **MIT OR Apache-2.0** (see [`LICENSE.md`](LICENSE.md), [`LICENSE-MIT`](LICENSE-MIT), and [`LICENSE-APACHE`](LICENSE-APACHE)).
-- **Bundled Fonts (`assets/fonts/`):** `NotoSansDevanagari-{Regular,Bold}.ttf` and `NotoSans-{Regular,Bold}.ttf` are licensed under the **SIL Open Font License 1.1** (see [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)).
+- **Bundled Fonts (`assets/fonts/`):** `NotoSansDevanagari-{Regular,Bold}.ttf` and `NotoSans-{Regular,Bold}.ttf` are licensed under the **SIL Open Font License 1.1** (see [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)). `NotoSansKannada-{Regular,Bold}.ttf` are licensed under the same license (see [`assets/fonts/OFL-NotoSansKannada.txt`](assets/fonts/OFL-NotoSansKannada.txt)).
 - **Legacy Font Mapping Tables (`crates/akshar-transcode/src/map.json`):** Derived from `casualsnek/npttf2utf` / `globalpolicy/UnicodeToPreeti` under the **MIT License** (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).

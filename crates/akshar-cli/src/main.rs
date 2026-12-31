@@ -1,11 +1,11 @@
-use akshar_cli::assets::embedded_font_bytes;
+use akshar_cli::assets::{embedded_extra_script_fonts, embedded_font_bytes};
 use akshar_cli::corpus::fetch_corpus;
 use akshar_cli::db::Database;
 use akshar_cli::export_feedback::{FeedbackTarget, export_feedback};
 use akshar_cli::server::{AppState, build_router};
 use akshar_pdf::{
     DocumentVisualReport, ExportPdfBlock, ExportPdfMode, VisualReportStatus, VisualVerdict,
-    VisualVerifyConfig, export_unicode_pdf, extract_document_from_bytes, verify_document_visually,
+    VisualVerifyConfig, export_unicode_pdf_with_scripts, extract_document_from_bytes, verify_document_visually,
 };
 use akshar_transcode::{GrammarMode, GrammarReport, check_nepali_grammar};
 use anyhow::{Context, Result, bail};
@@ -279,7 +279,13 @@ async fn main() -> Result<()> {
                         })
                         .collect();
                     let fonts = embedded_font_bytes()?;
-                    let bytes = export_unicode_pdf(title, &blocks, ExportPdfMode::Nepali, &fonts)?;
+                    let bytes = export_unicode_pdf_with_scripts(
+                        title,
+                        &blocks,
+                        ExportPdfMode::Nepali,
+                        &fonts,
+                        &embedded_extra_script_fonts()?,
+                    )?;
                     fs::write(&out_path, bytes)?;
                     println!("Wrote shaped Unicode PDF to {}", out_path.display());
                 }

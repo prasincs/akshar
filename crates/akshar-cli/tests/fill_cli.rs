@@ -44,10 +44,14 @@ fn synthetic_form() -> Vec<u8> {
 }
 
 fn run_fill(dir: &Path, prefix: &str, width: f32) -> Output {
+    run_fill_text(dir, prefix, width, "नमुना आवेदक")
+}
+
+fn run_fill_text(dir: &Path, prefix: &str, width: f32, text: &str) -> Output {
     let answers = serde_json::json!({"fields": [{
         "id": "demo-name", "page_number": 1,
         "rect": {"x": 48.0, "y": 132.0, "width": width, "height": 24.0},
-        "text": "नमुना आवेदक", "font_size_pt": 12.0, "color": "#0033CC"
+        "text": text, "font_size_pt": 12.0, "color": "#0033CC"
     }]});
     fs::write(
         dir.join("answers.json"),
@@ -110,4 +114,26 @@ fn fill_cli_reports_overflow_before_creating_any_outputs() {
     for extension in ["pdf", "json", "png"] {
         assert!(!dir.path().join(format!("overflow.{extension}")).exists());
     }
+}
+
+#[test]
+fn fill_cli_renders_kannada_answers_with_the_bundled_font() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source.pdf"), synthetic_form()).unwrap();
+    let result = run_fill_text(dir.path(), "kannada", 380.0, "ಕರ್ನಾಟಕ ಸರ್ಕಾರ");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pdf = Document::load(dir.path().join("kannada.pdf")).unwrap();
+    let embeds_kannada = pdf.objects.values().any(|object| {
+        object
+            .as_dict()
+            .ok()
+            .and_then(|dict| dict.get(b"BaseFont").ok())
+            .and_then(|name| name.as_name().ok())
+            .is_some_and(|name| String::from_utf8_lossy(name).contains("NotoSansKannada"))
+    });
+    assert!(embeds_kannada, "filled PDF should embed Noto Sans Kannada");
 }

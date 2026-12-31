@@ -1,7 +1,7 @@
 //! Stateless local form filling. All output paths are new files.
 
-use akshar_cli::assets::embedded_font_bytes;
-use akshar_pdf::{FillRequest, fill_pdf, inspect_form_pages, render_page_png};
+use akshar_cli::assets::{embedded_extra_script_fonts, embedded_font_bytes};
+use akshar_pdf::{FillRequest, fill_pdf_with_scripts, inspect_form_pages, render_page_png};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -20,7 +20,13 @@ pub(super) fn run(
     let request: FillRequest =
         serde_json::from_slice(&fs::read(answers).context("failed to read the answers JSON")?)
             .context("invalid answers JSON; see docs/pdf-forms.md for the field schema")?;
-    let filled = fill_pdf(&source, &request, &embedded_font_bytes()?).map_err(|error| {
+    let filled = fill_pdf_with_scripts(
+        &source,
+        &request,
+        &embedded_font_bytes()?,
+        &embedded_extra_script_fonts()?,
+    )
+    .map_err(|error| {
         let code = error.code();
         anyhow::Error::new(error).context(code)
     })?;

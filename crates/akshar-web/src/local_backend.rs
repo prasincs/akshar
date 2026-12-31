@@ -1,6 +1,6 @@
 use akshar_pdf::{
     EmbeddedFontBytes, ExportPdfBlock, ExportPdfMode, VISION_OCR_MAX_PNG_BYTES,
-    export_original_ttf_pdf, export_unicode_pdf, extract_document_from_bytes,
+    export_original_ttf_pdf, export_unicode_pdf_with_scripts, extract_document_from_bytes,
     render_block_crop_bounded,
 };
 use akshar_transcode::{CompiledSearchQuery, SearchOptions, unicode_to_preeti};
@@ -1842,9 +1842,22 @@ pub async fn export_document(doc_id: &str, format: &str) -> Result<String, Strin
             };
             let fonts = load_embedded_fonts().await?;
             let blocks = build_export_blocks(&detail);
-            let pdf_bytes =
-                export_unicode_pdf(&detail.document.filename, &blocks, mode, &fonts)
-                    .map_err(|e| format!("Unicode PDF export failed: {e}"))?;
+            let extra = crate::script_fonts::ensure_for(
+                blocks
+                    .iter()
+                    .flat_map(|b| [Some(b.nepali.as_str()), b.english.as_deref()])
+                    .flatten(),
+                true,
+            )
+            .await?;
+            let pdf_bytes = export_unicode_pdf_with_scripts(
+                &detail.document.filename,
+                &blocks,
+                mode,
+                &fonts,
+                &extra,
+            )
+            .map_err(|e| format!("Unicode PDF export failed: {e}"))?;
             (pdf_bytes, "application/pdf", format!("{base_name}{suffix}"))
         }
         _ => {

@@ -9,11 +9,12 @@ use crate::issue_report::{
     DragState as SelectionDrag, RedactionRect, map_client_coords_to_normalized,
 };
 use crate::saved_forms::{self, SavedFormField, SavedFormMeta, SavedFormRecord};
+use crate::script_fonts;
 use crate::webmcp;
 use akshar_pdf::{
     EmbeddedFontBytes, FillError, FillField, FillImage, FillImageFit, FillRect, FillRequest,
     FillTextAlign, PdfFormPage, QrStampMode, QrStampSpec, ZkpQrLink,
-    build_zkp_verification_url_with_schema, extract_document_from_bytes, fill_pdf,
+    build_zkp_verification_url_with_schema, extract_document_from_bytes, fill_pdf_with_scripts,
     inspect_form_fields, parse_zkp_verification_hash, render_page_png, render_zkp_qr_stamp_png,
 };
 use gloo_net::http::Request;
@@ -941,6 +942,12 @@ pub fn PdfFillPage() -> impl IntoView {
             }),
             ..Default::default()
         };
+        // Normally already fetched by the effect below; export stays synchronous either way.
+        if script_fonts::missing_for(request.fields.iter().map(|f| f.text.as_str())) {
+            let texts = request.fields.iter().map(|f| f.text.clone()).collect();
+            error.set(Some(script_fonts::load_in_background(texts)));
+            return;
+        }
         let print_window = if action == "print" {
             match web_sys::window().and_then(|w| {
                 w.open_with_url_and_target("about:blank", "_blank")
@@ -962,7 +969,8 @@ pub fn PdfFillPage() -> impl IntoView {
         } else {
             None
         };
-        let result = fill_pdf(&bytes, &request, &font_bundle);
+        let result =
+            fill_pdf_with_scripts(&bytes, &request, &font_bundle, &script_fonts::loaded());
         match result {
             Ok(filled) => {
                 if action == "preview" {
@@ -1029,6 +1037,15 @@ pub fn PdfFillPage() -> impl IntoView {
                 }
                 error.set(Some(fill_error.to_string()));
             }
+        }
+    });
+
+    // Fetch script fonts beyond Devanagari/Latin as soon as an answer needs them.
+    Effect::new(move |_| {
+        let texts: Vec<String> =
+            fields.with(|all| all.iter().map(|f| f.answer.text.clone()).collect());
+        if script_fonts::missing_for(texts.iter().map(String::as_str)) {
+            script_fonts::prefetch(texts);
         }
     });
 
