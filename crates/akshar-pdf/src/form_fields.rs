@@ -648,6 +648,10 @@ fn colon_trailing_blanks(
 /// Collapse spurious single-glyph kerning spaces emitted by Word/pdf-extract inside
 /// legacy Nepali TTF spans (e.g. `"g fd"` -> `"gfd"`, `"p d ]/"` -> `"pd]/"`) while
 /// preserving double-space word boundaries and leaving Unicode/Latin spans untouched.
+///
+/// Short tokens alone do not prove kerning: `"/ d"` is the two words `र म`. A span is only
+/// collapsed when some token starts with a sign that attaches to the preceding consonant and so
+/// cannot begin a word; the space before such a token can only be an artifact.
 pub(crate) fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
     let lower = font_name.to_ascii_lowercase();
     let is_legacy_nepali = lower.contains("preeti")
@@ -667,6 +671,9 @@ pub(crate) fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
     }
     let short_count = non_empty.iter().filter(|t| t.chars().count() <= 2).count();
     if short_count * 2 < non_empty.len() {
+        return raw.to_owned();
+    }
+    if !non_empty.iter().any(|t| starts_with_dependent_sign(t)) {
         return raw.to_owned();
     }
     let mut out = String::with_capacity(raw.len());
@@ -700,6 +707,19 @@ pub(crate) fn collapse_kerning_spaces(raw: &str, font_name: &str) -> String {
         }
     }
     out
+}
+
+/// True when `token` starts with a Preeti-family glyph that attaches to the preceding consonant:
+/// the vowel signs `f ] ' " } [ L` (`ा े ु ू ै ृ ी`), `+ F` (`ं ँ`), the halant `\`, reph `{`
+/// and the rakar `|`. The pre-base `l` (`ि`) is excluded because it is typed before its
+/// consonant and therefore does start words.
+fn starts_with_dependent_sign(token: &str) -> bool {
+    token.chars().next().is_some_and(|c| {
+        matches!(
+            c,
+            'f' | ']' | '\'' | '"' | '}' | '[' | 'L' | '+' | 'F' | '\\' | '{' | '|'
+        )
+    })
 }
 
 #[inline]
@@ -2092,6 +2112,19 @@ mod tests {
         assert_eq!(cells[2].label, "Address (१)");
         assert_eq!(cells[8].label, "Address (३)");
         assert!(cells.iter().all(|c| c.source == FieldSource::TableCell));
+    }
+
+    #[test]
+    fn short_words_without_a_dependent_sign_keep_their_spaces() {
+        // Real word boundaries between short words: `र म`, `पट्ट ङ`, `क ख ग`.
+        for raw in ["/ d", "k\u{a7} \u{aa}", "s v u"] {
+            assert_eq!(collapse_kerning_spaces(raw, "ABCDEF+Preeti"), raw);
+        }
+        // A token that starts with a dependent sign proves the span is kerning-split.
+        assert_eq!(collapse_kerning_spaces("s d f", "Preeti"), "sdf");
+        assert_eq!(collapse_kerning_spaces("s { d", "Preeti"), "s{d");
+        // The pre-base `l` (ि) starts words, so it is not evidence.
+        assert_eq!(collapse_kerning_spaces("/ lg", "Preeti"), "/ lg");
     }
 
     #[test]
